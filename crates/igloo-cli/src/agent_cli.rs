@@ -3,7 +3,7 @@ use std::io::Read;
 
 use serde_json::Value;
 
-use crate::agent::{AgentError, AgentSession, QueryRequest, SchemaRequest, MAX_SQL_BYTES};
+use igloo_core::agent::{AgentError, AgentSession, QueryRequest, SchemaRequest, MAX_SQL_BYTES};
 
 pub const HELP: &str = "Igloo — experimental SQL federation for developers and AI agents
 
@@ -115,7 +115,7 @@ pub async fn run(command: &str, args: Vec<String>) -> Result<(), AgentError> {
         None
     };
     if command == "connectors" {
-        println!("{}", crate::connectors::inventory());
+        println!("{}", igloo_core::connectors::inventory());
         return Ok(());
     }
     let session = if demo || command == "capabilities" {
@@ -124,7 +124,7 @@ pub async fn run(command: &str, args: Vec<String>) -> Result<(), AgentError> {
         AgentSession::configured().await?
     };
     if command == "mcp" {
-        return crate::mcp::serve(session).await;
+        return igloo_wire::mcp::serve(session).await;
     }
     let value = match command {
         "query" | "explain" => {
@@ -188,7 +188,7 @@ fn parse_http_args(args: Vec<String>) -> Result<HttpArgs, AgentError> {
     }
     let listen =
         listen.unwrap_or_else(|| DEFAULT_HTTP_LISTEN.parse().expect("static socket address"));
-    crate::mcp::validate_http_bind(listen, behind_tls_proxy)?;
+    igloo_wire::mcp::validate_http_bind(listen, behind_tls_proxy)?;
     if !listen.ip().is_loopback() && allowed_hosts.is_empty() {
         return Err(AgentError::new(
             "invalid_configuration",
@@ -207,13 +207,13 @@ fn parse_http_args(args: Vec<String>) -> Result<HttpArgs, AgentError> {
 pub async fn run_http(args: Vec<String>) -> Result<(), AgentError> {
     let args = parse_http_args(args)?;
     // Resolve credentials before opening any configured source connections.
-    let auth = crate::mcp::HttpAuth::from_environment()?;
+    let auth = igloo_wire::mcp::HttpAuth::from_environment()?;
     let session = if args.demo {
         AgentSession::demo()?
     } else {
         AgentSession::configured().await?
     };
-    crate::mcp::serve_http(
+    igloo_wire::mcp::serve_http(
         session,
         args.listen,
         auth,

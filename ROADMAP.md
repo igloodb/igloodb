@@ -22,7 +22,7 @@ the expansion direction after the initial PostgreSQL workflow is validated.
 This roadmap distinguishes the code on `main` from unreleased work:
 
 - **Main:** the Phase 0 baseline is
-  [`1ce5d61`](https://github.com/igloodb/igloodb/commit/1ce5d613bbbe79f716b34743b4eb06083cccae14).
+  [`cf9a492`](https://github.com/igloodb/igloodb/commit/cf9a492fe08ae2cf1272d3c68dbde9458c4f06fd).
 - **Preview:** the Phase 0 feature branch incorporates the draft
   [PR #32](https://github.com/igloodb/igloodb/pull/32) at
   [`64ef817`](https://github.com/igloodb/igloodb/commit/64ef817a630dd8941794831d5d4f0b702f317c89).
@@ -78,9 +78,9 @@ and [market analysis](https://github.com/igloodb/igloodb/blob/b5a210d54a2e78a9a8
 | 5 | Expand certified source coverage | Real driver/server/auth/type/failure tests; later correct Iceberg reads and OLake interoperability |
 
 Database certification, agent usability and the Iceberg reader can progress
-independently once the release foundation is sound. A workspace split or a
-distributed runtime is not a prerequisite for these deliverables. There are no
-committed dates or unmeasured speedup promises in this roadmap.
+independently once the release foundation is sound. The workspace keeps one
+binary for these deliverables. There are no committed dates or unmeasured
+speedup promises in this roadmap.
 
 ## Phase 0 — Foundation
 
@@ -106,8 +106,8 @@ committed dates or unmeasured speedup promises in this roadmap.
 - [x] Keep the DataFusion, Arrow, Iceberg and ADBC versions together in
   `workspace.dependencies`. CI checks that Arrow and DataFusion each resolve
   to a single major.
-- [ ] Split into workspace crates when connector reuse or build isolation justifies
-  it; preserve public APIs and tests rather than blocking features on a refactor.
+- [x] Split the engine into workspace crates. Keep the root library imports,
+  the `igloo` binary, and the integration test entry points.
 
 ### F0.3 Fail-fast configuration system
 

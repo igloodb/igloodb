@@ -12,7 +12,7 @@ The self-contained market analytics demo uses deterministic synthetic OHLCV data
 cargo run --locked -- crypto-demo
 ```
 
-For a technical review, start with [filter translation](src/pushdown.rs), [differential pushdown tests](tests/pushdown.rs), the [Arrow-native cache](src/cache_layer.rs), and the [market-metrics implementation](src/crypto_metrics.rs).
+For a technical review, start with [filter translation](crates/igloo-core/src/pushdown.rs), [differential pushdown tests](tests/pushdown.rs), the [Arrow-native cache](crates/igloo-core/src/cache_layer.rs), and the [market-metrics implementation](crates/igloo-core/src/crypto_metrics.rs).
 
 ## Start with an agent
 
@@ -152,7 +152,7 @@ IGLOO_CRYPTO_PARQUET_PATH=/data/ohlcv \
     cargo run -- crypto-demo                   # or point it at your own OHLCV Parquet files
 ```
 
-The metric SQL builders live in `src/crypto_metrics.rs` and also work against the `crypto_ohlcv` table from your own sessions; a federated variant joins the Postgres `crypto_assets` reference table (see `scripts/seed_test_db.sql`).
+The metric SQL builders live in `crates/igloo-core/src/crypto_metrics.rs` and also work against the `crypto_ohlcv` table from your own sessions; a federated variant joins the Postgres `crypto_assets` reference table (see `scripts/seed_test_db.sql`).
 
 ## 🏗️ Example Code
 
@@ -260,7 +260,7 @@ The multi-source suite (`cargo test --test multi_source`) additionally creates a
 
 ### Filter pushdown to PostgreSQL
 
-Igloo can push comparisons, null checks, list membership, and parts of `AND` to PostgreSQL. It pushes a predicate only when the remote result preserves every possible match, then DataFusion rechecks the original predicate. Translation accounts for source types, string escaping, collation, encoding, and float comparisons. Unsupported predicates run locally. `PostgresTable::rows_fetched()` measures scan rows, and `DataFusionEngine::new_with_pushdown(.., false)` provides a comparison path for the differential tests. [Translation](src/pushdown.rs) · [Integration tests](tests/pushdown.rs)
+Igloo can push comparisons, null checks, list membership, and parts of `AND` to PostgreSQL. It pushes a predicate only when the remote result preserves every possible match, then DataFusion rechecks the original predicate. Translation accounts for source types, string escaping, collation, encoding, and float comparisons. Unsupported predicates run locally. `PostgresTable::rows_fetched()` measures scan rows, and `DataFusionEngine::new_with_pushdown(.., false)` provides a comparison path for the differential tests. [Translation](crates/igloo-core/src/pushdown.rs) · [Integration tests](tests/pushdown.rs)
 
 ## 🛠️ Environment Variable Reference
 
@@ -304,7 +304,7 @@ The original no-argument demo loads the PostgreSQL ADBC driver at runtime. Insta
 ### Test Configuration
 
 *   `IGLOO_TEST_POSTGRES_URI` (for integration tests):
-    *   **Purpose:** Points the integration tests in `src/postgres_table.rs` at a live PostgreSQL instance. When unset, those tests print a note to stderr and skip, so a plain `cargo test` stays green without a database.
+    *   **Purpose:** Points the integration tests in `crates/igloo-core/src/postgres_table.rs` at a live PostgreSQL instance. When unset, those tests print a note to stderr and skip, so a plain `cargo test` stays green without a database.
     *   **Local flow:**
         ```bash
         psql 'postgres://postgres:postgres@localhost:5432/mydb' -f scripts/seed_test_db.sql

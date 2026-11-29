@@ -2254,27 +2254,107 @@ dependencies = [
  "adbc_core",
  "adbc_driver_manager",
  "arrow",
- "async-trait",
  "axum",
+ "chrono",
+ "datafusion",
+ "igloo-cli",
+ "igloo-core",
+ "igloo-wire",
+ "pgwire-replication",
+ "rmcp",
+ "serde_json",
+ "tokio",
+ "tokio-postgres",
+ "uuid",
+]
+
+[[package]]
+name = "igloo-adbc"
+version = "0.1.0"
+dependencies = [
+ "adbc_core",
+ "adbc_driver_manager",
+ "arrow",
+ "log",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "igloo-auth"
+version = "0.1.0"
+dependencies = [
+ "igloo-core",
+ "subtle",
+]
+
+[[package]]
+name = "igloo-cli"
+version = "0.1.0"
+dependencies = [
+ "datafusion",
+ "env_logger",
+ "igloo-core",
+ "igloo-wire",
+ "log",
+ "serde_json",
+ "tokio",
+ "tokio-postgres",
+ "uuid",
+]
+
+[[package]]
+name = "igloo-core"
+version = "0.1.0"
+dependencies = [
+ "adbc_core",
+ "adbc_driver_manager",
+ "arrow",
+ "async-trait",
  "bytes",
  "chrono",
  "datafusion",
- "env_logger",
  "futures",
+ "igloo-adbc",
+ "igloo-iceberg",
  "log",
  "num_cpus",
- "pgwire",
  "pgwire-replication",
- "postgres-types",
  "rmcp",
  "serde",
  "serde_json",
- "subtle",
  "thiserror 2.0.21",
  "tokio",
  "tokio-postgres",
  "toml",
  "uuid",
+]
+
+[[package]]
+name = "igloo-iceberg"
+version = "0.1.0"
+dependencies = [
+ "datafusion",
+ "num_cpus",
+]
+
+[[package]]
+name = "igloo-wire"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "bytes",
+ "chrono",
+ "datafusion",
+ "futures",
+ "igloo-auth",
+ "igloo-core",
+ "log",
+ "pgwire",
+ "postgres-types",
+ "rmcp",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

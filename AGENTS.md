@@ -6,16 +6,17 @@ Igloo is an experimental, single-node SQL federation engine in Rust. Start with
 
 ## Source map
 
-- `src/main.rs`: command dispatch; legacy one-shot demo, pgwire server and crypto demo.
-- `src/agent.rs`: shared read-only agent contract, discovery, limits and JSON encoding.
-- `src/agent_cli.rs`: noninteractive JSON commands; stdout must remain parseable.
-- `src/mcp.rs`: official Rust MCP SDK, stdio transport and five tools.
-- `src/adbc_source.rs`, `connectors.rs`: generic ADBC discovery/streaming, source configuration and coverage inventory. Keep candidate driver availability distinct from verified integrations.
-- `src/datafusion_engine.rs`, `catalog.rs`, `postgres_table.rs`, `pushdown.rs`:
-  execution, source introspection, scanning and conservative filter translation.
-- `src/cache_layer.rs`, `cdc_sync.rs`, `server.rs`: pgwire cache and file-based invalidation.
-- `tests/agent_access.rs`: agent contract and SDK integration; other integration
-  suites exercise PostgreSQL federation and wire behavior.
+- `crates/igloo-cli/src/` contains command dispatch and the JSON and CDC CLIs.
+- `crates/igloo-core/src/` contains DataFusion execution, the read-only agent
+  contract, source configuration, native PostgreSQL and preview ADBC providers,
+  filter pushdown, caching, and CDC. Keep candidate driver availability distinct
+  from verified integrations.
+- `crates/igloo-wire/src/` contains the PostgreSQL wire server and MCP transports.
+  The MCP HTTP bearer credential code is in `crates/igloo-auth/src/lib.rs`.
+- `crates/igloo-adbc/src/` contains the standalone ADBC demo.
+  `crates/igloo-iceberg/src/` contains legacy Parquet registration.
+- The root `src/lib.rs` preserves public imports and `src/main.rs` launches the
+  binary. The integration suites live under `tests/`.
 
 ## Implementation constraints
 
@@ -33,8 +34,8 @@ changes. The Iceberg 0.11 dependency line requires Rust 1.95.
 
 ## Validation
 
-Run `cargo fmt --all -- --check`, `cargo test --locked`, and
-`cargo clippy --all-targets --all-features --locked -- -D warnings` as appropriate.
+Run `cargo fmt --all -- --check`, `cargo test --locked --workspace`, and
+`cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` as appropriate.
 Database integration tests use `IGLOO_TEST_POSTGRES_URI` and create/drop test
 objects; use only a disposable development database. Tests can skip without it,
 so report whether database tests actually ran. The broad connector preview

@@ -46,7 +46,7 @@ jobs:
     - name: Run Clippy
       run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
     - name: Check docs
-      run: cargo doc --no-deps --locked
+      run: cargo doc --workspace --no-deps --locked
       env:
         RUSTDOCFLAGS: "-D warnings"
     # `--locked` fails the build when Cargo.toml and Cargo.lock disagree,
@@ -77,9 +77,9 @@ jobs:
     - name: Cache cargo registry and build artifacts
       uses: Swatinem/rust-cache@v2
     - name: Check with locked dependencies
-      run: cargo check --all-targets --locked
+      run: cargo check --workspace --all-targets --locked
     - name: Test with locked dependencies
-      run: cargo test --locked
+      run: cargo test --workspace --locked
 
   deny:
     runs-on: ubuntu-latest
@@ -104,7 +104,7 @@ jobs:
     - name: Install cargo-llvm-cov
       uses: taiki-e/install-action@cargo-llvm-cov
     - name: Report unit-test coverage
-      run: cargo llvm-cov --summary-only --locked
+      run: cargo llvm-cov --workspace --summary-only --locked
 
   integration:
     runs-on: ubuntu-latest
@@ -164,7 +164,7 @@ jobs:
       run: psql 'postgres://postgres:postgres@localhost:5432/igloo_test' -f scripts/seed_test_db.sql
     - name: Run integration tests
       run: |
-        cargo test --lib integration_ --locked -- --nocapture
+        cargo test -p igloo-core --lib integration_ --locked -- --nocapture
         cargo test --test postgres_federation --locked -- --nocapture
         cargo test --test catalog --locked -- --nocapture
         cargo test --test pushdown --locked -- --nocapture

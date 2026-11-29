@@ -1,7 +1,5 @@
 //! Stdio and authenticated Streamable HTTP MCP using the official Rust SDK.
-use std::io::Read;
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -17,11 +15,10 @@ use rmcp::transport::streamable_http_server::{
 };
 use rmcp::{tool, tool_handler, tool_router, ServerHandler, ServiceExt};
 use serde_json::Value;
-use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 
-use crate::agent::{AgentError, AgentSession, QueryRequest, SchemaRequest};
+use igloo_core::agent::{AgentError, AgentSession, QueryRequest, SchemaRequest};
 
 #[derive(Clone)]
 pub struct IglooMcp {
@@ -55,7 +52,7 @@ impl IglooMcp {
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn igloo_connectors(&self) -> CallToolResult {
-        CallToolResult::structured(crate::connectors::inventory())
+        CallToolResult::structured(igloo_core::connectors::inventory())
     }
 
     #[tool(
@@ -120,102 +117,10 @@ pub async fn serve(session: AgentSession) -> Result<(), AgentError> {
     Ok(())
 }
 
-const TOKEN_MAX_BYTES: usize = 256;
-const MIN_TOKEN_BYTES: usize = 32;
 const MAX_HTTP_REQUESTS: usize = 32;
 const MAX_MCP_BODY_BYTES: usize = 128 * 1024;
 
-/// A team-wide bearer credential. Secret files are re-read per request so an
-/// operator can revoke a token by atomically replacing or removing the file.
-#[derive(Clone)]
-pub enum HttpAuth {
-    Environment(Arc<[u8]>),
-    SecretFile(PathBuf),
-}
-
-impl HttpAuth {
-    pub fn from_environment() -> Result<Self, AgentError> {
-        let token = std::env::var("IGLOO_MCP_HTTP_TOKEN").ok();
-        let path = std::env::var_os("IGLOO_MCP_HTTP_TOKEN_FILE").map(PathBuf::from);
-        match (token, path) {
-            (Some(token), None) => {
-                validate_token(token.as_bytes())?;
-                Ok(Self::Environment(Arc::from(token.into_bytes())))
-            }
-            (None, Some(path)) => {
-                read_token_file(&path).map_err(|_| auth_setup_error())?;
-                Ok(Self::SecretFile(path))
-            }
-            (None, None) => Err(auth_setup_error()),
-            (Some(_), Some(_)) => Err(AgentError::new(
-                "invalid_configuration",
-                "Configure only one HTTP MCP bearer token source.",
-                "Set either IGLOO_MCP_HTTP_TOKEN or IGLOO_MCP_HTTP_TOKEN_FILE.",
-            )),
-        }
-    }
-
-    fn verify(&self, presented: &[u8]) -> bool {
-        let expected = match self {
-            Self::Environment(token) => token.to_vec(),
-            Self::SecretFile(path) => match read_token_file(path) {
-                Ok(token) => token,
-                Err(_) => return false,
-            },
-        };
-        constant_time_token_eq(&expected, presented)
-    }
-}
-
-fn auth_setup_error() -> AgentError {
-    AgentError::new(
-        "authentication_configuration_error",
-        "HTTP MCP requires a valid bearer token.",
-        "Set one of IGLOO_MCP_HTTP_TOKEN or IGLOO_MCP_HTTP_TOKEN_FILE to a secret of at least 32 printable ASCII bytes.",
-    )
-}
-
-fn read_token_file(path: &std::path::Path) -> Result<Vec<u8>, ()> {
-    let file = std::fs::File::open(path).map_err(|_| ())?;
-    let mut raw = Vec::with_capacity(TOKEN_MAX_BYTES + 2);
-    file.take((TOKEN_MAX_BYTES + 3) as u64)
-        .read_to_end(&mut raw)
-        .map_err(|_| ())?;
-    if raw.len() > TOKEN_MAX_BYTES + 2 {
-        return Err(());
-    }
-    let mut token = raw.as_slice();
-    if token.ends_with(b"\n") {
-        token = &token[..token.len() - 1];
-    }
-    if token.ends_with(b"\r") {
-        token = &token[..token.len() - 1];
-    }
-    validate_token(token).map_err(|_| ())?;
-    Ok(token.to_vec())
-}
-
-fn validate_token(token: &[u8]) -> Result<(), AgentError> {
-    if !(MIN_TOKEN_BYTES..=TOKEN_MAX_BYTES).contains(&token.len())
-        || !token.iter().all(|b| (b'!'..=b'~').contains(b))
-    {
-        return Err(auth_setup_error());
-    }
-    Ok(())
-}
-
-/// Compare padded fixed-size buffers and include the length in the result.
-/// The loop count is independent of either token's length or contents.
-fn constant_time_token_eq(expected: &[u8], actual: &[u8]) -> bool {
-    if expected.len() > TOKEN_MAX_BYTES || actual.len() > TOKEN_MAX_BYTES {
-        return false;
-    }
-    let mut left = [0_u8; TOKEN_MAX_BYTES];
-    let mut right = [0_u8; TOKEN_MAX_BYTES];
-    left[..expected.len()].copy_from_slice(expected);
-    right[..actual.len()].copy_from_slice(actual);
-    bool::from(left.ct_eq(&right) & (expected.len() as u16).ct_eq(&(actual.len() as u16)))
-}
+pub use igloo_auth::HttpAuth;
 
 #[derive(Clone)]
 struct HttpState {
@@ -232,8 +137,7 @@ async fn authorize_http(
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        .and_then(parse_bearer)
-        .is_some_and(|token| state.auth.verify(token));
+        .is_some_and(|header| state.auth.verify_bearer(header));
     if !authorized {
         return (
             StatusCode::UNAUTHORIZED,
@@ -255,17 +159,6 @@ async fn authorize_http(
         stream.next().await.map(|frame| (frame, (stream, permit)))
     });
     Response::from_parts(parts, Body::from_stream(bounded))
-}
-
-fn parse_bearer(value: &str) -> Option<&[u8]> {
-    let (scheme, token) = value.split_once(' ')?;
-    if !scheme.eq_ignore_ascii_case("Bearer")
-        || token.is_empty()
-        || token.bytes().any(|b| b.is_ascii_whitespace())
-    {
-        return None;
-    }
-    Some(token.as_bytes())
 }
 
 pub fn validate_http_bind(addr: SocketAddr, behind_tls_proxy: bool) -> Result<(), AgentError> {

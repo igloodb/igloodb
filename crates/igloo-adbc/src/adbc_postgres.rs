@@ -10,7 +10,14 @@ use arrow::datatypes::{DataType, TimeUnit};
 use arrow::record_batch::RecordBatch;
 
 // Using our project's error types
-use crate::errors::{IglooError, Result};
+#[derive(Debug, thiserror::Error)]
+pub enum AdbcDemoError {
+    #[error(transparent)]
+    Driver(#[from] adbc_core::error::Error),
+    #[error(transparent)]
+    Arrow(#[from] arrow::error::ArrowError),
+}
+type Result<T> = std::result::Result<T, AdbcDemoError>;
 
 pub async fn adbc_postgres_query_example(uri: &str, sql: &str) -> Result<()> {
     // The URI is deliberately not logged: it may embed credentials.
@@ -57,7 +64,7 @@ pub async fn adbc_postgres_query_example(uri: &str, sql: &str) -> Result<()> {
         }
         Err(arrow_error) => {
             log::error!(target: "adbc_example", "Failed to collect record batches: {arrow_error}");
-            return Err(IglooError::Arrow(arrow_error));
+            return Err(AdbcDemoError::Arrow(arrow_error));
         }
     }
 

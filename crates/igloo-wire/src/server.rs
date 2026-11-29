@@ -44,9 +44,9 @@ use pgwire::tokio::process_socket;
 use postgres_types::{FromSql, FromSqlOwned};
 use tokio::net::TcpListener;
 
-use crate::cache_layer::{Cache, CacheLookup};
-use crate::datafusion_engine::{DataFusionEngine, QueryDescription, ReadQuery};
-use crate::errors::Result;
+use igloo_core::cache_layer::{Cache, CacheLookup};
+use igloo_core::datafusion_engine::{DataFusionEngine, QueryDescription, ReadQuery};
+use igloo_core::errors::Result;
 
 /// Binds `listen_addr` and serves connections until the task is aborted.
 pub async fn serve(
@@ -889,11 +889,11 @@ impl PgWireServerHandlers for IglooHandlerFactory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cache_layer::normalize_query;
     use datafusion::arrow::array::{
         BooleanArray, Date32Array, Float64Array, Int64Array, StringArray, TimestampNanosecondArray,
     };
     use datafusion::arrow::datatypes::{Field, Schema as ArrowSchema};
+    use igloo_core::cache_layer::normalize_query;
     use pgwire::api::results::FieldFormat;
 
     fn field_infos(batch: &RecordBatch) -> Arc<Vec<FieldInfo>> {

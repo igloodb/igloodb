@@ -1,5 +1,5 @@
 // src/datafusion_engine.rs
-use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Schema as ArrowSchema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::catalog::memory::{MemoryCatalogProvider, MemorySchemaProvider};
 use datafusion::catalog::{CatalogProvider, SchemaProvider, TableProvider};
@@ -29,7 +29,7 @@ use crate::errors::{IglooError, Result};
 use crate::postgres_table::PostgresTable;
 
 /// Name of the Parquet-backed table in the default catalog.
-const ICEBERG_TABLE: &str = "iceberg";
+const ICEBERG_TABLE: &str = igloo_iceberg::LEGACY_TABLE;
 /// The legacy table name the demo binary and pre-F1.3 integration tests
 /// query. When a `my_pg_table` is discovered it is additionally registered
 /// under this alias for backward compatibility.
@@ -125,24 +125,7 @@ impl DataFusionEngine {
 
     /// Registers the Parquet files backing the Iceberg table as `iceberg`.
     fn register_iceberg_table(ctx: &SessionContext, parquet_path: &str) -> Result<()> {
-        // This schema must match the actual schema of the Parquet files.
-        let iceberg_schema = Arc::new(ArrowSchema::new(vec![
-            Field::new("user_id", DataType::Int64, false),
-            Field::new("data", DataType::Utf8, true),
-        ]));
-
-        let listing_options = ListingOptions::new(Arc::new(ParquetFormat::default()))
-            .with_file_extension(".parquet")
-            .with_target_partitions(num_cpus::get());
-
-        let table_url = ListingTableUrl::parse(parquet_path)?;
-
-        let listing_table_config = ListingTableConfig::new(table_url)
-            .with_listing_options(listing_options)
-            .with_schema(iceberg_schema);
-
-        let iceberg_table = Arc::new(ListingTable::try_new(listing_table_config)?);
-        ctx.register_table(ICEBERG_TABLE, iceberg_table)?;
+        igloo_iceberg::register_legacy_parquet(ctx, parquet_path)?;
         Ok(())
     }
 

@@ -1,13 +1,22 @@
 [workspace]
-members = ["."]
+members = [".", "crates/*"]
+default-members = [".", "crates/*"]
 resolver = "3"
 
 [workspace.package]
+version = "0.1.0"
+license = "MIT"
 edition = "2021"
 # Apache Iceberg 0.11 requires Rust 1.95. The msrv CI job tests this floor.
 rust-version = "1.95"
 
 [workspace.dependencies]
+igloo-core = { version = "0.1.0", path = "crates/igloo-core" }
+igloo-adbc = { version = "0.1.0", path = "crates/igloo-adbc" }
+igloo-wire = { version = "0.1.0", path = "crates/igloo-wire" }
+igloo-cli = { version = "0.1.0", path = "crates/igloo-cli" }
+igloo-auth = { version = "0.1.0", path = "crates/igloo-auth" }
+igloo-iceberg = { version = "0.1.0", path = "crates/igloo-iceberg" }
 # Iceberg 0.11's DataFusion adapter uses DataFusion 54 and Arrow 58. ADBC
 # accepts more than one Arrow major, so keep its lockfile on Arrow 58 as well.
 arrow = "58.4.2"
@@ -50,38 +59,28 @@ bytes = "1.12.2"
 
 [package]
 name = "igloo"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 authors = ["Igloo Contributors"]
 description = "An experimental SQL federation engine for developers and AI agents, built on DataFusion and Arrow."
-license = "MIT"
+license.workspace = true
 
 [dependencies]
-arrow.workspace = true
-datafusion.workspace = true
-adbc_core.workspace = true
-adbc_driver_manager.workspace = true
+igloo-core.workspace = true
+igloo-wire.workspace = true
+igloo-cli.workspace = true
 tokio.workspace = true
-tokio-postgres.workspace = true
-postgres-types.workspace = true
-serde_json.workspace = true
-uuid.workspace = true
-async-trait.workspace = true
-chrono.workspace = true
-serde.workspace = true
-toml.workspace = true
-thiserror.workspace = true
-log.workspace = true
-env_logger.workspace = true
-num_cpus.workspace = true
-pgwire.workspace = true
-pgwire-replication.workspace = true
-futures.workspace = true
-axum.workspace = true
-subtle.workspace = true
-rmcp = { workspace = true, features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
 
 [dev-dependencies]
-bytes.workspace = true
+arrow.workspace = true
+axum.workspace = true
+adbc_core.workspace = true
+adbc_driver_manager.workspace = true
+chrono.workspace = true
+datafusion.workspace = true
+pgwire-replication.workspace = true
+serde_json.workspace = true
+tokio-postgres.workspace = true
+uuid.workspace = true
 rmcp = { workspace = true, features = ["client", "transport-streamable-http-client", "transport-streamable-http-client-reqwest"] }
