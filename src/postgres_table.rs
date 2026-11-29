@@ -90,36 +90,9 @@ fn build_scan_sql(
     }
 }
 
-/// Decide the `LIMIT` to push to PostgreSQL given how many of the filters
-/// DataFusion handed to `scan` were actually translated into the `WHERE`.
-///
-/// # Why this rule is correct
-///
-/// All pushed filters are classified `Inexact`, so DataFusion re-applies every
-/// filter locally on top of the scan. An upstream `LIMIT` is applied *after*
-/// the upstream `WHERE` but *before* DataFusion's local re-filter. If any
-/// filter DataFusion gave us is **not** captured in the pushed `WHERE`, that
-/// filter is only applied locally, and it may discard rows that the upstream
-/// `LIMIT` already counted — so the upstream `LIMIT` could cut rows the query
-/// still needs. That is unsafe.
-///
-/// It is only safe to push the `LIMIT` when the pushed `WHERE` captures
-/// *every* filter (`translated == total`), because then the local re-filter
-/// removes nothing (our translations are semantically faithful), so
-/// `WHERE ... LIMIT n` upstream yields exactly what a local `LIMIT n` would.
-/// When `total == 0` this trivially holds and the bare `LIMIT` is pushed as
-/// before. Otherwise we conservatively drop the `LIMIT` and let DataFusion
-/// apply it locally.
-///
-/// In practice DataFusion never even offers a `LIMIT` to `scan` while an
-/// `Inexact` filter sits above the scan (the limit stays above the local
-/// `Filter`), so this is a belt-and-braces guarantee at the SQL layer.
-fn pushed_limit(limit: Option<usize>, translated: usize, total: usize) -> Option<usize> {
-    if translated == total {
-        limit
-    } else {
-        None
-    }
+/// A remote limit must not count rows that an inexact local filter can discard.
+fn pushed_limit(limit: Option<usize>, filters: &[Expr]) -> Option<usize> {
+    limit.filter(|_| filters.is_empty())
 }
 
 // Represents a table physically stored in PostgreSQL
@@ -176,7 +149,9 @@ impl PostgresTable {
     /// Builds a [`PostgresTable`] from an already-connected client. Lets
     /// callers (e.g. catalog registration) share one connection across many
     /// tables instead of opening one per table. Filter pushdown is enabled by
-    /// default; disable it with [`Self::with_filter_pushdown`].
+    /// default; disable it with [`Self::with_filter_pushdown`]. For text
+    /// comparisons, catalog schemas identify PostgreSQL text and varchar
+    /// fields via [`crate::catalog::PG_TYPE_META_KEY`].
     pub fn from_client(
         client: Arc<Client>,
         schema_name: &str,
@@ -225,9 +200,8 @@ impl TableProvider for PostgresTable {
 
     /// Classify each filter for pushdown. Everything translatable is reported
     /// [`TableProviderFilterPushDown::Inexact`] (never `Exact`): DataFusion
-    /// re-applies the filter locally, so a query's correctness never depends on
-    /// the fidelity of our SQL translation — pushdown is purely a row-reduction
-    /// optimization. Anything outside the supported grammar (or when pushdown
+    /// re-applies the filter locally, so our SQL translation must keep at
+    /// least every matching row. Anything outside the supported grammar (or when pushdown
     /// is disabled) is `Unsupported` and applied entirely by DataFusion.
     fn supports_filters_pushdown(
         &self,
@@ -270,9 +244,7 @@ impl TableProvider for PostgresTable {
             Vec::new()
         };
 
-        // Only push LIMIT when every filter DataFusion handed us made it into
-        // the WHERE (see `pushed_limit` for the correctness argument).
-        let effective_limit = pushed_limit(limit, where_conjuncts.len(), filters.len());
+        let effective_limit = pushed_limit(limit, filters);
 
         let query = build_scan_sql(
             &self.schema_name,
@@ -282,10 +254,12 @@ impl TableProvider for PostgresTable {
             effective_limit,
         );
 
-        // Log the generated SQL (structure only) at debug level. Predicate
-        // *values* live in the SQL string, so this stays at debug and never
-        // info, to avoid logging data at normal verbosity.
-        log::debug!("Executing scan query on Postgres: {}", query);
+        log::debug!(
+            "Executing PostgreSQL scan of {}.{} ({} pushed filters)",
+            self.schema_name,
+            self.table_name,
+            where_conjuncts.len()
+        );
 
         // A projection can be empty (e.g. `SELECT COUNT(*)`), in which case
         // DataFusion only needs the row count, not any column data.
@@ -623,26 +597,13 @@ mod tests {
         );
     }
 
-    // --- WHERE + LIMIT interaction rule (`pushed_limit`) ---------------------
-
     #[test]
-    fn pushed_limit_no_filters_keeps_limit() {
-        // 0 of 0 filters translated → safe to push the bare LIMIT.
-        assert_eq!(pushed_limit(Some(10), 0, 0), Some(10));
-        assert_eq!(pushed_limit(None, 0, 0), None);
-    }
+    fn remote_limit_requires_no_filters() {
+        use datafusion::logical_expr::{col, lit};
 
-    #[test]
-    fn pushed_limit_all_filters_translated_keeps_limit() {
-        // Every filter DataFusion gave us made it into the WHERE → safe.
-        assert_eq!(pushed_limit(Some(10), 2, 2), Some(10));
-    }
-
-    #[test]
-    fn pushed_limit_partial_translation_drops_limit() {
-        // A filter is only applied locally → pushing LIMIT upstream is unsafe.
-        assert_eq!(pushed_limit(Some(10), 1, 2), None);
-        assert_eq!(pushed_limit(Some(10), 0, 1), None);
+        assert_eq!(pushed_limit(Some(10), &[]), Some(10));
+        assert_eq!(pushed_limit(None, &[]), None);
+        assert_eq!(pushed_limit(Some(10), &[col("id").eq(lit(1i64))]), None);
     }
 
     /// Live-database integration tests through a real DataFusion

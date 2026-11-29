@@ -111,6 +111,7 @@ struct Entry {
 
 struct Inner {
     store: HashMap<String, Entry>,
+    generation: u64,
     tick: u64,
     hits: u64,
     misses: u64,
@@ -119,6 +120,16 @@ struct Inner {
 }
 
 type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
+
+pub(crate) enum CacheLookup {
+    Hit(Arc<Vec<RecordBatch>>),
+    Miss(CacheMiss),
+}
+
+pub(crate) struct CacheMiss {
+    key: String,
+    generation: u64,
+}
 
 /// Thread-safe query-result cache; share it as `Arc<Cache>`.
 pub struct Cache {
@@ -147,6 +158,7 @@ impl Cache {
         Self {
             inner: Mutex::new(Inner {
                 store: HashMap::new(),
+                generation: 0,
                 tick: 0,
                 hits: 0,
                 misses: 0,
@@ -160,71 +172,81 @@ impl Cache {
     }
 
     pub fn get(&self, sql: &str) -> Option<Arc<Vec<RecordBatch>>> {
-        let key = normalize_query(sql);
+        match self.lookup(normalize_query(sql)) {
+            CacheLookup::Hit(batches) => Some(batches),
+            CacheLookup::Miss(_) => None,
+        }
+    }
+
+    /// Looks up a canonical key and records the current generation on a miss.
+    pub(crate) fn lookup(&self, key: String) -> CacheLookup {
         let now = (self.clock)();
         let mut inner = self.inner.lock().expect("cache lock poisoned");
         inner.tick += 1;
         let tick = inner.tick;
 
-        enum Lookup {
-            Hit(Arc<Vec<RecordBatch>>),
-            Expired,
-            Absent,
-        }
-        let lookup = match inner.store.get_mut(&key) {
-            Some(entry) => {
-                if now.duration_since(entry.inserted_at) <= self.ttl {
-                    entry.last_used = tick;
-                    Lookup::Hit(entry.batches.clone())
-                } else {
-                    Lookup::Expired
-                }
-            }
-            None => Lookup::Absent,
-        };
-        match lookup {
-            Lookup::Hit(batches) => {
+        if let Some(entry) = inner.store.get_mut(&key) {
+            if now.duration_since(entry.inserted_at) < self.ttl {
+                entry.last_used = tick;
+                let batches = entry.batches.clone();
                 inner.hits += 1;
-                Some(batches)
+                return CacheLookup::Hit(batches);
             }
-            Lookup::Expired => {
-                inner.store.remove(&key);
-                inner.evictions_ttl += 1;
-                inner.misses += 1;
-                None
-            }
-            Lookup::Absent => {
-                inner.misses += 1;
-                None
-            }
+            inner.store.remove(&key);
+            inner.evictions_ttl += 1;
         }
+        inner.misses += 1;
+        CacheLookup::Miss(CacheMiss {
+            key,
+            generation: inner.generation,
+        })
     }
 
     pub fn set(&self, sql: &str, batches: Vec<RecordBatch>) {
         let key = normalize_query(sql);
         let now = (self.clock)();
         let mut inner = self.inner.lock().expect("cache lock poisoned");
+        self.insert(&mut inner, key, Arc::new(batches), now);
+    }
+
+    /// Stores a query result if invalidation did not occur during execution.
+    pub(crate) fn fill(&self, miss: CacheMiss, batches: Arc<Vec<RecordBatch>>) {
+        let now = (self.clock)();
+        let mut inner = self.inner.lock().expect("cache lock poisoned");
+        if miss.generation == inner.generation {
+            self.insert(&mut inner, miss.key, batches, now);
+        }
+    }
+
+    fn insert(&self, inner: &mut Inner, key: String, batches: Arc<Vec<RecordBatch>>, now: Instant) {
         inner.tick += 1;
         let tick = inner.tick;
 
-        // Evict the least-recently-used entry if inserting a NEW key would
-        // exceed capacity. O(n) scan — fine at the configured scales.
-        if !inner.store.contains_key(&key) && inner.store.len() >= self.max_entries {
-            if let Some(lru_key) = inner
+        // Prefer an expired victim over the least recently used live entry.
+        if inner.store.len() == self.max_entries && !inner.store.contains_key(&key) {
+            if let Some((victim, live)) = inner
                 .store
                 .iter()
-                .min_by_key(|(_, e)| e.last_used)
-                .map(|(k, _)| k.clone())
+                .map(|(key, entry)| {
+                    let live = now.duration_since(entry.inserted_at) < self.ttl;
+                    (key, live, entry.last_used)
+                })
+                .min_by_key(|&(_, live, last_used)| (live, last_used))
+                .map(|(key, live, _)| (key.clone(), live))
             {
-                inner.store.remove(&lru_key);
-                inner.evictions_lru += 1;
+                inner.store.remove(&victim);
+                if live {
+                    inner.evictions_lru += 1;
+                } else {
+                    inner.evictions_ttl += 1;
+                }
             }
         }
 
         inner.store.insert(
             key,
             Entry {
-                batches: Arc::new(batches),
+                batches,
                 inserted_at: now,
                 last_used: tick,
             },
@@ -236,6 +258,7 @@ impl Cache {
     pub fn clear(&self) {
         let mut inner = self.inner.lock().expect("cache lock poisoned");
         let evicted = inner.store.len();
+        inner.generation += 1;
         inner.store.clear();
         log::debug!("Cache cleared; {} entries evicted.", evicted);
     }
@@ -262,7 +285,7 @@ impl Cache {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_query, Cache};
+    use super::{normalize_query, Cache, CacheLookup};
     use datafusion::arrow::array::Int64Array;
     use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
     use datafusion::arrow::record_batch::RecordBatch;
@@ -388,6 +411,22 @@ mod tests {
         assert!(cache.get("a").is_none());
     }
 
+    #[test]
+    fn clear_rejects_in_flight_fills_even_when_cache_is_empty() {
+        let cache = small_cache();
+        let CacheLookup::Miss(stale) = cache.lookup(normalize_query("SELECT 1")) else {
+            panic!("expected a cache miss");
+        };
+        cache.clear();
+        cache.fill(stale, Arc::new(vec![batch(1)]));
+
+        let CacheLookup::Miss(fresh) = cache.lookup(normalize_query("SELECT 1")) else {
+            panic!("pre-invalidation result was cached");
+        };
+        cache.fill(fresh, Arc::new(vec![batch(2)]));
+        assert!(cache.get("SELECT 1").is_some());
+    }
+
     // --- LRU ---
 
     #[test]
@@ -421,11 +460,32 @@ mod tests {
         cache.set("SELECT 1", vec![batch(1)]);
         assert!(cache.get("SELECT 1").is_some(), "fresh entry hits");
 
-        *now.lock().unwrap() += Duration::from_secs(61);
+        *now.lock().unwrap() += Duration::from_secs(60);
         assert!(cache.get("SELECT 1").is_none(), "expired entry misses");
         let stats = cache.stats();
         assert_eq!(stats.evictions_ttl, 1);
         assert_eq!(stats.entries, 0);
+    }
+
+    #[test]
+    fn insertion_evicts_expired_entry_before_live_lru() {
+        let now = Arc::new(Mutex::new(Instant::now()));
+        let clock = now.clone();
+        let cache = Cache::with_clock(
+            2,
+            Duration::from_secs(60),
+            Arc::new(move || *clock.lock().unwrap()),
+        );
+        cache.set("old", vec![batch(1)]);
+        *now.lock().unwrap() += Duration::from_secs(30);
+        cache.set("live", vec![batch(2)]);
+        assert!(cache.get("old").is_some());
+
+        *now.lock().unwrap() += Duration::from_secs(30);
+        cache.set("new", vec![batch(3)]);
+        assert!(cache.get("live").is_some());
+        assert_eq!(cache.stats().evictions_ttl, 1);
+        assert_eq!(cache.stats().evictions_lru, 0);
     }
 
     // --- concurrency ---

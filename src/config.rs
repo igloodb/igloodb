@@ -45,7 +45,7 @@ impl fmt::Display for Secret {
 
 /// Shape of the optional `igloo.toml` file. Unknown keys are rejected so a
 /// typo fails loudly instead of being ignored.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileConfig {
     parquet_path: Option<String>,
@@ -62,7 +62,7 @@ struct FileConfig {
 }
 
 /// One `[[sources]]` entry in the config file.
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileSource {
     name: String,
@@ -175,8 +175,7 @@ impl Config {
             return Ok(FileConfig::default());
         }
         let raw = std::fs::read_to_string(&path)?;
-        toml::from_str(&raw)
-            .map_err(|e| IglooError::Config(format!("invalid config file {:?}: {}", path, e)))
+        parse_file_config(&raw, &path)
     }
 
     /// Resolves the final configuration from a parsed file and an
@@ -219,7 +218,9 @@ impl Config {
             cdc_path,
             postgres_sources,
             listen_addr,
-            cache_max_entries: cache_max_entries as usize,
+            cache_max_entries: usize::try_from(cache_max_entries).map_err(|_| {
+                IglooError::Config("cache_max_entries exceeds the platform limit".into())
+            })?,
             cache_ttl: std::time::Duration::from_secs(cache_ttl_seconds),
             cdc_poll_interval: std::time::Duration::from_secs(cdc_poll_seconds),
         };
@@ -273,15 +274,8 @@ impl Config {
                     .into(),
             ));
         }
-        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        validate_source_names(&self.postgres_sources)?;
         for source in &self.postgres_sources {
-            validate_source_name(&source.name)?;
-            if !seen.insert(source.name.as_str()) {
-                return Err(IglooError::Config(format!(
-                    "duplicate source name {:?}: source names must be unique",
-                    source.name
-                )));
-            }
             let uri = source.uri.expose();
             let looks_like_uri = uri.starts_with("postgres://") || uri.starts_with("postgresql://");
             let looks_like_kv = uri.contains('=');
@@ -342,6 +336,26 @@ impl Config {
             )
         })
     }
+}
+
+/// TOML errors can contain source excerpts and even offending string values,
+/// which may include database credentials. Report the location without them.
+fn parse_file_config(raw: &str, path: &str) -> Result<FileConfig> {
+    toml::from_str(raw).map_err(|e: toml::de::Error| {
+        let location = e.span().map(|span| {
+            let line = raw.as_bytes()[..span.start.min(raw.len())]
+                .iter()
+                .filter(|&&byte| byte == b'\n')
+                .count()
+                + 1;
+            format!(" at line {line}")
+        });
+        IglooError::Config(format!(
+            "invalid config file {:?}{}; check TOML syntax, field names and types",
+            path,
+            location.unwrap_or_default()
+        ))
+    })
 }
 
 /// Resolves the configured PostgreSQL sources from the two mutually
@@ -449,6 +463,20 @@ fn source_env(env: &impl Fn(&str) -> Option<String>, name: &str, suffix: &str) -
     env(&source_env_key(name, suffix))
 }
 
+pub(crate) fn validate_source_names(sources: &[PostgresSource]) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    for source in sources {
+        validate_source_name(&source.name)?;
+        if !seen.insert(source.name.as_str()) {
+            return Err(IglooError::Config(format!(
+                "duplicate source name {:?}: source names must be unique",
+                source.name
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// A source name must be usable as an unquoted SQL catalog name: DataFusion
 /// folds unquoted identifiers to lowercase, so an uppercase name would be
 /// unreachable as `<source>.<schema>.<table>`.
@@ -515,7 +543,10 @@ fn missing(key: &str, how: &str) -> IglooError {
 
 #[cfg(test)]
 mod tests {
-    use super::{Config, FileConfig, FileSource, PostgresSource, Secret, DEFAULT_SOURCE_NAME};
+    use super::{
+        parse_file_config, Config, FileConfig, FileSource, PostgresSource, Secret,
+        DEFAULT_SOURCE_NAME,
+    };
 
     fn no_env(_: &str) -> Option<String> {
         None
@@ -648,6 +679,17 @@ mod tests {
         .unwrap();
         assert_eq!(overridden.cache_max_entries, 16, "env beats file");
         assert_eq!(overridden.cache_ttl.as_secs(), 30, "file beats default");
+    }
+
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    fn cache_capacity_above_platform_limit_is_rejected() {
+        let file = FileConfig {
+            cache_max_entries: Some(u32::MAX as u64 + 1),
+            ..full_file()
+        };
+        let error = Config::from_sources(file, no_env).unwrap_err().to_string();
+        assert!(error.contains("cache_max_entries"), "{error}");
     }
 
     #[test]
@@ -1004,5 +1046,20 @@ mod tests {
     fn unknown_file_keys_are_rejected() {
         let err = toml::from_str::<FileConfig>("postgress_uri = \"typo\"");
         assert!(err.is_err(), "unknown keys must fail loudly");
+    }
+
+    #[test]
+    fn invalid_config_does_not_disclose_values() {
+        for raw in [
+            "postgres_uri = \"postgres://user:password@host/db\"\nunknown = true\n",
+            "cache_max_entries = \"password\"\n",
+        ] {
+            let error = match parse_file_config(raw, "igloo.toml") {
+                Ok(_) => panic!("invalid config accepted"),
+                Err(error) => error.to_string(),
+            };
+            assert!(error.contains("igloo.toml"));
+            assert!(!error.contains("password"), "{error}");
+        }
     }
 }

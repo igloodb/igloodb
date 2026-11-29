@@ -77,11 +77,12 @@ pub fn sql_daily_volume() -> String {
     )
 }
 
-/// Volume-weighted average price per asset per day.
+/// Volume-weighted average price per asset per day. A day with zero total
+/// volume has no VWAP and returns NULL.
 pub fn sql_daily_vwap() -> String {
     format!(
         "SELECT asset, date_trunc('day', ts) AS day, \
-         SUM(close * volume) / SUM(volume) AS vwap \
+         SUM(close * volume) / NULLIF(SUM(volume), 0) AS vwap \
          FROM {CRYPTO_TABLE} GROUP BY asset, date_trunc('day', ts) \
          ORDER BY asset, day"
     )
@@ -101,7 +102,8 @@ pub fn sql_sma(window: usize) -> String {
 /// Rolling sample standard deviation of hourly log returns over the trailing
 /// `window` candles — the usual "realized volatility" building block. The
 /// first candle of each asset has no previous close, so its log return is
-/// NULL and is ignored by the aggregate.
+/// NULL and is ignored by the aggregate. Non-positive closes cannot form a
+/// log return and likewise yield NULL.
 pub fn sql_rolling_volatility(window: usize) -> String {
     let preceding = window.saturating_sub(1);
     format!(
@@ -109,8 +111,11 @@ pub fn sql_rolling_volatility(window: usize) -> String {
          STDDEV_SAMP(log_return) OVER (PARTITION BY asset ORDER BY ts \
          ROWS BETWEEN {preceding} PRECEDING AND CURRENT ROW) AS volatility_{window} \
          FROM (SELECT asset, ts, \
-         LN(close / LAG(close) OVER (PARTITION BY asset ORDER BY ts)) AS log_return \
-         FROM {CRYPTO_TABLE}) r ORDER BY asset, ts"
+         CASE WHEN close > 0 AND previous_close > 0 \
+         THEN LN(close / previous_close) ELSE NULL END AS log_return \
+         FROM (SELECT asset, ts, close, \
+         LAG(close) OVER (PARTITION BY asset ORDER BY ts) AS previous_close \
+         FROM {CRYPTO_TABLE}) candles) r ORDER BY asset, ts"
     )
 }
 
@@ -118,7 +123,7 @@ pub fn sql_rolling_volatility(window: usize) -> String {
 /// as a negative fraction (e.g. -0.25 = a 25% drop from the running peak).
 pub fn sql_max_drawdown() -> String {
     format!(
-        "SELECT asset, MIN(close / running_max - 1.0) AS max_drawdown \
+        "SELECT asset, MIN(close / NULLIF(running_max, 0) - 1.0) AS max_drawdown \
          FROM (SELECT asset, close, \
          MAX(close) OVER (PARTITION BY asset ORDER BY ts \
          ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_max \
@@ -308,7 +313,7 @@ mod tests {
     fn sql_builders_pin_expected_strings() {
         assert_eq!(
             sql_max_drawdown(),
-            "SELECT asset, MIN(close / running_max - 1.0) AS max_drawdown \
+            "SELECT asset, MIN(close / NULLIF(running_max, 0) - 1.0) AS max_drawdown \
              FROM (SELECT asset, close, \
              MAX(close) OVER (PARTITION BY asset ORDER BY ts \
              ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_max \
@@ -321,7 +326,7 @@ mod tests {
              ROWS BETWEEN 23 PRECEDING AND CURRENT ROW) AS sma_24 \
              FROM crypto_ohlcv ORDER BY asset, ts"
         );
-        assert!(sql_daily_vwap().contains("SUM(close * volume) / SUM(volume)"));
+        assert!(sql_daily_vwap().contains("SUM(close * volume) / NULLIF(SUM(volume), 0)"));
     }
 
     #[tokio::test]
@@ -370,6 +375,68 @@ mod tests {
         // SMA(2): [100, 105, 104.5, 110].
         let batches = ctx.sql(&sql_sma(2)).await.unwrap().collect().await.unwrap();
         assert_eq!(f64_col(&batches, 3), vec![100.0, 105.0, 104.5, 110.0]);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn zero_volume_and_nonpositive_prices_do_not_create_invalid_metrics() {
+        let dir = temp_dir("zero_values");
+        let schema = crypto_ohlcv_schema();
+        let prices = vec![0.0, 0.0, 10.0, 0.0];
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(TimestampNanosecondArray::from(vec![0, 1, 2, 3])),
+                Arc::new(StringArray::from(vec!["BTC"; 4])),
+                Arc::new(Float64Array::from(prices.clone())),
+                Arc::new(Float64Array::from(prices.clone())),
+                Arc::new(Float64Array::from(prices.clone())),
+                Arc::new(Float64Array::from(prices)),
+                Arc::new(Float64Array::from(vec![0.0; 4])),
+            ],
+        )
+        .unwrap();
+        let file = std::fs::File::create(dir.join("fixture.parquet")).unwrap();
+        let mut writer = ArrowWriter::try_new(file, schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let ctx = ctx_over(&dir).await;
+
+        let vwap = ctx
+            .sql(&sql_daily_vwap())
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(vwap.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
+        assert!(
+            f64_col(&vwap, 2).is_empty(),
+            "zero-volume VWAP must be NULL"
+        );
+
+        let drawdown = ctx
+            .sql(&sql_max_drawdown())
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(f64_col(&drawdown, 1), vec![-1.0]);
+
+        let volatility = ctx
+            .sql(&sql_rolling_volatility(2))
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(volatility.iter().map(|b| b.num_rows()).sum::<usize>(), 4);
+        assert!(
+            f64_col(&volatility, 2).is_empty(),
+            "invalid returns must be NULL"
+        );
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -6,11 +6,11 @@ services:
       POSTGRES_PASSWORD: postgres
       POSTGRES_DB: mydb
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "mydb"]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -20,6 +20,8 @@ services:
       context: .
       dockerfile: Dockerfile
     image: igloo:latest
+    ports:
+      - "127.0.0.1:5442:5442"
     depends_on:
       postgres:
         condition: service_healthy
@@ -27,6 +29,7 @@ services:
       IGLOO_POSTGRES_URI: postgres://postgres:postgres@postgres:5432/mydb
       IGLOO_PARQUET_PATH: /app/dummy_iceberg_cdc/
       IGLOO_CDC_PATH: /app/dummy_iceberg_cdc
+      IGLOO_LISTEN_ADDR: 0.0.0.0:5442
 
 volumes:
   pgdata:
