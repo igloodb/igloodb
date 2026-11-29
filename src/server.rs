@@ -18,13 +18,14 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use datafusion::arrow::array::{
-    Array, BooleanArray, Date32Array, Float32Array, Float64Array, Int16Array, Int32Array,
-    Int64Array, StringArray, TimestampNanosecondArray,
+    Array, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Float32Array, Float64Array,
+    Int16Array, Int32Array, Int64Array, LargeBinaryArray, LargeStringArray, StringArray,
+    StringViewArray, TimestampNanosecondArray,
 };
 use datafusion::arrow::datatypes::{DataType, Date32Type, Schema, TimeUnit};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::scalar::ScalarValue;
-use futures::{stream, Sink};
+use futures::{stream, Sink, SinkExt};
 use pgwire::api::auth::noop::NoopStartupHandler;
 use pgwire::api::copy::NoopCopyHandler;
 use pgwire::api::portal::{Format, Portal};
@@ -35,16 +36,19 @@ use pgwire::api::results::{
 };
 use pgwire::api::stmt::{NoopQueryParser, StoredStatement};
 use pgwire::api::store::PortalStore;
-use pgwire::api::{ClientInfo, ClientPortalStore, NoopErrorHandler, PgWireServerHandlers, Type};
+use pgwire::api::{
+    ClientInfo, ClientPortalStore, NoopErrorHandler, PgWireServerHandlers, Type, DEFAULT_NAME,
+};
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
-use pgwire::messages::data::DataRow;
+use pgwire::messages::data::{DataRow, FORMAT_CODE_BINARY, FORMAT_CODE_TEXT};
+use pgwire::messages::extendedquery::{Bind, BindComplete};
 use pgwire::messages::PgWireBackendMessage;
 use pgwire::tokio::process_socket;
 use postgres_types::{FromSql, FromSqlOwned};
 use tokio::net::TcpListener;
 
-use crate::cache_layer::Cache;
-use crate::datafusion_engine::DataFusionEngine;
+use crate::cache_layer::{Cache, CacheLookup};
+use crate::datafusion_engine::{DataFusionEngine, QueryDescription, ReadQuery};
 use crate::errors::Result;
 
 /// Binds `listen_addr` and serves connections until the task is aborted.
@@ -97,15 +101,44 @@ struct IglooQueryHandler {
     cache: Arc<Cache>,
 }
 
-/// Only read-only statements may be served from (or populate) the cache;
-/// anything else could have side effects that must reach the engine.
-fn is_cacheable(query: &str) -> bool {
-    let head = query.trim_start();
-    let keyword: String = head
-        .chars()
-        .take_while(|c| c.is_ascii_alphabetic())
-        .collect();
-    keyword.eq_ignore_ascii_case("SELECT") || keyword.eq_ignore_ascii_case("WITH")
+impl IglooQueryHandler {
+    async fn describe(&self, sql: &str) -> PgWireResult<QueryDescription> {
+        let query = self
+            .engine
+            .plan_read_query(sql)
+            .await
+            .map_err(|e| user_error(e.to_string()))?;
+        DataFusionEngine::describe_plan(&query.plan).map_err(|e| user_error(e.to_string()))
+    }
+
+    async fn execute<'a>(
+        &self,
+        query: ReadQuery,
+        params: Vec<ScalarValue>,
+        format: &Format,
+    ) -> PgWireResult<Response<'a>> {
+        let miss = match query.cache_key.filter(|_| params.is_empty()) {
+            Some(key) => match self.cache.lookup(key) {
+                CacheLookup::Hit(batches) => {
+                    log::debug!("pgwire cache hit");
+                    return batches_to_response_in_format(batches, format);
+                }
+                CacheLookup::Miss(miss) => Some(miss),
+            },
+            None => None,
+        };
+        let batches = self
+            .engine
+            .execute_read_query(query.plan, params)
+            .await
+            .map(Arc::new)
+            .map_err(|e| user_error(e.to_string()))?;
+        let response = batches_to_response_in_format(batches.clone(), format)?;
+        if let Some(miss) = miss {
+            self.cache.fill(miss, batches);
+        }
+        Ok(response)
+    }
 }
 
 /// Startup without authentication: every connection is accepted. This is
@@ -122,24 +155,14 @@ impl SimpleQueryHandler for IglooQueryHandler {
     {
         log::debug!("pgwire query: {}", query);
 
-        if is_cacheable(query) {
-            if let Some(batches) = self.cache.get(query) {
-                log::debug!("pgwire cache hit");
-                return Ok(vec![batches_to_response(&batches)?]);
-            }
-        }
-
-        // A failed query becomes an ErrorResponse; pgwire keeps the
-        // connection alive for the next query.
-        let batches = self
+        let query = self
             .engine
-            .query(query)
+            .plan_read_query(query)
             .await
             .map_err(|e| user_error(e.to_string()))?;
-        let response = batches_to_response(&batches)?;
-        if is_cacheable(query) {
-            self.cache.set(query, batches);
-        }
+        let response = self
+            .execute(query, Vec::new(), &Format::UnifiedText)
+            .await?;
         Ok(vec![response])
     }
 }
@@ -151,6 +174,27 @@ impl ExtendedQueryHandler for IglooQueryHandler {
 
     fn query_parser(&self) -> Arc<Self::QueryParser> {
         Arc::new(NoopQueryParser)
+    }
+
+    async fn on_bind<C>(&self, client: &mut C, message: Bind) -> PgWireResult<()>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore<Statement = Self::Statement>,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        validate_bind_formats(&message)?;
+        let statement_name = message.statement_name.as_deref().unwrap_or(DEFAULT_NAME);
+        let statement = client
+            .portal_store()
+            .get_statement(statement_name)
+            .ok_or_else(|| PgWireError::StatementNotFound(statement_name.to_owned()))?;
+        let portal = Portal::try_new(&message, statement)?;
+        client.portal_store().put_portal(Arc::new(portal));
+        client
+            .send(PgWireBackendMessage::BindComplete(BindComplete::new()))
+            .await?;
+        Ok(())
     }
 
     /// Reports statement metadata without executing: inferred parameter
@@ -167,11 +211,7 @@ impl ExtendedQueryHandler for IglooQueryHandler {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        let described = self
-            .engine
-            .describe_query(&target.statement)
-            .await
-            .map_err(|e| user_error(e.to_string()))?;
+        let described = self.describe(&target.statement).await?;
         let fields = schema_to_field_infos(described.schema.as_ref(), &Format::UnifiedText)?;
         let parameters = describe_parameters(&target.parameter_types, &described.param_types);
         Ok(DescribeStatementResponse::new(
@@ -191,11 +231,7 @@ impl ExtendedQueryHandler for IglooQueryHandler {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        let described = self
-            .engine
-            .describe_query(&target.statement.statement)
-            .await
-            .map_err(|e| user_error(e.to_string()))?;
+        let described = self.describe(&target.statement.statement).await?;
         let fields =
             schema_to_field_infos(described.schema.as_ref(), &target.result_column_format)?;
         Ok(DescribePortalResponse::new((*fields).clone()))
@@ -226,39 +262,16 @@ impl ExtendedQueryHandler for IglooQueryHandler {
         let sql: &str = portal.statement.statement.as_str();
         log::debug!("pgwire extended query (portal {:?}): {}", portal.name, sql);
 
-        let cacheable = portal.parameter_len() == 0 && is_cacheable(sql);
-        if cacheable {
-            if let Some(batches) = self.cache.get(sql) {
-                log::debug!("pgwire cache hit");
-                return batches_to_response_in_format(&batches, &portal.result_column_format);
-            }
-        }
-
-        // With parameters, plan once first so values decode against the
-        // engine-inferred placeholder types before execution binds them.
-        let params = if portal.parameter_len() == 0 {
-            Vec::new()
-        } else {
-            let described = self
-                .engine
-                .describe_query(sql)
-                .await
-                .map_err(|e| user_error(e.to_string()))?;
-            decode_portal_params(portal, &described.param_types)?
-        };
-
-        // A failed query becomes an ErrorResponse; pgwire keeps the
-        // connection alive for the next query.
-        let batches = self
+        let query = self
             .engine
-            .query_with_params(sql, params)
+            .plan_read_query(sql)
             .await
             .map_err(|e| user_error(e.to_string()))?;
-
-        if cacheable {
-            self.cache.set(sql, batches.clone());
-        }
-        batches_to_response_in_format(&batches, &portal.result_column_format)
+        let inferred = DataFusionEngine::parameter_types(&query.plan)
+            .map_err(|e| user_error(e.to_string()))?;
+        let params = decode_portal_params(portal, &inferred)?;
+        self.execute(query, params, &portal.result_column_format)
+            .await
     }
 }
 
@@ -272,7 +285,7 @@ fn describe_parameters(declared: &[Type], inferred: &[Option<DataType>]) -> Vec<
             Some(t) if *t != Type::UNKNOWN => t.clone(),
             _ => inferred
                 .get(i)
-                .and_then(|dt| dt.as_ref().and_then(arrow_to_pg_type))
+                .and_then(|dt| dt.as_ref().and_then(|dt| map_arrow_type(dt).ok()))
                 .unwrap_or(Type::UNKNOWN),
         })
         .collect()
@@ -288,18 +301,12 @@ fn user_error(message: String) -> PgWireError {
     )))
 }
 
-/// Converts collected Arrow batches into a pgwire response, encoding every
-/// column in text format (the simple-query protocol's fixed encoding).
-fn batches_to_response<'a>(batches: &[RecordBatch]) -> PgWireResult<Response<'a>> {
-    batches_to_response_in_format(batches, &Format::UnifiedText)
-}
-
 /// Converts collected Arrow batches into a pgwire response honoring the
 /// portal's requested result-column format: extended-protocol clients may
 /// ask for binary encodings per column (tokio-postgres always does), and
 /// sending text where binary was negotiated breaks client decoding.
 fn batches_to_response_in_format<'a>(
-    batches: &[RecordBatch],
+    batches: Arc<Vec<RecordBatch>>,
     result_format: &Format,
 ) -> PgWireResult<Response<'a>> {
     let Some(first) = batches.first() else {
@@ -308,14 +315,11 @@ fn batches_to_response_in_format<'a>(
 
     let fields = schema_to_field_infos(first.schema().as_ref(), result_format)?;
 
-    let mut rows: Vec<PgWireResult<DataRow>> = Vec::new();
-    for batch in batches {
-        rows.extend(
-            encode_batch_rows(fields.clone(), batch)?
-                .into_iter()
-                .map(Ok),
-        );
-    }
+    let row_fields = fields.clone();
+    // Own cheap Arrow buffer references and encode each row as pgwire writes
+    // it, rather than holding a second copy of the whole result in memory.
+    let rows = (0..batches.len())
+        .flat_map(move |idx| encode_batch_rows(row_fields.clone(), batches[idx].clone()));
 
     Ok(Response::Query(QueryResponse::new(
         fields,
@@ -324,12 +328,12 @@ fn batches_to_response_in_format<'a>(
 }
 
 /// Builds the pgwire field list for a statement's Arrow output schema in
-/// the requested column formats. `DataType::Binary` result columns are not
-/// supported over either wire encoding yet and are rejected here.
+/// the requested column formats.
 fn schema_to_field_infos(
     schema: &Schema,
     result_format: &Format,
 ) -> PgWireResult<Arc<Vec<FieldInfo>>> {
+    validate_format_count(result_format, schema.fields().len(), "result column")?;
     let fields: Vec<FieldInfo> = schema
         .fields()
         .iter()
@@ -355,27 +359,16 @@ fn map_arrow_type(dt: &DataType) -> PgWireResult<Type> {
         DataType::Int64 => Ok(Type::INT8),
         DataType::Float32 => Ok(Type::FLOAT4),
         DataType::Float64 => Ok(Type::FLOAT8),
-        DataType::Utf8 => Ok(Type::VARCHAR),
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => Ok(Type::VARCHAR),
         DataType::Boolean => Ok(Type::BOOL),
         DataType::Date32 => Ok(Type::DATE),
-        DataType::Timestamp(TimeUnit::Nanosecond, _) => Ok(Type::TIMESTAMP),
+        DataType::Timestamp(TimeUnit::Nanosecond, None) => Ok(Type::TIMESTAMP),
+        DataType::Timestamp(TimeUnit::Nanosecond, Some(_)) => Ok(Type::TIMESTAMPTZ),
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => Ok(Type::BYTEA),
         other => Err(user_error(format!(
             "column type {:?} is not supported over the pgwire endpoint yet",
             other
         ))),
-    }
-}
-
-/// Inverse of [`map_arrow_type`] for types we can also decode from bind
-/// parameters; `None` means "no PostgreSQL spelling" (reported UNKNOWN).
-///
-/// Deliberately wider than [`map_arrow_type`]: `bytea` values are accepted
-/// as parameters (decoded to Arrow `Binary`) while Binary *result* columns
-/// stay unsupported over the wire until row encoding learns them.
-fn arrow_to_pg_type(dt: &DataType) -> Option<Type> {
-    match dt {
-        DataType::Binary => Some(Type::BYTEA),
-        other => map_arrow_type(other).ok(),
     }
 }
 
@@ -388,13 +381,51 @@ fn pg_type_to_arrow(ty: &Type) -> Option<DataType> {
         Type::INT8 => Some(DataType::Int64),
         Type::FLOAT4 => Some(DataType::Float32),
         Type::FLOAT8 => Some(DataType::Float64),
-        Type::TEXT | Type::VARCHAR | Type::BPCHAR => Some(DataType::Utf8),
+        Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME => Some(DataType::Utf8),
         Type::BOOL => Some(DataType::Boolean),
         Type::DATE => Some(DataType::Date32),
         Type::TIMESTAMP => Some(DataType::Timestamp(TimeUnit::Nanosecond, None)),
+        Type::TIMESTAMPTZ => Some(DataType::Timestamp(
+            TimeUnit::Nanosecond,
+            Some("UTC".into()),
+        )),
         Type::BYTEA => Some(DataType::Binary),
         _ => None,
     }
+}
+
+fn validate_bind_formats(bind: &Bind) -> PgWireResult<()> {
+    if bind.parameter_format_codes.len() > 1
+        && bind.parameter_format_codes.len() != bind.parameters.len()
+    {
+        return Err(user_error(format!(
+            "bind sent {} parameter format codes for {} parameters",
+            bind.parameter_format_codes.len(),
+            bind.parameters.len()
+        )));
+    }
+    for code in bind
+        .parameter_format_codes
+        .iter()
+        .chain(&bind.result_column_format_codes)
+    {
+        if !matches!(*code, FORMAT_CODE_TEXT | FORMAT_CODE_BINARY) {
+            return Err(user_error(format!("unsupported bind format code {code}")));
+        }
+    }
+    Ok(())
+}
+
+fn validate_format_count(format: &Format, count: usize, field: &str) -> PgWireResult<()> {
+    if let Format::Individual(codes) = format {
+        if codes.len() != count {
+            return Err(user_error(format!(
+                "bind sent {} {field} format codes for {count} {field}s",
+                codes.len()
+            )));
+        }
+    }
+    Ok(())
 }
 
 // --- extended-query parameter decoding -------------------------------------
@@ -423,20 +454,65 @@ fn decode_portal_params(
         )));
     }
 
-    let mut scalars = Vec::with_capacity(count);
-    for idx in 0..count {
-        // Precedence: what the engine inferred > what the client declared >
-        // treat as text (Postgres's own fallback for untyped parameters).
-        let inferred = expected.get(idx).cloned().flatten().or_else(|| {
-            portal.statement.parameter_types.get(idx).and_then(|t| {
-                (*t != Type::UNKNOWN)
-                    .then_some(())
-                    .and_then(|_| pg_type_to_arrow(t))
-            })
-        });
-        scalars.push(decode_portal_param(portal, idx, inferred)?);
+    validate_format_count(&portal.parameter_format, count, "parameter")?;
+    expected
+        .iter()
+        .enumerate()
+        .map(|(idx, inferred)| {
+            let declared = portal.statement.parameter_types.get(idx);
+            let wire_type = match declared {
+                Some(ty) if *ty != Type::UNKNOWN => {
+                    Some(pg_type_to_arrow(ty).ok_or_else(|| {
+                        param_decode_error(idx, format!("PostgreSQL type {ty} is not supported"))
+                    })?)
+                }
+                _ => inferred.clone(),
+            };
+            // Arrow's variable-width layouts share one PostgreSQL encoding.
+            let wire_type = match (&wire_type, inferred) {
+                (Some(DataType::Utf8), Some(ty)) if ty.is_string() => Some(ty.clone()),
+                (
+                    Some(DataType::Binary),
+                    Some(ty @ (DataType::LargeBinary | DataType::BinaryView)),
+                ) => Some(ty.clone()),
+                _ => wire_type,
+            };
+            // Decode using the type advertised to the client. DataFusion
+            // then needs the scalar in the type inferred for its expression.
+            let scalar = decode_portal_param(portal, idx, wire_type)?;
+            match inferred {
+                Some(ty) if scalar.data_type() != *ty => coerce_bound_parameter(scalar, ty, idx),
+                _ => Ok(scalar),
+            }
+        })
+        .collect()
+}
+
+fn coerce_bound_parameter(
+    scalar: ScalarValue,
+    target: &DataType,
+    idx: usize,
+) -> PgWireResult<ScalarValue> {
+    let source = scalar.data_type();
+    let supported = source.is_integer() && target.is_integer()
+        || matches!((&source, target), (DataType::Float32, DataType::Float64))
+        || matches!(
+            (&source, target),
+            (
+                DataType::Timestamp(TimeUnit::Nanosecond, Some(_)),
+                DataType::Timestamp(TimeUnit::Nanosecond, Some(_))
+            )
+        );
+    if !supported {
+        return Err(param_decode_error(
+            idx,
+            format!("cannot coerce declared type {source} to inferred type {target}"),
+        ));
     }
-    Ok(scalars)
+    // DataFusion's cast_to rejects out-of-range integer conversions.
+    scalar
+        .cast_to(target)
+        .map_err(|e| param_decode_error(idx, e))
 }
 
 /// Decodes the parameter at `idx` of an already length-checked portal.
@@ -473,10 +549,14 @@ fn null_scalar(expected: Option<DataType>) -> ScalarValue {
         Some(DataType::Float64) => ScalarValue::Float64(None),
         Some(DataType::Boolean) => ScalarValue::Boolean(None),
         Some(DataType::Date32) => ScalarValue::Date32(None),
-        Some(DataType::Timestamp(TimeUnit::Nanosecond, _)) => {
-            ScalarValue::TimestampNanosecond(None, None)
+        Some(DataType::Timestamp(TimeUnit::Nanosecond, timezone)) => {
+            ScalarValue::TimestampNanosecond(None, timezone)
         }
         Some(DataType::Binary) => ScalarValue::Binary(None),
+        Some(DataType::LargeBinary) => ScalarValue::LargeBinary(None),
+        Some(DataType::BinaryView) => ScalarValue::BinaryView(None),
+        Some(DataType::LargeUtf8) => ScalarValue::LargeUtf8(None),
+        Some(DataType::Utf8View) => ScalarValue::Utf8View(None),
         _ => ScalarValue::Utf8(None),
     }
 }
@@ -559,13 +639,17 @@ fn decode_scalar_value(
             }?;
             Ok(ScalarValue::Date32(Some(Date32Type::from_naive_date(date))))
         }
-        Some(DataType::Timestamp(TimeUnit::Nanosecond, _)) => {
+        Some(DataType::Timestamp(TimeUnit::Nanosecond, timezone)) => {
             let ts = if is_text {
                 let s = std::str::from_utf8(raw)
                     .map_err(|_| param_decode_error(idx, "value is not valid UTF-8"))?;
                 parse_timestamp_text(s).ok_or_else(|| {
                     param_decode_error(idx, format!("{s:?} is not a supported timestamp spelling"))
                 })?
+            } else if timezone.is_some() {
+                chrono::DateTime::<chrono::Utc>::from_sql(&Type::TIMESTAMPTZ, raw)
+                    .map_err(|e| param_decode_error(idx, e))?
+                    .naive_utc()
             } else {
                 chrono::NaiveDateTime::from_sql(&Type::TIMESTAMP, raw)
                     .map_err(|e| param_decode_error(idx, e))?
@@ -573,9 +657,9 @@ fn decode_scalar_value(
             let nanos = ts.and_utc().timestamp_nanos_opt().ok_or_else(|| {
                 param_decode_error(idx, "timestamp is out of range for nanosecond precision")
             })?;
-            Ok(ScalarValue::TimestampNanosecond(Some(nanos), None))
+            Ok(ScalarValue::TimestampNanosecond(Some(nanos), timezone))
         }
-        Some(DataType::Binary) => {
+        Some(DataType::Binary | DataType::LargeBinary | DataType::BinaryView) => {
             let bytes = if is_text {
                 parse_bytea_hex(
                     std::str::from_utf8(raw)
@@ -587,7 +671,11 @@ fn decode_scalar_value(
             } else {
                 Vec::<u8>::from_sql(&Type::BYTEA, raw).map_err(|e| param_decode_error(idx, e))?
             };
-            Ok(ScalarValue::Binary(Some(bytes)))
+            Ok(match expected {
+                Some(DataType::LargeBinary) => ScalarValue::LargeBinary(Some(bytes)),
+                Some(DataType::BinaryView) => ScalarValue::BinaryView(Some(bytes)),
+                _ => ScalarValue::Binary(Some(bytes)),
+            })
         }
         // Utf8, untyped (inference had no context), and any other mapped
         // type fall back to text: Postgres resolves unknown-typed
@@ -596,7 +684,11 @@ fn decode_scalar_value(
             let s = std::str::from_utf8(raw)
                 .map_err(|_| param_decode_error(idx, "value is not valid UTF-8"))?
                 .to_owned();
-            Ok(ScalarValue::Utf8(Some(s)))
+            Ok(match expected {
+                Some(DataType::LargeUtf8) => ScalarValue::LargeUtf8(Some(s)),
+                Some(DataType::Utf8View) => ScalarValue::Utf8View(Some(s)),
+                _ => ScalarValue::Utf8(Some(s)),
+            })
         }
     }
 }
@@ -640,27 +732,48 @@ fn parse_bool_text(s: &str) -> Option<bool> {
 
 /// Parses the common textual timestamp spellings into a naive datetime:
 /// `YYYY-MM-DD HH:MM:SS[.f]`, ISO `T` separator, date-only (midnight), or
-/// a full RFC 3339 offset form (converted to UTC).
+/// an offset form (converted to UTC).
 fn parse_timestamp_text(s: &str) -> Option<chrono::NaiveDateTime> {
     let s = s.trim();
+    if let Some(ts) = parse_naive_timestamp_text(s) {
+        return Some(ts);
+    }
+    if let Ok(ts) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Some(ts.naive_utc());
+    }
+    // %#z accepts PostgreSQL's hour-only offsets and offsets with minutes.
+    for fmt in ["%Y-%m-%d %H:%M:%S%.f%#z", "%Y-%m-%dT%H:%M:%S%.f%#z"] {
+        if let Ok(ts) = chrono::DateTime::parse_from_str(s, fmt) {
+            return Some(ts.naive_utc());
+        }
+    }
+    // PostgreSQL also accepts seconds in historical timezone offsets.
+    let (local, offset) = s.split_at(s.rfind(['+', '-'])?);
+    let offset_time = chrono::NaiveTime::parse_from_str(&offset[1..], "%H:%M:%S").ok()?;
+    let seconds = i64::from(chrono::Timelike::num_seconds_from_midnight(&offset_time));
+    let seconds = if offset.starts_with('-') {
+        -seconds
+    } else {
+        seconds
+    };
+    parse_naive_timestamp_text(local.trim_end())?
+        .checked_sub_signed(chrono::TimeDelta::seconds(seconds))
+}
+
+fn parse_naive_timestamp_text(s: &str) -> Option<chrono::NaiveDateTime> {
     for fmt in [
         "%Y-%m-%d %H:%M:%S%.f",
         "%Y-%m-%dT%H:%M:%S%.f",
         "%Y-%m-%d %H:%M",
         "%Y-%m-%dT%H:%M",
-        "%Y-%m-%d",
     ] {
         if let Ok(ts) = chrono::NaiveDateTime::parse_from_str(s, fmt) {
             return Some(ts);
         }
-        if let Ok(date) = chrono::NaiveDate::parse_from_str(s, fmt) {
-            return date.and_hms_opt(0, 0, 0);
-        }
     }
-    // Offset form ("2024-01-15T10:00:00Z" / "+02:00") → UTC naive.
-    chrono::DateTime::parse_from_rfc3339(s)
-        .ok()
-        .map(|dt| dt.naive_utc())
+    chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+        .ok()?
+        .and_hms_opt(0, 0, 0)
 }
 
 /// Decodes PostgreSQL hex-format bytea text (`"\x48656c6c6f"`, prefix
@@ -676,20 +789,18 @@ fn parse_bytea_hex(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-/// Encodes every row of `batch` in PostgreSQL text format.
+/// Encodes each row of `batch` in the negotiated column formats.
 fn encode_batch_rows(
     fields: Arc<Vec<FieldInfo>>,
-    batch: &RecordBatch,
-) -> PgWireResult<Vec<DataRow>> {
-    let mut rows = Vec::with_capacity(batch.num_rows());
-    for row_idx in 0..batch.num_rows() {
+    batch: RecordBatch,
+) -> impl Iterator<Item = PgWireResult<DataRow>> {
+    (0..batch.num_rows()).map(move |row_idx| {
         let mut encoder = DataRowEncoder::new(fields.clone());
         for column in batch.columns() {
             encode_cell(&mut encoder, column.as_ref(), row_idx)?;
         }
-        rows.push(encoder.finish()?);
-    }
-    Ok(rows)
+        encoder.finish()
+    })
 }
 
 fn encode_cell(
@@ -712,6 +823,11 @@ fn encode_cell(
         DataType::Float32 => encode_primitive!(Float32Array),
         DataType::Float64 => encode_primitive!(Float64Array),
         DataType::Utf8 => encode_primitive!(StringArray),
+        DataType::LargeUtf8 => encode_primitive!(LargeStringArray),
+        DataType::Utf8View => encode_primitive!(StringViewArray),
+        DataType::Binary => encode_primitive!(BinaryArray),
+        DataType::LargeBinary => encode_primitive!(LargeBinaryArray),
+        DataType::BinaryView => encode_primitive!(BinaryViewArray),
         DataType::Boolean => encode_primitive!(BooleanArray),
         DataType::Date32 => {
             let array = column.as_any().downcast_ref::<Date32Array>().unwrap();
@@ -725,14 +841,18 @@ fn encode_cell(
                 .transpose()?;
             encoder.encode_field(&value)
         }
-        DataType::Timestamp(TimeUnit::Nanosecond, _) => {
+        DataType::Timestamp(TimeUnit::Nanosecond, timezone) => {
             let array = column
                 .as_any()
                 .downcast_ref::<TimestampNanosecondArray>()
                 .unwrap();
             let value = (!array.is_null(row_idx))
-                .then(|| chrono::DateTime::from_timestamp_nanos(array.value(row_idx)).naive_utc());
-            encoder.encode_field(&value)
+                .then(|| chrono::DateTime::from_timestamp_nanos(array.value(row_idx)));
+            if timezone.is_some() {
+                encoder.encode_field(&value)
+            } else {
+                encoder.encode_field(&value.map(|ts| ts.naive_utc()))
+            }
         }
         // map_arrow_type already rejected everything else at schema time.
         other => Err(user_error(format!(
@@ -828,7 +948,206 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_arrow_types() {
-        assert!(map_arrow_type(&DataType::Binary).is_err());
+        assert!(map_arrow_type(&DataType::UInt64).is_err());
+    }
+
+    #[test]
+    fn validates_bind_format_codes_and_counts() {
+        let bind = Bind::new(None, None, vec![0, 1], vec![None, None], vec![1]);
+        validate_bind_formats(&bind).unwrap();
+        let bad_count = Bind::new(None, None, vec![0, 1], vec![None], vec![]);
+        assert!(validate_bind_formats(&bad_count).is_err());
+        let bad_code = Bind::new(None, None, vec![], vec![], vec![2]);
+        assert!(validate_bind_formats(&bad_code).is_err());
+
+        let schema = ArrowSchema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int32, false),
+        ]);
+        let fields = schema_to_field_infos(&schema, &Format::Individual(vec![0, 1])).unwrap();
+        assert_eq!(fields[0].format(), FieldFormat::Text);
+        assert_eq!(fields[1].format(), FieldFormat::Binary);
+        assert!(schema_to_field_infos(&schema, &Format::Individual(vec![])).is_err());
+    }
+
+    #[test]
+    fn decodes_declared_wire_type_before_converting_to_inferred_type() {
+        let statement = Arc::new(StoredStatement::new(
+            "test".into(),
+            "SELECT $1".into(),
+            vec![Type::INT4],
+        ));
+        let parameter = Some(binary_bytes(&42i32, &Type::INT4).into());
+        let bind = Bind::new(None, None, vec![1], vec![parameter], vec![]);
+        let portal = Portal::try_new(&bind, statement).unwrap();
+        assert_eq!(
+            decode_portal_params(&portal, &[Some(DataType::Int64)]).unwrap(),
+            [ScalarValue::Int64(Some(42))]
+        );
+        assert!(decode_portal_params(&portal, &[]).is_err());
+        assert!(
+            coerce_bound_parameter(ScalarValue::Float64(Some(42.5)), &DataType::Int64, 0).is_err()
+        );
+        assert!(
+            coerce_bound_parameter(ScalarValue::Int64(Some(i64::MAX)), &DataType::Int32, 0)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn decodes_declared_name_parameters_as_text() {
+        let statement = Arc::new(StoredStatement::new(
+            "test".into(),
+            "SELECT $1".into(),
+            vec![Type::NAME],
+        ));
+        let parameter = Some(binary_bytes(&"example", &Type::NAME).into());
+        let bind = Bind::new(None, None, vec![1], vec![parameter], vec![]);
+        let portal = Portal::try_new(&bind, statement).unwrap();
+        assert_eq!(
+            decode_portal_params(&portal, &[Some(DataType::Utf8)]).unwrap(),
+            [ScalarValue::Utf8(Some("example".into()))]
+        );
+    }
+
+    #[test]
+    fn encodes_binary_and_timezone_aware_columns_in_both_formats() {
+        let timezone = Some("UTC".into());
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("bytes", DataType::Binary, true),
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Nanosecond, timezone.clone()),
+                true,
+            ),
+        ]));
+        let ts_nanos = 1_705_312_800_000_000_000;
+        let bytes = [0, 255];
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(BinaryArray::from(vec![Some(bytes.as_slice()), None])),
+                Arc::new(
+                    TimestampNanosecondArray::from(vec![Some(ts_nanos), None])
+                        .with_timezone_opt(timezone),
+                ),
+            ],
+        )
+        .unwrap();
+
+        for format in [Format::UnifiedText, Format::UnifiedBinary] {
+            let fields = schema_to_field_infos(&schema, &format).unwrap();
+            assert_eq!(fields[0].datatype(), &Type::BYTEA);
+            assert_eq!(fields[1].datatype(), &Type::TIMESTAMPTZ);
+            let rows = encode_batch_rows(fields.clone(), batch.clone())
+                .collect::<PgWireResult<Vec<_>>>()
+                .unwrap();
+            let timestamp = chrono::DateTime::from_timestamp_nanos(ts_nanos);
+            assert_eq!(
+                rows[0],
+                expected_row(fields.clone(), |e| {
+                    e.encode_field(&Some(bytes.as_slice()))?;
+                    e.encode_field(&Some(timestamp))
+                })
+            );
+            assert_eq!(
+                rows[1],
+                expected_row(fields, |e| {
+                    e.encode_field(&None::<&[u8]>)?;
+                    e.encode_field(&None::<chrono::DateTime<chrono::Utc>>)
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn encodes_and_binds_arrow_view_and_large_variable_width_types() {
+        let types = [
+            DataType::Utf8View,
+            DataType::LargeUtf8,
+            DataType::BinaryView,
+            DataType::LargeBinary,
+        ];
+        let pg_types = [Type::VARCHAR, Type::VARCHAR, Type::BYTEA, Type::BYTEA];
+        let schema = Arc::new(ArrowSchema::new(
+            types
+                .iter()
+                .enumerate()
+                .map(|(index, ty)| Field::new(format!("column{index}"), ty.clone(), true))
+                .collect::<Vec<_>>(),
+        ));
+        let text = "text longer than twelve bytes";
+        let binary = &[0, 255][..];
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringViewArray::from(vec![Some(text), None])),
+                Arc::new(LargeStringArray::from(vec![Some(text), None])),
+                Arc::new(BinaryViewArray::from(vec![Some(binary), None])),
+                Arc::new(LargeBinaryArray::from(vec![Some(binary), None])),
+            ],
+        )
+        .unwrap();
+
+        let inferred = types.map(Some);
+        for (code, format, binary_parameter) in [
+            (0, Format::UnifiedText, &b"\\x00ff"[..]),
+            (1, Format::UnifiedBinary, binary),
+        ] {
+            let fields = schema_to_field_infos(&schema, &format).unwrap();
+            assert!(fields.iter().map(FieldInfo::datatype).eq(pg_types.iter()));
+            let rows = encode_batch_rows(fields.clone(), batch.clone())
+                .collect::<PgWireResult<Vec<_>>>()
+                .unwrap();
+            assert_eq!(
+                rows[0],
+                expected_row(fields.clone(), |e| {
+                    e.encode_field(&Some(text))?;
+                    e.encode_field(&Some(text))?;
+                    e.encode_field(&Some(binary))?;
+                    e.encode_field(&Some(binary))
+                })
+            );
+            assert_eq!(
+                rows[1],
+                expected_row(fields, |e| {
+                    e.encode_field(&None::<&str>)?;
+                    e.encode_field(&None::<&str>)?;
+                    e.encode_field(&None::<&[u8]>)?;
+                    e.encode_field(&None::<&[u8]>)
+                })
+            );
+
+            for declared in [vec![], pg_types.to_vec()] {
+                let statement = Arc::new(StoredStatement::new(
+                    "test".into(),
+                    "SELECT $1, $2, $3, $4".into(),
+                    declared,
+                ));
+                let bind = Bind::new(
+                    None,
+                    None,
+                    vec![code],
+                    vec![
+                        Some(bytes::Bytes::copy_from_slice(text.as_bytes())),
+                        None,
+                        Some(bytes::Bytes::copy_from_slice(binary_parameter)),
+                        None,
+                    ],
+                    vec![],
+                );
+                let portal = Portal::try_new(&bind, statement).unwrap();
+                assert_eq!(
+                    decode_portal_params(&portal, &inferred).unwrap(),
+                    [
+                        ScalarValue::Utf8View(Some(text.into())),
+                        ScalarValue::LargeUtf8(None),
+                        ScalarValue::BinaryView(Some(binary.to_vec())),
+                        ScalarValue::LargeBinary(None),
+                    ]
+                );
+            }
+        }
     }
 
     #[test]
@@ -851,7 +1170,9 @@ mod tests {
         .unwrap();
 
         let fields = field_infos(&batch);
-        let rows = encode_batch_rows(fields.clone(), &batch).unwrap();
+        let rows = encode_batch_rows(fields.clone(), batch)
+            .collect::<PgWireResult<Vec<_>>>()
+            .unwrap();
         assert_eq!(rows.len(), 2);
 
         let expected_first = expected_row(fields.clone(), |e| {
@@ -889,7 +1210,9 @@ mod tests {
         .unwrap();
 
         let fields = field_infos(&batch);
-        let rows = encode_batch_rows(fields.clone(), &batch).unwrap();
+        let rows = encode_batch_rows(fields.clone(), batch)
+            .collect::<PgWireResult<Vec<_>>>()
+            .unwrap();
 
         let expected_first = expected_row(fields.clone(), |e| {
             e.encode_field(&Some(chrono::NaiveDate::from_ymd_opt(2024, 1, 15).unwrap()))?;
@@ -908,19 +1231,45 @@ mod tests {
 
     #[test]
     fn empty_result_becomes_zero_row_tag() {
-        let response = batches_to_response(&[]).unwrap();
+        let response =
+            batches_to_response_in_format(Arc::new(vec![]), &Format::UnifiedText).unwrap();
         assert!(matches!(response, Response::Execution(_)));
     }
 
-    #[test]
-    fn only_read_statements_are_cacheable() {
-        assert!(is_cacheable("SELECT 1"));
-        assert!(is_cacheable("  select * from t"));
-        assert!(is_cacheable("WITH x AS (SELECT 1) SELECT * FROM x"));
-        assert!(!is_cacheable("INSERT INTO t VALUES (1)"));
-        assert!(!is_cacheable("SET search_path = public"));
-        assert!(!is_cacheable("CREATE TABLE t (a int)"));
-        assert!(!is_cacheable(""));
+    #[tokio::test]
+    async fn encodes_rows_across_batches_as_they_are_consumed() {
+        use futures::StreamExt;
+
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "d",
+            DataType::Date32,
+            false,
+        )]));
+        let batches = [0, 1, i32::MAX]
+            .into_iter()
+            .map(|date| {
+                RecordBatch::try_new(
+                    schema.clone(),
+                    vec![Arc::new(Date32Array::from(vec![date]))],
+                )
+                .unwrap()
+            })
+            .collect();
+        let Response::Query(response) =
+            batches_to_response_in_format(Arc::new(batches), &Format::UnifiedText).unwrap()
+        else {
+            panic!("expected a row response");
+        };
+        let fields = response.row_schema();
+        let mut rows = response.data_rows();
+        for day in [1, 2] {
+            let expected = expected_row(fields.clone(), |encoder| {
+                encoder.encode_field(&chrono::NaiveDate::from_ymd_opt(1970, 1, day))
+            });
+            assert_eq!(rows.next().await.unwrap().unwrap(), expected);
+        }
+        assert!(rows.next().await.unwrap().is_err());
+        assert!(rows.next().await.is_none());
     }
 
     // --- extended-query parameter decoding ----------------------------------
@@ -1037,6 +1386,15 @@ mod tests {
             ),
             ScalarValue::TimestampNanosecond(Some(1_705_312_800_000_000_000), None)
         );
+        let timezone = Some("UTC".into());
+        assert_eq!(
+            decode(
+                &binary_bytes(&ts.and_utc(), &Type::TIMESTAMPTZ),
+                false,
+                Some(DataType::Timestamp(TimeUnit::Nanosecond, timezone.clone()))
+            ),
+            ScalarValue::TimestampNanosecond(Some(1_705_312_800_000_000_000), timezone)
+        );
         assert_eq!(
             decode(
                 &binary_bytes(&vec![1u8, 2, 3], &Type::BYTEA),
@@ -1049,6 +1407,35 @@ mod tests {
 
     fn timestamp_type() -> Option<DataType> {
         Some(DataType::Timestamp(TimeUnit::Nanosecond, None))
+    }
+
+    #[test]
+    fn decodes_postgres_timestamptz_text_offsets_and_round_trips_utc() {
+        let timezone = Some("UTC".into());
+        let ty = DataType::Timestamp(TimeUnit::Nanosecond, timezone.clone());
+        let nanos = 1_705_312_800_123_456_000;
+        let expected = ScalarValue::TimestampNanosecond(Some(nanos), timezone.clone());
+        for text in [
+            "2024-01-15 10:00:00.123456+00",
+            "2024-01-15 12:00:00.123456+02",
+            "2024-01-15 12:30:00.123456+02:30",
+            "2024-01-15 07:29:45.123456-02:30:15",
+        ] {
+            assert_eq!(decode(text.as_bytes(), true, Some(ty.clone())), expected);
+        }
+
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new("ts", ty.clone(), false)]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(
+                TimestampNanosecondArray::from(vec![nanos]).with_timezone_opt(timezone),
+            )],
+        )
+        .unwrap();
+        let fields = schema_to_field_infos(&schema, &Format::UnifiedText).unwrap();
+        let row = encode_batch_rows(fields, batch).next().unwrap().unwrap();
+        // The single non-null field is prefixed by its four-byte length.
+        assert_eq!(decode(&row.data[4..], true, Some(ty)), expected);
     }
 
     #[test]
@@ -1152,7 +1539,7 @@ mod tests {
     #[test]
     fn random_query_text_never_panics_and_normalizes_idempotently() {
         // Property-style loop over pseudo-random query text (deterministic
-        // LCG): normalization, the cacheable-keyword gate, and cache round
+        // LCG): normalization and cache round
         // trips must tolerate arbitrary client input without panicking, and
         // normalization must be idempotent so keys stay stable.
         let mut seed: u64 = 0x0dda_ba11_5eed_cafe;
@@ -1168,8 +1555,6 @@ mod tests {
             let text = String::from_utf8_lossy(&blob).into_owned();
             let normalized = normalize_query(&text);
             assert_eq!(normalize_query(&normalized), normalized, "idempotent");
-            let _ = is_cacheable(&text);
-
             let cache = Cache::new(8, std::time::Duration::from_secs(60));
             cache.set(&text, Vec::new());
             assert!(cache.get(&text).is_some());
@@ -1188,13 +1573,14 @@ mod tests {
             DataType::Boolean,
             DataType::Date32,
             DataType::Timestamp(TimeUnit::Nanosecond, None),
+            DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
             DataType::Binary,
         ] {
-            let pg = arrow_to_pg_type(&dt).expect("mapped");
+            let pg = map_arrow_type(&dt).expect("mapped");
             assert_eq!(pg_type_to_arrow(&pg), Some(dt.clone()), "{dt:?} round trip");
         }
         // Unmapped types have no spelling on either side.
-        assert_eq!(arrow_to_pg_type(&DataType::Null), None);
+        assert!(map_arrow_type(&DataType::Null).is_err());
         assert_eq!(pg_type_to_arrow(&Type::UUID), None);
     }
 }

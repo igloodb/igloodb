@@ -89,9 +89,19 @@ async fn serve(config: config::Config) -> Result<()> {
 
     let cache = Arc::new(Cache::new(config.cache_max_entries, config.cache_ttl));
     let cdc = Arc::new(CdcListener::new(&config.cdc_path));
-    cdc.spawn_polling(cache.clone(), config.cdc_poll_interval);
+    let polling = cdc.spawn_polling(cache.clone(), config.cdc_poll_interval);
+    let _polling_guard = AbortOnDrop(polling.abort_handle());
 
     server::serve(engine, cache, &listen_addr).await
+}
+
+/// Stop the background poller even if the serve future is cancelled.
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// Loads configuration, exiting with a clear message on failure so a
@@ -105,5 +115,18 @@ fn load_config_or_exit() -> config::Config {
             eprintln!("See igloo.example.toml for all options.");
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AbortOnDrop;
+
+    #[tokio::test]
+    async fn polling_guard_cancels_task_when_dropped() {
+        let task = tokio::spawn(std::future::pending::<()>());
+        let guard = AbortOnDrop(task.abort_handle());
+        drop(guard);
+        assert!(task.await.unwrap_err().is_cancelled());
     }
 }

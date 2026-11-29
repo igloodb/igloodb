@@ -38,7 +38,9 @@ Tests are required, not optional:
 - **Integration tests** live in `tests/` and are gated on `IGLOO_TEST_POSTGRES_URI`; plain `cargo test` skips them. Run the full suite locally with a disposable PostgreSQL:
 
   ```sh
-  IGLOO_TEST_POSTGRES_URI=postgres://postgres:postgres@localhost:5432/igloo_test cargo test
+  export IGLOO_TEST_POSTGRES_URI=postgres://postgres:postgres@localhost:5432/igloo_test
+  psql "$IGLOO_TEST_POSTGRES_URI" -v ON_ERROR_STOP=1 -f scripts/seed_test_db.sql
+  cargo test --locked
   ```
 
   CI runs them against a Postgres service container on every PR.

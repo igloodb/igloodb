@@ -1,14 +1,23 @@
 // src/datafusion_engine.rs
 use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::catalog::{CatalogProvider, SchemaProvider, TableProvider};
-use datafusion::catalog_common::memory::{MemoryCatalogProvider, MemorySchemaProvider};
+use datafusion::catalog::{
+    CatalogProvider, MemoryCatalogProvider, MemorySchemaProvider, SchemaProvider, TableProvider,
+};
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::TableReference;
 use datafusion::datasource::file_format::parquet::ParquetFormat;
 use datafusion::datasource::listing::{
     ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
 };
+use datafusion::error::DataFusionError;
+use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+use datafusion::logical_expr::{Expr, LogicalPlan, Volatility};
 use datafusion::prelude::*;
 use datafusion::scalar::ScalarValue;
+use datafusion::sql::parser::Statement;
+use datafusion::sql::sqlparser::ast::Statement as SqlStatement;
+use futures::TryStreamExt;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -16,7 +25,7 @@ use std::sync::Arc;
 use tokio_postgres::{Client, NoTls};
 
 use crate::catalog::{self, SourceTables, TableSchema};
-use crate::config::PostgresSource;
+use crate::config::{validate_source_names, PostgresSource};
 use crate::errors::{IglooError, Result};
 use crate::postgres_table::PostgresTable;
 
@@ -31,6 +40,11 @@ const LEGACY_SOURCE_TABLE: &str = "my_pg_table";
 
 pub struct DataFusionEngine {
     pub ctx: SessionContext,
+}
+
+pub(crate) struct ReadQuery {
+    pub plan: LogicalPlan,
+    pub cache_key: Option<String>,
 }
 
 impl DataFusionEngine {
@@ -51,10 +65,16 @@ impl DataFusionEngine {
         sources: &[PostgresSource],
         filter_pushdown: bool,
     ) -> Result<Self> {
+        validate_source_names(sources)?;
         // Enable DataFusion's information_schema so BI tools (and tests) can
         // run `SHOW TABLES` / query `information_schema` against Igloo.
-        let ctx =
-            SessionContext::new_with_config(SessionConfig::new().with_information_schema(true));
+        let config = SessionConfig::new().with_information_schema(true);
+        // Igloo invalidates results after CDC events. Re-list the directory on
+        // the next scan so newly added or removed Parquet files are visible.
+        let runtime = RuntimeEnvBuilder::new()
+            .with_object_list_cache_limit(0)
+            .build_arc()?;
+        let ctx = SessionContext::new_with_config_rt(config, runtime);
         Self::register_iceberg_table(&ctx, parquet_path)?;
         Self::register_postgres_sources(&ctx, sources, filter_pushdown).await?;
         log::info!(
@@ -97,8 +117,8 @@ impl DataFusionEngine {
     ///   names stay ergonomic. Collisions across sources and schemas are
     ///   broken deterministically by [`catalog::resolve_aliases`].
     ///
-    /// A discovered `my_pg_table` in the primary source additionally keeps
-    /// the legacy `pg_table` alias. If a source yields no tables the engine
+    /// The first discovered `my_pg_table` additionally keeps the legacy
+    /// `pg_table` alias. If a source yields no tables the engine
     /// still starts (with a warning) — the Parquet source may be all that's
     /// needed.
     async fn register_postgres_sources(
@@ -135,6 +155,7 @@ impl DataFusionEngine {
         // source. Providers are shared (Arc) with the alias registration
         // below so both names hit the same connection and counters.
         let mut providers: HashMap<(&str, &str, &str), Arc<dyn TableProvider>> = HashMap::new();
+        let mut legacy_registered = false;
         for source in &discovered {
             let client = clients
                 .get(source.source.as_str())
@@ -144,10 +165,19 @@ impl DataFusionEngine {
                 let provider = Self::table_provider(client.clone(), table, filter_pushdown);
                 Self::schema_provider(&catalog_provider, &table.schema)?
                     .register_table(table.name.clone(), provider.clone())?;
-                providers.insert(
-                    (&source.source, &table.schema, &table.name),
-                    provider.clone(),
-                );
+                if !legacy_registered && table.name == LEGACY_SOURCE_TABLE {
+                    ctx.register_table(LEGACY_ALIAS, provider.clone())?;
+                    legacy_registered = true;
+                    log::info!(
+                        "registered legacy alias {:?} -> {}.{}.{} (deprecated; \
+                         prefer the qualified table name)",
+                        LEGACY_ALIAS,
+                        source.source,
+                        table.schema,
+                        table.name
+                    );
+                }
+                providers.insert((&source.source, &table.schema, &table.name), provider);
                 log::info!(
                     "registered PostgreSQL table {}.{}.{} ({} column(s))",
                     source.source,
@@ -162,7 +192,6 @@ impl DataFusionEngine {
         // Unqualified aliases in the default catalog. `iceberg` and the
         // legacy alias are reserved so an upstream table of the same name
         // cannot clash with them.
-        let mut legacy_registered = false;
         for alias in catalog::resolve_aliases(&discovered, &[ICEBERG_TABLE, LEGACY_ALIAS]) {
             let provider = providers
                 .get(&(
@@ -172,7 +201,7 @@ impl DataFusionEngine {
                 ))
                 .expect("provider built above")
                 .clone();
-            ctx.register_table(alias.alias.as_str(), provider.clone())?;
+            ctx.register_table(TableReference::bare(alias.alias.as_str()), provider)?;
             log::debug!(
                 "aliased {}.{}.{} as {:?}",
                 alias.source,
@@ -180,20 +209,6 @@ impl DataFusionEngine {
                 alias.table.name,
                 alias.alias
             );
-
-            // Backward compatibility: expose my_pg_table under `pg_table` too.
-            if !legacy_registered && alias.table.name == LEGACY_SOURCE_TABLE {
-                ctx.register_table(LEGACY_ALIAS, provider)?;
-                legacy_registered = true;
-                log::info!(
-                    "registered legacy alias {:?} -> {}.{}.{} (deprecated; \
-                     prefer the qualified table name)",
-                    LEGACY_ALIAS,
-                    alias.source,
-                    alias.table.schema,
-                    alias.table.name
-                );
-            }
         }
         Ok(())
     }
@@ -295,20 +310,97 @@ impl DataFusionEngine {
     /// prepare time.
     pub async fn describe_query(&self, sql: &str) -> Result<QueryDescription> {
         log::debug!("Planning SQL query for describe: {}", sql);
-        let df = self.ctx.sql(sql).await?;
-        let schema: SchemaRef = Arc::new(ArrowSchema::from(df.schema()));
-        let plan = df.logical_plan();
-        // Typed entries only appear in get_parameter_types once inference
-        // assigned one; get_parameter_names lists every placeholder, so the
-        // parameter count stays correct even when nothing could be inferred.
-        let placeholder_ids = plan.get_parameter_names()?;
-        let inferred_types = plan.get_parameter_types()?;
-        let param_types = ordered_param_types(placeholder_ids, inferred_types);
+        let plan = self.ctx.state().create_logical_plan(sql).await?;
+        Self::describe_plan(&plan)
+    }
+
+    /// The wire server shares this context across connections. Reject statements
+    /// that can change it or write to a data source before executing anything.
+    pub(crate) async fn plan_read_query(&self, sql: &str) -> Result<ReadQuery> {
+        let state = self.ctx.state();
+        let statement = state.sql_to_statement(sql, &state.config_options().sql_parser.dialect)?;
+        let query_key = match &statement {
+            Statement::Statement(stmt) if matches!(stmt.as_ref(), SqlStatement::Query(_)) => {
+                Some(stmt.to_string())
+            }
+            _ => None,
+        };
+        let plan = state.statement_to_plan(statement).await?;
+        SQLOptions::new()
+            .with_allow_ddl(false)
+            .with_allow_dml(false)
+            .with_allow_statements(false)
+            .verify_plan(&plan)?;
+        let cache_key = match query_key {
+            Some(key) if is_cacheable_plan(&plan)? => Some(key),
+            _ => None,
+        };
+        Ok(ReadQuery { plan, cache_key })
+    }
+
+    pub(crate) fn describe_plan(plan: &LogicalPlan) -> Result<QueryDescription> {
         Ok(QueryDescription {
-            schema,
-            param_types,
+            schema: plan.schema().inner().clone(),
+            param_types: Self::parameter_types(plan)?,
         })
     }
+
+    pub(crate) fn parameter_types(plan: &LogicalPlan) -> Result<Vec<Option<DataType>>> {
+        // Inferred types omit untyped placeholders, so collect names as well.
+        ordered_param_types(plan.get_parameter_names()?, plan.get_parameter_types()?)
+    }
+
+    pub(crate) async fn execute_read_query(
+        &self,
+        plan: LogicalPlan,
+        params: Vec<ScalarValue>,
+    ) -> Result<Vec<RecordBatch>> {
+        let df = self.ctx.execute_logical_plan(plan).await?;
+        let df = if params.is_empty() {
+            df
+        } else {
+            df.with_param_values(params)?
+        };
+        let stream = df.execute_stream().await?;
+        let schema = stream.schema();
+        let mut batches: Vec<_> = stream.try_collect().await?;
+        if batches.is_empty() {
+            batches.push(RecordBatch::new_empty(schema));
+        }
+        Ok(batches)
+    }
+}
+
+fn is_cacheable_plan(plan: &LogicalPlan) -> Result<bool> {
+    let mut cacheable = true;
+    plan.apply_with_subqueries(|node| {
+        if matches!(node, LogicalPlan::Extension(_))
+            || matches!(node, LogicalPlan::TableScan(scan) if scan.source.get_logical_plan().is_some())
+        {
+            // A provider or extension can hide expressions from this plan.
+            cacheable = false;
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        node.apply_expressions(|expr| {
+            expr.apply(|expr| {
+                let immutable = match expr {
+                    Expr::ScalarFunction(fun) => fun.func.signature().volatility == Volatility::Immutable,
+                    Expr::HigherOrderFunction(fun) => fun.func.signature().volatility == Volatility::Immutable,
+                    Expr::AggregateFunction(fun) => fun.func.signature().volatility == Volatility::Immutable,
+                    Expr::WindowFunction(fun) => fun.fun.signature().volatility == Volatility::Immutable,
+                    Expr::Placeholder(_) | Expr::ScalarVariable(_, _) => false,
+                    _ => true,
+                };
+                if immutable {
+                    Ok(TreeNodeRecursion::Continue)
+                } else {
+                    cacheable = false;
+                    Ok(TreeNodeRecursion::Stop)
+                }
+            })
+        })
+    })?;
+    Ok(cacheable)
 }
 
 /// Metadata for a prepared statement, as returned by
@@ -331,17 +423,24 @@ pub struct QueryDescription {
 fn ordered_param_types(
     placeholder_ids: std::collections::HashSet<String>,
     param_types: HashMap<String, Option<DataType>>,
-) -> Vec<Option<DataType>> {
+) -> Result<Vec<Option<DataType>>> {
     let index_of = |id: &str| {
         id.strip_prefix('$')
             .and_then(|num| num.parse::<usize>().ok())
     };
-    let count = placeholder_ids
-        .iter()
-        .chain(param_types.keys())
-        .filter_map(|id| index_of(id))
-        .max()
-        .unwrap_or(0);
+    let mut count = 0;
+    for id in placeholder_ids.iter().chain(param_types.keys()) {
+        let Some(number) = id.strip_prefix('$') else {
+            continue;
+        };
+        if !number.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        let index = index_of(id)
+            .filter(|index| (1..=usize::from(u16::MAX)).contains(index))
+            .ok_or_else(|| DataFusionError::Plan(format!("Parameter index out of range: {id}")))?;
+        count = count.max(index);
+    }
     let mut out: Vec<Option<DataType>> = vec![None; count];
     for (id, dt) in param_types {
         if let Some(idx) = index_of(&id) {
@@ -350,12 +449,14 @@ fn ordered_param_types(
             }
         }
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{ordered_param_types, DataFusionEngine};
+    use crate::config::PostgresSource;
+    use crate::errors::IglooError;
     use datafusion::arrow::array::{Int64Array, StringArray};
     use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
     use datafusion::arrow::record_batch::RecordBatch;
@@ -383,6 +484,37 @@ mod tests {
         let mut writer = ArrowWriter::try_new(file, schema, None).unwrap();
         writer.write(&batch).unwrap();
         writer.close().unwrap();
+    }
+
+    #[tokio::test]
+    async fn direct_engine_construction_rejects_conflicting_catalog_names() {
+        let source = |name| PostgresSource::new(name, "unused", vec!["public".to_string()]);
+        for sources in [vec![source("datafusion")], vec![source("pg"), source("pg")]] {
+            assert!(matches!(
+                DataFusionEngine::new("./dummy_iceberg_cdc/", &sources).await,
+                Err(IglooError::Config(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn parquet_scan_observes_files_added_after_the_first_query() {
+        let dir =
+            std::env::temp_dir().join(format!("igloo_df_test_refresh_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_test_parquet(&dir);
+        let engine = DataFusionEngine::new(dir.to_str().unwrap(), &[])
+            .await
+            .unwrap();
+
+        let first = engine.query("SELECT * FROM iceberg").await.unwrap();
+        assert_eq!(first.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+        std::fs::copy(dir.join("data.parquet"), dir.join("additional.parquet")).unwrap();
+        let second = engine.query("SELECT * FROM iceberg").await.unwrap();
+        assert_eq!(second.iter().map(RecordBatch::num_rows).sum::<usize>(), 4);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
@@ -551,6 +683,59 @@ mod tests {
         assert_eq!(col.value(0), "anything");
     }
 
+    #[tokio::test]
+    async fn describes_without_mutating_the_catalog() {
+        let engine = DataFusionEngine {
+            ctx: SessionContext::new(),
+        };
+        engine
+            .describe_query("CREATE TABLE scratch (n INT)")
+            .await
+            .unwrap();
+        assert!(!engine.ctx.table_exist("scratch").unwrap());
+    }
+
+    #[tokio::test]
+    async fn wire_plans_are_read_only_and_cache_only_immutable_queries() {
+        let engine = DataFusionEngine {
+            ctx: SessionContext::new(),
+        };
+        let a = engine.plan_read_query("select  1;").await.unwrap();
+        let b = engine
+            .plan_read_query("-- a comment\nSELECT 1")
+            .await
+            .unwrap();
+        assert_eq!(a.cache_key.as_deref(), Some("SELECT 1"));
+        assert_eq!(a.cache_key, b.cache_key);
+
+        for sql in [
+            "SELECT random()",
+            "SELECT now()",
+            "SELECT (SELECT now()) AS inner_time",
+            "WITH sample AS (SELECT random() AS x) SELECT x FROM sample",
+            "SELECT $1",
+            "EXPLAIN SELECT 1",
+        ] {
+            assert!(
+                engine
+                    .plan_read_query(sql)
+                    .await
+                    .unwrap()
+                    .cache_key
+                    .is_none(),
+                "{sql}"
+            );
+        }
+        assert!(engine
+            .plan_read_query("CREATE TABLE scratch (n INT)")
+            .await
+            .is_err());
+        assert!(engine
+            .plan_read_query("SET datafusion.execution.batch_size = 256")
+            .await
+            .is_err());
+    }
+
     #[test]
     fn ordered_param_types_sorts_and_fills_gaps() {
         let mut map = HashMap::new();
@@ -563,7 +748,7 @@ mod tests {
             .map(|s| s.to_string())
             .collect();
 
-        let out = ordered_param_types(ids, map);
+        let out = ordered_param_types(ids, map).unwrap();
         assert_eq!(out.len(), 10);
         assert_eq!(out[0], Some(DataType::Int64));
         assert_eq!(out[1], None, "gap becomes None");
@@ -577,9 +762,27 @@ mod tests {
         let out = ordered_param_types(
             ["$1"].iter().map(|s| s.to_string()).collect(),
             HashMap::new(),
-        );
+        )
+        .unwrap();
         assert_eq!(out, vec![None]);
 
-        assert!(ordered_param_types(std::collections::HashSet::new(), HashMap::new()).is_empty());
+        assert!(
+            ordered_param_types(std::collections::HashSet::new(), HashMap::new())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn rejects_parameter_ordinals_outside_wire_limit() {
+        for id in ["$0", "$65536", "$18446744073709551616"] {
+            let result =
+                ordered_param_types([id.to_string()].into_iter().collect(), HashMap::new());
+            assert!(result.is_err(), "{id}");
+        }
+        let valid =
+            ordered_param_types(["$65535".to_string()].into_iter().collect(), HashMap::new())
+                .unwrap();
+        assert_eq!(valid.len(), usize::from(u16::MAX));
     }
 }

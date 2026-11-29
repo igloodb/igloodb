@@ -26,9 +26,9 @@ For a technical review, start with [filter translation](src/pushdown.rs), [diffe
 
 ## 🏗️ How Igloo Works
 
-- **Data Querying:** Apache DataFusion queries PostgreSQL through a custom `TableProvider` built on `tokio-postgres`, with conservative filter pushdown with local predicate rechecks translated into the generated SQL. A separate, experimental ADBC FFI path also exists as a standalone example — it is not wired into DataFusion.
+- Apache DataFusion queries PostgreSQL through a custom `TableProvider` built on `tokio-postgres`. The provider pushes safe predicates upstream and DataFusion rechecks them locally. The standalone ADBC FFI demo uses a separate connection.
 - **Materialized Views & Auto-Cache:** Today the "iceberg" table is a plain directory of Parquet files (no Iceberg manifests, snapshots, or materialized views), and cache-invalidating change events are a directory of JSON files. Real Apache Iceberg integration is planned — see Roadmap.
-- **Smart Caching:** Query results are cached in memory (with pluggable backends planned), and cache invalidation/refresh is driven by Change Data Capture (CDC) events read from JSON files (real Iceberg-based CDC is planned — see Roadmap).
+- The pgwire server caches eligible query results as Arrow batches. New JSON change events invalidate the cache, and the next query refetches its results.
 
 ## 🧩 Architecture Overview
 
@@ -46,8 +46,8 @@ flowchart LR
 ```
 
 - 🧠 **Query Engine:** Apache DataFusion — Arrow-native SQL execution
-- 💾 **Cache Layer:** In-memory cache (MVP), pluggable (e.g., Sled/RocksDB)
-- 🔄 **CDC Integration:** Monitors a directory of JSON CDC event files and invalidates/updates cache entries (real Iceberg CDC streams are planned)
+- In-memory LRU cache with an entry limit and a TTL. Persistent backends are planned.
+- The CDC poller watches a local directory of JSON files. Publish each event under a new name with an atomic rename.
 - 📦 **Data Format:** Apache Arrow in memory, Parquet files on disk (a plain directory today, not a real Iceberg table; real Iceberg integration is planned)
 
 ## 🚀 Running the Project
@@ -56,75 +56,48 @@ There are two primary ways to run Igloo: using Docker Compose (recommended for e
 
 ### Using Docker Compose
 
-This is the simplest way to get Igloo and its PostgreSQL dependency running.
+From the project root, build and start the Igloo SQL server and its PostgreSQL source.
 
-1.  **Ensure Docker and Docker Compose are installed.**
-2.  From the project root, run:
-    ```sh
-    docker-compose up -d --build
-    ```
-    This command will:
-    *   Build the Igloo Docker image.
-    *   Start a PostgreSQL container.
-    *   Start the Igloo application container.
-    *   Run services in detached mode (`-d`).
+```sh
+docker compose up -d --build
+docker compose logs -f igloo
+```
 
-    The Igloo service's environment variables (like database connection strings and paths) are pre-configured in the `docker-compose.yml` file to work within the Docker network.
+After Igloo logs that it is listening on port 5442, run this query from another shell.
 
-3.  To view logs:
-    ```sh
-    docker-compose logs -f igloo
-    ```
-4.  To stop the services:
-    ```sh
-    docker-compose down
-    ```
+```sh
+psql 'postgres://igloo@127.0.0.1:5442/postgres?sslmode=disable' \
+    -c 'SELECT 1'
+```
+
+To query existing PostgreSQL data, configure the connection string for that source. Igloo discovers its tables when the service starts. Use `docker compose down` to stop the services.
 
 ### Locally (without Docker)
 
-Running Igloo locally requires you to manage dependencies and environment setup yourself.
+Install Rust 1.88 or newer and start a PostgreSQL instance. Copy `igloo.example.toml` to `igloo.toml`, then set the source connection string. You can also export settings from the environment reference below. The application reads TOML and exported variables. A `.env` file requires a shell or external tool to export its values.
 
-1.  **Prerequisites:**
-    *   **Rust toolchain:** Install Rust (if not already installed) via [rustup.rs](https://rustup.rs/).
-    *   **Running PostgreSQL instance:** You need a PostgreSQL server running and accessible.
-    *   **Dummy data:** Ensure the dummy Parquet/Iceberg data (from `dummy_iceberg_cdc/`) is available at the location Igloo expects (see environment variable configuration below).
-    *   **ADBC Drivers:** Specific C++ ADBC drivers are needed. See the `LD_LIBRARY_PATH` details in the "🛠️ Environment Variable Reference" section.
-
-2.  **Configure Environment:**
-    *   Copy the example environment file:
-        ```sh
-        cp .env.example .env
-        ```
-    *   Edit the `.env` file to match your local setup, especially:
-        *   `DATABASE_URL` or `IGLOO_POSTGRES_URI` (point to your PostgreSQL instance).
-        *   `IGLOO_PARQUET_PATH` (path to your `dummy_iceberg_cdc/` directory).
-        *   `IGLOO_CDC_PATH` (path for CDC, usually same as `IGLOO_PARQUET_PATH` for this project).
-        *   Ensure `LD_LIBRARY_PATH` is correctly set in your shell environment or within the `.env` file if your tool supports it (e.g., using a dotenv-cli).
-
-3.  **Build and Run:**
-    *   From the project root, execute:
-        ```sh
-        cargo run
-        ```
-    This will compile and run the Igloo application.
+To start the SQL server, use the command below with `IGLOO_LISTEN_ADDR` set. Plain `cargo run --locked` runs the original single-query demo. It needs a PostgreSQL `my_pg_table(user_id BIGINT, extra_info TEXT)`, which Igloo aliases as `pg_table`, plus the ADBC PostgreSQL driver. The checked-in fixture directory supplies a CDC event and an empty Parquet table. To see matching rows in the join, add Parquet data with the `user_id: Int64` and `data: Utf8` columns and a matching `user_id = 42` row on each side.
 
 ### Running the SQL server (`igloo serve`)
 
 Igloo can run as a long-lived server speaking the **PostgreSQL wire protocol**, so `psql`, BI tools, and any Postgres driver can query it directly:
 
 ```sh
-IGLOO_LISTEN_ADDR=127.0.0.1:5442 cargo run -- serve
+IGLOO_LISTEN_ADDR=127.0.0.1:5442 cargo run --locked -- serve
 # in another shell:
-psql -h 127.0.0.1 -p 5442 -c "SELECT * FROM iceberg LIMIT 10"
+psql 'postgres://igloo@127.0.0.1:5442/postgres?sslmode=disable' \
+    -c 'SELECT * FROM iceberg LIMIT 10'
 ```
 
-`listen_addr`/`IGLOO_LISTEN_ADDR` is required in serve mode (fail-fast). The registered tables (`iceberg`, `pg_table`) are queryable with arbitrary SQL, including joins and aggregates. Both the simple and the **extended query protocol** are supported, so prepared statements with parameters work from any driver:
+`listen_addr` or `IGLOO_LISTEN_ADDR` is required in serve mode. The server accepts read-only queries including joins and aggregates over the registered sources. It supports the simple and extended query protocols. In an interactive `psql` session that supports `\bind`, run a bound query with an explicitly typed parameter.
 
-```sh
-psql -h 127.0.0.1 -p 5442 -c "SELECT * FROM pg_table WHERE user_id = $1"   # psql ≥ 16 (\bind)
+```sql
+SELECT CAST($1 AS bigint) AS user_id
+\bind 42
+\g
 ```
 
-Parameter types clients leave unspecified are inferred by the engine from the query context; results come back in whichever encoding (text or binary) the client requested. **The endpoint is currently unauthenticated plaintext** (see roadmap F4.2 for auth/TLS) — keep it on localhost or a trusted network.
+DataFusion infers parameter types from query context when possible. Results use the text or binary format requested by the client for supported types. **The endpoint uses unauthenticated plaintext. Keep it on localhost or a trusted network.**
 
 ### Crypto market metrics demo (`igloo crypto-demo`)
 
@@ -232,24 +205,23 @@ cargo fmt --all -- --check                            # formatting (enforced by 
 cargo clippy --all-targets --all-features -- -D warnings  # lints (enforced by CI)
 ```
 
-Integration tests exercise the federated Parquet ⋈ PostgreSQL path against a live database and are skipped unless `IGLOO_TEST_POSTGRES_URI` points at a PostgreSQL instance the tests may freely create tables in (CI runs them against a service container):
+To run the full suite, use a disposable PostgreSQL database where tests may create tables and a second database. Seed the fixture before running the tests.
 
 ```sh
-IGLOO_TEST_POSTGRES_URI=postgres://postgres:postgres@localhost:5432/igloo_test \
-    cargo test --test postgres_federation
+export IGLOO_TEST_POSTGRES_URI=postgres://postgres:postgres@localhost:5432/igloo_test
+psql "$IGLOO_TEST_POSTGRES_URI" -v ON_ERROR_STOP=1 -f scripts/seed_test_db.sql
+cargo test --locked
 ```
 
 The multi-source suite (`cargo test --test multi_source`) additionally creates a second database on the same server, so the configured user needs `CREATE DATABASE`.
 
 ### Filter pushdown to PostgreSQL
 
-Simple `WHERE` predicates are translated to SQL and pushed down to PostgreSQL so a selective query fetches only matching rows instead of the whole table (see `src/pushdown.rs` for the supported grammar: comparisons, `IS NULL`/`IS NOT NULL`, `IN`/`NOT IN`, and `AND`, over int/float/bool/text literals). Every pushed filter is classified `Inexact` — DataFusion re-applies it locally — so results are always correct even when a predicate is only partially or not pushed; unsupported predicates simply run locally. String literals are escaped (single quotes doubled, NUL rejected) so predicate values can never alter the generated SQL. Each `PostgresTable` exposes a `rows_fetched()` counter proving the reduction, and pushdown can be disabled per engine via `DataFusionEngine::new_with_pushdown(.., false)` (used by the differential tests in `tests/pushdown.rs` to confirm pushed and unpushed queries return identical results).
+Igloo can push comparisons, null checks, list membership, and parts of `AND` to PostgreSQL. It pushes a predicate only when the remote result preserves every possible match, then DataFusion rechecks the original predicate. Translation accounts for source types, string escaping, collation, encoding, and float comparisons. Unsupported predicates run locally. `PostgresTable::rows_fetched()` measures scan rows, and `DataFusionEngine::new_with_pushdown(.., false)` provides a comparison path for the differential tests. [Translation](src/pushdown.rs) · [Integration tests](tests/pushdown.rs)
 
 ## 🛠️ Environment Variable Reference
 
-Igloo's behavior is controlled by a small set of required settings. They can come from a TOML config file (`igloo.toml` in the working directory, or any path via `IGLOO_CONFIG` — see `igloo.example.toml`) and/or environment variables, with **environment variables taking precedence**. When running locally, environment variables can be set in a `.env` file (by copying `.env.example`) or directly in your shell. When using Docker Compose, these are set within the `docker-compose.yml` file for the `igloo` service.
-
-**Igloo fails fast:** every setting below is required, and startup aborts with an error naming the missing setting if one is absent. There are no built-in localhost defaults.
+Igloo reads `igloo.toml` in the working directory or the file named by `IGLOO_CONFIG`. Exported environment variables take precedence. A PostgreSQL source, a Parquet path, and a CDC path are required for the server and the original demo. Serve mode additionally requires a listen address. Optional settings and their defaults are in the example config. [Example configuration](igloo.example.toml)
 
 ### General Configuration
 
@@ -284,16 +256,7 @@ Igloo's behavior is controlled by a small set of required settings. They can com
 
 ### ADBC Driver Configuration (for Local Execution)
 
-Igloo relies on ADBC C++ drivers (such as the PostgreSQL driver) via Rust's Foreign Function Interface (FFI). This is because native ADBC Rust drivers are still under active development. For local execution (not Docker), you must have these C++ driver libraries available and tell the system where to find them.
-
-*   `LD_LIBRARY_PATH` (Linux/macOS):
-    *   **Purpose:** This environment variable tells the dynamic linker where to find shared libraries (like the ADBC PostgreSQL driver) when the Igloo application starts. This is **essential** if you are running Igloo directly on your host machine without Docker.
-    *   **Example:**
-        ```bash
-        export LD_LIBRARY_PATH=/path/to/your/adbc_driver_libs:$LD_LIBRARY_PATH
-        ```
-    *   The specific paths depend on how and where you installed the ADBC driver libraries (e.g., via a package manager like Conda/Mamba, or compiled from source). The example path in previous README versions (`/home/ubuntu/.local/share/mamba/pkgs/...`) is specific to a particular Mamba installation. You'll need to find the `libadbc_driver_postgresql.so` (or `.dylib` on macOS) file and its dependencies on your system.
-    *   **Note:** This is not typically needed when running via Docker Compose, as the Docker image is built with the necessary libraries included and correctly pathed.
+The original no-argument demo loads the PostgreSQL ADBC driver at runtime. Install it and place `libadbc_driver_postgresql.so` (Linux) or `libadbc_driver_postgresql.dylib` (macOS) on the platform's dynamic library search path. The SQL server, including Docker Compose, and `crypto-demo` operate without the ADBC driver.
 
 ### Test Configuration
 

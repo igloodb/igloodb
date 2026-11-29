@@ -1,5 +1,5 @@
 # Use specific Rust version with build dependencies
-FROM rust:1.87 AS builder
+FROM rust:1.88-bookworm AS builder
 
 WORKDIR /app
 
@@ -7,12 +7,12 @@ WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 RUN mkdir src \
     && echo "fn main() {}" > src/main.rs \
-    && cargo build --release \
+    && cargo build --release --locked \
     && rm -rf src target/release/igloo target/release/deps/igloo-*
 
 # Now copy the real source code and build the actual binary.
 COPY src ./src
-RUN cargo build --release
+RUN cargo build --release --locked
 
 # Create minimal runtime image
 FROM debian:bookworm-slim
@@ -24,4 +24,4 @@ WORKDIR /app
 COPY --from=builder /app/target/release/igloo /app/igloo
 COPY dummy_iceberg_cdc ./dummy_iceberg_cdc
 
-CMD ["/app/igloo"]
+CMD ["/app/igloo", "serve"]

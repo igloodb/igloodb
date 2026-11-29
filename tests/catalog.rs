@@ -180,10 +180,12 @@ async fn all_supported_types_round_trip_including_nulls() {
             .get(igloo::catalog::PG_TYPE_META_KEY)
             .cloned()
     };
+    assert_eq!(meta("c_char").as_deref(), Some("bpchar"));
     assert_eq!(meta("c_uuid").as_deref(), Some("uuid"));
     assert_eq!(meta("c_json").as_deref(), Some("json"));
     assert_eq!(meta("c_jsonb").as_deref(), Some("jsonb"));
-    assert_eq!(meta("c_text"), None, "plain text needs no stamp");
+    assert_eq!(meta("c_text").as_deref(), Some("text"));
+    assert_eq!(meta("c_varchar").as_deref(), Some("varchar"));
 
     // Row 0 (c_bigint = 3): real values.
     let col = |name: &str| batch.column(schema.index_of(name).unwrap());
@@ -460,6 +462,47 @@ async fn unsupported_column_is_dropped_but_table_queryable() {
 
     client
         .batch_execute("DROP TABLE IF EXISTS cat_mixed;")
+        .await
+        .unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn quoted_table_name_with_a_dot_keeps_a_bare_alias() {
+    let Ok(uri) = std::env::var("IGLOO_TEST_POSTGRES_URI") else {
+        eprintln!("skipping catalog test: IGLOO_TEST_POSTGRES_URI is not set");
+        return;
+    };
+    let _guard = db_guard().await;
+    let client = connect(&uri).await;
+    client
+        .batch_execute(
+            r#"DROP TABLE IF EXISTS "Catalog.Sample";
+               CREATE TABLE "Catalog.Sample" (id BIGINT);
+               INSERT INTO "Catalog.Sample" VALUES (42);"#,
+        )
+        .await
+        .unwrap();
+
+    let dir = temp_parquet_dir("dotted");
+    let engine = DataFusionEngine::new(dir.to_str().unwrap(), &pg_sources(&uri))
+        .await
+        .unwrap();
+    for table in [r#""Catalog.Sample""#, r#"postgres.public."Catalog.Sample""#] {
+        let batches = engine
+            .query(&format!("SELECT id FROM {table}"))
+            .await
+            .unwrap();
+        let ids = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(ids.values().as_ref(), &[42]);
+    }
+
+    client
+        .batch_execute(r#"DROP TABLE "Catalog.Sample";"#)
         .await
         .unwrap();
     std::fs::remove_dir_all(&dir).unwrap();

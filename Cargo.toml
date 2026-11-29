@@ -11,11 +11,13 @@ description = "An experimental SQL query engine with an intelligent caching laye
 license = "MIT"
 
 [dependencies]
-# All arrow crates in the tree resolve to the same major version (53):
-# datafusion 44 depends on arrow ^53.3 and adbc_core 0.16 on arrow-array ^53.1.
-arrow = "53"
-datafusion = "44"
-adbc_core = { version = "0.16", features = ["driver_manager"] }
+# DataFusion 54 and ADBC 0.23 share Arrow 58. The lockfile uses Parquet
+# 58.4.2, which switches to the patched Thrift 0.23 series.
+arrow = "58"
+datafusion = "54.2"
+datafusion-datasource = "54.2"
+adbc_core = "0.23"
+adbc_driver_manager = "0.23"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 # with-serde_json-1 / with-uuid-1 enable the FromSql impls the catalog's
 # json/jsonb and uuid column decoding relies on (see src/postgres_table.rs).

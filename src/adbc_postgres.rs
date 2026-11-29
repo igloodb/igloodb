@@ -1,7 +1,7 @@
 // src/adbc_postgres.rs
-use adbc_core::driver_manager::ManagedDriver;
 use adbc_core::options::{AdbcVersion, OptionDatabase};
 use adbc_core::{Connection, Database, Driver, Statement};
+use adbc_driver_manager::ManagedDriver;
 use arrow::array::{
     Array, BooleanArray, Date32Array, Float32Array, Float64Array, GenericBinaryArray, Int16Array,
     Int32Array, Int64Array, StringArray, TimestampNanosecondArray,
@@ -18,12 +18,16 @@ pub async fn adbc_postgres_query_example(uri: &str, sql: &str) -> Result<()> {
 
     // Load the Postgres ADBC driver dynamically
     // Ensure the .so/.dylib/.dll is in your LD_LIBRARY_PATH/DYLD_LIBRARY_PATH/PATH
-    // Using V110 which is common for newer drivers.
-    let mut driver =
-        ManagedDriver::load_dynamic_from_name("adbc_driver_postgresql", None, AdbcVersion::V110)?;
+    // Request the standard entry point explicitly because the manager otherwise
+    // derives a driver-specific symbol from the library name.
+    let mut driver = ManagedDriver::load_dynamic_from_name(
+        "adbc_driver_postgresql",
+        Some(b"AdbcDriverInit"),
+        AdbcVersion::V110,
+    )?;
 
     let opts = [(OptionDatabase::Uri, uri.into())];
-    let mut database = driver.new_database_with_opts(opts)?;
+    let database = driver.new_database_with_opts(opts)?;
 
     let mut connection = database.new_connection()?;
     log::info!(target: "adbc_example", "ADBC connection established.");

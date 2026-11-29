@@ -18,11 +18,12 @@ use tokio_postgres::Client;
 
 use crate::errors::Result;
 
-/// Arrow field metadata key carrying the source PostgreSQL type for columns
-/// whose Arrow representation is ambiguous — several PG types map to the
-/// same [`DataType`] (e.g. `uuid`/`json`/`jsonb` all become `Utf8`). The
-/// scan decoder reads this to pick the right wire-format decoding.
+/// Arrow field metadata key carrying the PostgreSQL type behind an Arrow
+/// Utf8 column (e.g. text, bpchar, uuid, or jsonb).
 pub const PG_TYPE_META_KEY: &str = "igloo.pg_type";
+
+/// Marks text-like columns from a UTF-8 PostgreSQL database.
+pub(crate) const PG_UTF8_META_KEY: &str = "igloo.pg_utf8";
 
 /// The introspected shape of one PostgreSQL base table: where it lives and
 /// the subset of its columns that map to Arrow types.
@@ -46,6 +47,7 @@ struct ColumnInfo {
     data_type: String,
     udt_name: String,
     is_nullable: bool,
+    utf8_encoding: bool,
 }
 
 /// Maps a PostgreSQL type (as reported by `information_schema.columns`) to
@@ -106,14 +108,16 @@ pub fn pg_type_to_arrow(data_type: &str, udt_name: &str) -> Option<DataType> {
     }
 }
 
-/// The [`PG_TYPE_META_KEY`] metadata value for a column, populated only
-/// where the Arrow type alone cannot tell the scan decoder which PostgreSQL
-/// wire representation to read (`uuid`/`json`/`jsonb` all look like Utf8).
+/// Canonical [`PG_TYPE_META_KEY`] values for types requiring special wire
+/// decoding or comparison handling.
 pub fn ambiguous_pg_type(data_type: &str, udt_name: &str) -> Option<String> {
     let dt = data_type.to_ascii_lowercase();
     let udt = udt_name.to_ascii_lowercase();
     if matches!(dt.as_str(), "uuid" | "json" | "jsonb") {
         return Some(dt);
+    }
+    if dt == "character" || udt == "bpchar" {
+        return Some("bpchar".to_string());
     }
     if matches!(udt.as_str(), "uuid" | "json" | "jsonb") {
         return Some(udt);
@@ -132,7 +136,8 @@ pub fn ambiguous_pg_type(data_type: &str, udt_name: &str) -> Option<String> {
 /// hostile schema or table name cannot alter the statement.
 const INTROSPECT_SQL: &str = "\
 SELECT c.table_schema, c.table_name, c.column_name, \
-       c.data_type, c.udt_name, c.is_nullable \
+       c.data_type, c.udt_name, c.is_nullable, \
+       pg_catalog.getdatabaseencoding() = 'UTF8' AS utf8_encoding \
 FROM information_schema.columns c \
 JOIN information_schema.tables t \
   ON c.table_schema = t.table_schema AND c.table_name = t.table_name \
@@ -175,6 +180,7 @@ pub async fn introspect_tables(
             is_nullable: row
                 .get::<_, String>("is_nullable")
                 .eq_ignore_ascii_case("YES"),
+            utf8_encoding: row.get("utf8_encoding"),
         })
         .collect();
 
@@ -210,13 +216,18 @@ fn group_columns_into_tables(columns: Vec<ColumnInfo>) -> Vec<TableSchema> {
     for col in columns {
         match pg_type_to_arrow(&col.data_type, &col.udt_name) {
             Some(dt) => {
+                let is_text_like = dt == DataType::Utf8;
                 let mut field = Field::new(&col.column, dt, col.is_nullable);
-                // Stamp the source type where the Arrow type is ambiguous,
-                // so the scan decoder reads the right wire format.
-                if let Some(kind) = ambiguous_pg_type(&col.data_type, &col.udt_name) {
-                    field = field.with_metadata(
-                        [(PG_TYPE_META_KEY.to_string(), kind)].into_iter().collect(),
-                    );
+                if is_text_like {
+                    let kind = ambiguous_pg_type(&col.data_type, &col.udt_name)
+                        .unwrap_or_else(|| col.udt_name.to_ascii_lowercase());
+                    let mut metadata = [(PG_TYPE_META_KEY.to_string(), kind)]
+                        .into_iter()
+                        .collect::<std::collections::HashMap<_, _>>();
+                    if col.utf8_encoding {
+                        metadata.insert(PG_UTF8_META_KEY.to_string(), "true".to_string());
+                    }
+                    field = field.with_metadata(metadata);
                 }
                 match tables
                     .last_mut()
@@ -443,7 +454,11 @@ mod tests {
             ambiguous_pg_type("weird spelling", "jsonb").as_deref(),
             Some("jsonb")
         );
-        // Unambiguous types carry no metadata.
+        assert_eq!(
+            ambiguous_pg_type("character", "bpchar").as_deref(),
+            Some("bpchar")
+        );
+        // These types do not require special handling.
         assert_eq!(ambiguous_pg_type("text", "text"), None);
         assert_eq!(
             ambiguous_pg_type("timestamp without time zone", "timestamp"),
@@ -474,6 +489,7 @@ mod tests {
             data_type: data_type.into(),
             udt_name: udt.into(),
             is_nullable: true,
+            utf8_encoding: true,
         }
     }
 
@@ -492,7 +508,7 @@ mod tests {
     }
 
     #[test]
-    fn ambiguous_columns_carry_source_type_metadata() {
+    fn text_like_columns_carry_source_type_metadata() {
         let cols = vec![
             col("public", "t", "id", "uuid", "uuid"),
             col("public", "t", "doc", "jsonb", "jsonb"),
@@ -519,10 +535,14 @@ mod tests {
                 .map(String::as_str),
             Some("jsonb")
         );
-        assert!(
-            !f("label").metadata().contains_key(PG_TYPE_META_KEY),
-            "plain text needs no source-type stamp"
+        assert_eq!(
+            f("label")
+                .metadata()
+                .get(PG_TYPE_META_KEY)
+                .map(String::as_str),
+            Some("text")
         );
+        assert!(f("label").metadata().contains_key(PG_UTF8_META_KEY));
     }
 
     #[test]

@@ -119,6 +119,16 @@ async fn pgwire_client_queries_and_survives_errors() {
     assert_eq!(rows[1].get(0), Some("42"));
     assert_eq!(rows[1].get(1), Some("hello"));
 
+    let empty = client
+        .simple_query("SELECT user_id, data FROM iceberg WHERE false")
+        .await
+        .unwrap();
+    assert!(matches!(
+        empty.as_slice(),
+        [SimpleQueryMessage::RowDescription(columns), SimpleQueryMessage::CommandComplete(0)]
+            if columns.iter().map(|column| column.name()).eq(["user_id", "data"])
+    ));
+
     // 2. An invalid query returns an error...
     let err = client
         .simple_query("SELECT definitely not valid sql !!!")
@@ -262,9 +272,16 @@ async fn extended_protocol_prepared_statements_and_parameters() {
     setup
         .batch_execute(&format!(
             "DROP TABLE IF EXISTS {table};
-             CREATE TABLE {table} (user_id BIGINT NOT NULL, extra_info TEXT);
+             CREATE TABLE {table} (
+               user_id BIGINT NOT NULL,
+               extra_info TEXT,
+               payload BYTEA,
+               recorded_at TIMESTAMPTZ
+             );
              INSERT INTO {table} (user_id, extra_info) VALUES
-               (42, 'vip'), (7, 'lucky'), (100, NULL);"
+               (42, 'vip'), (7, 'lucky'), (100, NULL);
+             UPDATE {table} SET payload = decode('00ff', 'hex'),
+               recorded_at = '2024-01-15 10:00:00+00' WHERE user_id = 42;"
         ))
         .await
         .unwrap();
@@ -329,6 +346,33 @@ async fn extended_protocol_prepared_statements_and_parameters() {
     let infos: Vec<Option<&str>> = rows.iter().map(|r| r.get(0)).collect();
     assert!(infos.contains(&Some("vip")), "got {infos:?}");
     assert!(infos.contains(&None), "NULL column decodes; got {infos:?}");
+
+    let typed_int4 = client
+        .prepare_typed(
+            &format!("SELECT user_id FROM {table} WHERE user_id = $1"),
+            &[tokio_postgres::types::Type::INT4],
+        )
+        .await
+        .unwrap();
+    let rows = client.query(&typed_int4, &[&42i32]).await.unwrap();
+    assert_eq!(rows[0].get::<_, i64>(0), 42);
+
+    let timestamp = chrono::DateTime::parse_from_rfc3339("2024-01-15T10:00:00Z")
+        .unwrap()
+        .to_utc();
+    let rows = client
+        .query(
+            &format!("SELECT payload, recorded_at FROM {table} WHERE recorded_at = $1"),
+            &[&timestamp],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get::<_, Vec<u8>>(0), [0, 255]);
+    assert_eq!(
+        rows[0].get::<_, chrono::DateTime<chrono::Utc>>(1),
+        timestamp
+    );
 
     // 4. Zero-parameter statements share the cache with the simple path.
     let shared: &str = &format!("SELECT COUNT(*) FROM {table}");
