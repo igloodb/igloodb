@@ -214,7 +214,7 @@ fn as_column(expr: &Expr) -> Option<&Column> {
 /// Extract a [`ScalarValue`] literal from an expression, or `None`.
 fn as_literal(expr: &Expr) -> Option<&ScalarValue> {
     match expr {
-        Expr::Literal(v) => Some(v),
+        Expr::Literal(v, _) => Some(v),
         _ => None,
     }
 }
@@ -384,35 +384,20 @@ mod tests {
     #[test]
     fn int_widths() {
         assert_eq!(
-            translate_filter(
-                &col("id").eq(Expr::Literal(ScalarValue::Int8(Some(1)))),
-                &schema()
-            )
-            .as_deref(),
+            translate_filter(&col("id").eq(lit(ScalarValue::Int8(Some(1)))), &schema()).as_deref(),
             Some("\"id\" = 1")
         );
         assert_eq!(
-            translate_filter(
-                &col("id").eq(Expr::Literal(ScalarValue::Int16(Some(2)))),
-                &schema()
-            )
-            .as_deref(),
+            translate_filter(&col("id").eq(lit(ScalarValue::Int16(Some(2)))), &schema()).as_deref(),
             Some("\"id\" = 2")
         );
         assert_eq!(
-            translate_filter(
-                &col("id").eq(Expr::Literal(ScalarValue::Int32(Some(3)))),
-                &schema()
-            )
-            .as_deref(),
+            translate_filter(&col("id").eq(lit(ScalarValue::Int32(Some(3)))), &schema()).as_deref(),
             Some("\"id\" = 3")
         );
         assert_eq!(
-            translate_filter(
-                &col("id").eq(Expr::Literal(ScalarValue::UInt64(Some(4)))),
-                &schema()
-            )
-            .as_deref(),
+            translate_filter(&col("id").eq(lit(ScalarValue::UInt64(Some(4)))), &schema())
+                .as_deref(),
             Some("\"id\" = 4")
         );
     }
@@ -503,10 +488,7 @@ mod tests {
     fn null_literal_is_unsupported() {
         // A typed NULL literal is not translatable; IS NULL is the supported form.
         assert_eq!(
-            translate_filter(
-                &col("id").eq(Expr::Literal(ScalarValue::Int64(None))),
-                &schema()
-            ),
+            translate_filter(&col("id").eq(lit(ScalarValue::Int64(None))), &schema()),
             None
         );
     }

@@ -395,7 +395,6 @@ async fn provider_rows_fetched(engine: &DataFusionEngine, name: &str) -> u64 {
         .await
         .expect("provider registered");
     provider
-        .as_any()
         .downcast_ref::<PostgresTable>()
         .expect("provider is a PostgresTable")
         .rows_fetched()

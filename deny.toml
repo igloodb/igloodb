@@ -12,10 +12,13 @@ all-features = true
 yanked = "deny"
 ignore = [
     # paste is an unmaintained proc-macro (RUSTSEC-2024-0436), pulled in
-    # transitively by arrow 53 / datafusion 44. Compile-time only, no
-    # runtime exposure. Goes away with the next arrow/datafusion major
-    # upgrade (roadmap F0.2 dependency-currency policy).
+    # transitively by the dependency graph. It runs at compile time.
+    # https://rustsec.org/advisories/RUSTSEC-2024-0436
     "RUSTSEC-2024-0436",
+    # Advisory is for maintenance status. Arrow, DataFusion, pgwire, and
+    # tokio-postgres still depend on Chrono, and no release resolves it.
+    # https://github.com/chronotope/chrono/issues/1768
+    "RUSTSEC-2026-0543",
 ]
 
 [licenses]
@@ -34,6 +37,12 @@ allow = [
     "Unicode-3.0",
     "OpenSSL",
 ]
+
+# DataFusion's bzip2 support uses this Rust port of libbzip2. The license
+# permits modification and redistribution subject to its notice terms.
+[[licenses.exceptions]]
+crate = "libbz2-rs-sys@0.2.7"
+allow = ["bzip2-1.0.6"]
 
 # ring bundles code under MIT/ISC/OpenSSL; spell it out for cargo-deny.
 [[licenses.clarify]]

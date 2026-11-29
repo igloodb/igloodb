@@ -18,8 +18,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use datafusion::arrow::array::{
-    Array, BinaryArray, BooleanArray, Date32Array, Float32Array, Float64Array, Int16Array,
-    Int32Array, Int64Array, StringArray, TimestampNanosecondArray,
+    Array, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Float32Array, Float64Array,
+    Int16Array, Int32Array, Int64Array, LargeBinaryArray, LargeStringArray, StringArray,
+    StringViewArray, TimestampNanosecondArray,
 };
 use datafusion::arrow::datatypes::{DataType, Date32Type, Schema, TimeUnit};
 use datafusion::arrow::record_batch::RecordBatch;
@@ -358,12 +359,12 @@ fn map_arrow_type(dt: &DataType) -> PgWireResult<Type> {
         DataType::Int64 => Ok(Type::INT8),
         DataType::Float32 => Ok(Type::FLOAT4),
         DataType::Float64 => Ok(Type::FLOAT8),
-        DataType::Utf8 => Ok(Type::VARCHAR),
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => Ok(Type::VARCHAR),
         DataType::Boolean => Ok(Type::BOOL),
         DataType::Date32 => Ok(Type::DATE),
         DataType::Timestamp(TimeUnit::Nanosecond, None) => Ok(Type::TIMESTAMP),
         DataType::Timestamp(TimeUnit::Nanosecond, Some(_)) => Ok(Type::TIMESTAMPTZ),
-        DataType::Binary => Ok(Type::BYTEA),
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => Ok(Type::BYTEA),
         other => Err(user_error(format!(
             "column type {:?} is not supported over the pgwire endpoint yet",
             other
@@ -467,6 +468,15 @@ fn decode_portal_params(
                 }
                 _ => inferred.clone(),
             };
+            // Arrow's variable-width layouts share one PostgreSQL encoding.
+            let wire_type = match (&wire_type, inferred) {
+                (Some(DataType::Utf8), Some(ty)) if ty.is_string() => Some(ty.clone()),
+                (
+                    Some(DataType::Binary),
+                    Some(ty @ (DataType::LargeBinary | DataType::BinaryView)),
+                ) => Some(ty.clone()),
+                _ => wire_type,
+            };
             // Decode using the type advertised to the client. DataFusion
             // then needs the scalar in the type inferred for its expression.
             let scalar = decode_portal_param(portal, idx, wire_type)?;
@@ -543,6 +553,10 @@ fn null_scalar(expected: Option<DataType>) -> ScalarValue {
             ScalarValue::TimestampNanosecond(None, timezone)
         }
         Some(DataType::Binary) => ScalarValue::Binary(None),
+        Some(DataType::LargeBinary) => ScalarValue::LargeBinary(None),
+        Some(DataType::BinaryView) => ScalarValue::BinaryView(None),
+        Some(DataType::LargeUtf8) => ScalarValue::LargeUtf8(None),
+        Some(DataType::Utf8View) => ScalarValue::Utf8View(None),
         _ => ScalarValue::Utf8(None),
     }
 }
@@ -645,7 +659,7 @@ fn decode_scalar_value(
             })?;
             Ok(ScalarValue::TimestampNanosecond(Some(nanos), timezone))
         }
-        Some(DataType::Binary) => {
+        Some(DataType::Binary | DataType::LargeBinary | DataType::BinaryView) => {
             let bytes = if is_text {
                 parse_bytea_hex(
                     std::str::from_utf8(raw)
@@ -657,7 +671,11 @@ fn decode_scalar_value(
             } else {
                 Vec::<u8>::from_sql(&Type::BYTEA, raw).map_err(|e| param_decode_error(idx, e))?
             };
-            Ok(ScalarValue::Binary(Some(bytes)))
+            Ok(match expected {
+                Some(DataType::LargeBinary) => ScalarValue::LargeBinary(Some(bytes)),
+                Some(DataType::BinaryView) => ScalarValue::BinaryView(Some(bytes)),
+                _ => ScalarValue::Binary(Some(bytes)),
+            })
         }
         // Utf8, untyped (inference had no context), and any other mapped
         // type fall back to text: Postgres resolves unknown-typed
@@ -666,7 +684,11 @@ fn decode_scalar_value(
             let s = std::str::from_utf8(raw)
                 .map_err(|_| param_decode_error(idx, "value is not valid UTF-8"))?
                 .to_owned();
-            Ok(ScalarValue::Utf8(Some(s)))
+            Ok(match expected {
+                Some(DataType::LargeUtf8) => ScalarValue::LargeUtf8(Some(s)),
+                Some(DataType::Utf8View) => ScalarValue::Utf8View(Some(s)),
+                _ => ScalarValue::Utf8(Some(s)),
+            })
         }
     }
 }
@@ -801,7 +823,11 @@ fn encode_cell(
         DataType::Float32 => encode_primitive!(Float32Array),
         DataType::Float64 => encode_primitive!(Float64Array),
         DataType::Utf8 => encode_primitive!(StringArray),
+        DataType::LargeUtf8 => encode_primitive!(LargeStringArray),
+        DataType::Utf8View => encode_primitive!(StringViewArray),
         DataType::Binary => encode_primitive!(BinaryArray),
+        DataType::LargeBinary => encode_primitive!(LargeBinaryArray),
+        DataType::BinaryView => encode_primitive!(BinaryViewArray),
         DataType::Boolean => encode_primitive!(BooleanArray),
         DataType::Date32 => {
             let array = column.as_any().downcast_ref::<Date32Array>().unwrap();
@@ -1031,6 +1057,96 @@ mod tests {
                     e.encode_field(&None::<chrono::DateTime<chrono::Utc>>)
                 })
             );
+        }
+    }
+
+    #[test]
+    fn encodes_and_binds_arrow_view_and_large_variable_width_types() {
+        let types = [
+            DataType::Utf8View,
+            DataType::LargeUtf8,
+            DataType::BinaryView,
+            DataType::LargeBinary,
+        ];
+        let pg_types = [Type::VARCHAR, Type::VARCHAR, Type::BYTEA, Type::BYTEA];
+        let schema = Arc::new(ArrowSchema::new(
+            types
+                .iter()
+                .enumerate()
+                .map(|(index, ty)| Field::new(format!("column{index}"), ty.clone(), true))
+                .collect::<Vec<_>>(),
+        ));
+        let text = "text longer than twelve bytes";
+        let binary = &[0, 255][..];
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringViewArray::from(vec![Some(text), None])),
+                Arc::new(LargeStringArray::from(vec![Some(text), None])),
+                Arc::new(BinaryViewArray::from(vec![Some(binary), None])),
+                Arc::new(LargeBinaryArray::from(vec![Some(binary), None])),
+            ],
+        )
+        .unwrap();
+
+        let inferred = types.map(Some);
+        for (code, format, binary_parameter) in [
+            (0, Format::UnifiedText, &b"\\x00ff"[..]),
+            (1, Format::UnifiedBinary, binary),
+        ] {
+            let fields = schema_to_field_infos(&schema, &format).unwrap();
+            assert!(fields.iter().map(FieldInfo::datatype).eq(pg_types.iter()));
+            let rows = encode_batch_rows(fields.clone(), batch.clone())
+                .collect::<PgWireResult<Vec<_>>>()
+                .unwrap();
+            assert_eq!(
+                rows[0],
+                expected_row(fields.clone(), |e| {
+                    e.encode_field(&Some(text))?;
+                    e.encode_field(&Some(text))?;
+                    e.encode_field(&Some(binary))?;
+                    e.encode_field(&Some(binary))
+                })
+            );
+            assert_eq!(
+                rows[1],
+                expected_row(fields, |e| {
+                    e.encode_field(&None::<&str>)?;
+                    e.encode_field(&None::<&str>)?;
+                    e.encode_field(&None::<&[u8]>)?;
+                    e.encode_field(&None::<&[u8]>)
+                })
+            );
+
+            for declared in [vec![], pg_types.to_vec()] {
+                let statement = Arc::new(StoredStatement::new(
+                    "test".into(),
+                    "SELECT $1, $2, $3, $4".into(),
+                    declared,
+                ));
+                let bind = Bind::new(
+                    None,
+                    None,
+                    vec![code],
+                    vec![
+                        Some(bytes::Bytes::copy_from_slice(text.as_bytes())),
+                        None,
+                        Some(bytes::Bytes::copy_from_slice(binary_parameter)),
+                        None,
+                    ],
+                    vec![],
+                );
+                let portal = Portal::try_new(&bind, statement).unwrap();
+                assert_eq!(
+                    decode_portal_params(&portal, &inferred).unwrap(),
+                    [
+                        ScalarValue::Utf8View(Some(text.into())),
+                        ScalarValue::LargeUtf8(None),
+                        ScalarValue::BinaryView(Some(binary.to_vec())),
+                        ScalarValue::LargeBinary(None),
+                    ]
+                );
+            }
         }
     }
 

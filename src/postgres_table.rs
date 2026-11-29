@@ -10,9 +10,8 @@ use datafusion::catalog::Session;
 use datafusion::datasource::TableProvider;
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
-use datafusion::physical_plan::memory::MemoryExec;
 use datafusion::physical_plan::ExecutionPlan;
-use std::any::Any;
+use datafusion_datasource::memory::MemorySourceConfig;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio_postgres::{Client, NoTls};
@@ -186,10 +185,6 @@ impl PostgresTable {
 
 #[async_trait]
 impl TableProvider for PostgresTable {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn schema(&self) -> SchemaRef {
         self.schema.clone()
     }
@@ -272,13 +267,12 @@ impl TableProvider for PostgresTable {
             let row_count: i64 = row.get(0);
             let options = RecordBatchOptions::new().with_row_count(Some(row_count as usize));
             let batch =
-                RecordBatch::try_new_with_options(projected_schema.clone(), vec![], &options)
-                    .map_err(|e| DataFusionError::ArrowError(e, None))?;
-            return Ok(Arc::new(MemoryExec::try_new(
+                RecordBatch::try_new_with_options(projected_schema.clone(), vec![], &options)?;
+            return Ok(MemorySourceConfig::try_new_exec(
                 &[vec![batch]],
                 projected_schema,
                 None,
-            )?));
+            )?);
         }
 
         let rows =
@@ -430,15 +424,14 @@ impl TableProvider for PostgresTable {
             arrow_columns.push(array_ref);
         }
 
-        let batch = RecordBatch::try_new(projected_schema.clone(), arrow_columns)
-            .map_err(|e| DataFusionError::ArrowError(e, None))?;
+        let batch = RecordBatch::try_new(projected_schema.clone(), arrow_columns)?;
 
         // The batch is already projected, so no further projection is applied.
-        Ok(Arc::new(MemoryExec::try_new(
+        Ok(MemorySourceConfig::try_new_exec(
             &[vec![batch]],
             projected_schema,
             None,
-        )?))
+        )?)
     }
 }
 

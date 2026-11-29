@@ -1,8 +1,9 @@
 // src/datafusion_engine.rs
 use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::catalog::{CatalogProvider, SchemaProvider, TableProvider};
-use datafusion::catalog_common::memory::{MemoryCatalogProvider, MemorySchemaProvider};
+use datafusion::catalog::{
+    CatalogProvider, MemoryCatalogProvider, MemorySchemaProvider, SchemaProvider, TableProvider,
+};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::TableReference;
 use datafusion::datasource::file_format::parquet::ParquetFormat;
@@ -10,6 +11,7 @@ use datafusion::datasource::listing::{
     ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
 };
 use datafusion::error::DataFusionError;
+use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::logical_expr::{Expr, LogicalPlan, Volatility};
 use datafusion::prelude::*;
 use datafusion::scalar::ScalarValue;
@@ -66,8 +68,13 @@ impl DataFusionEngine {
         validate_source_names(sources)?;
         // Enable DataFusion's information_schema so BI tools (and tests) can
         // run `SHOW TABLES` / query `information_schema` against Igloo.
-        let ctx =
-            SessionContext::new_with_config(SessionConfig::new().with_information_schema(true));
+        let config = SessionConfig::new().with_information_schema(true);
+        // Igloo invalidates results after CDC events. Re-list the directory on
+        // the next scan so newly added or removed Parquet files are visible.
+        let runtime = RuntimeEnvBuilder::new()
+            .with_object_list_cache_limit(0)
+            .build_arc()?;
+        let ctx = SessionContext::new_with_config_rt(config, runtime);
         Self::register_iceberg_table(&ctx, parquet_path)?;
         Self::register_postgres_sources(&ctx, sources, filter_pushdown).await?;
         log::info!(
@@ -333,7 +340,7 @@ impl DataFusionEngine {
 
     pub(crate) fn describe_plan(plan: &LogicalPlan) -> Result<QueryDescription> {
         Ok(QueryDescription {
-            schema: Arc::new(ArrowSchema::from(plan.schema().as_ref())),
+            schema: plan.schema().inner().clone(),
             param_types: Self::parameter_types(plan)?,
         })
     }
@@ -378,6 +385,7 @@ fn is_cacheable_plan(plan: &LogicalPlan) -> Result<bool> {
             expr.apply(|expr| {
                 let immutable = match expr {
                     Expr::ScalarFunction(fun) => fun.func.signature().volatility == Volatility::Immutable,
+                    Expr::HigherOrderFunction(fun) => fun.func.signature().volatility == Volatility::Immutable,
                     Expr::AggregateFunction(fun) => fun.func.signature().volatility == Volatility::Immutable,
                     Expr::WindowFunction(fun) => fun.fun.signature().volatility == Volatility::Immutable,
                     Expr::Placeholder(_) | Expr::ScalarVariable(_, _) => false,
@@ -487,6 +495,26 @@ mod tests {
                 Err(IglooError::Config(_))
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn parquet_scan_observes_files_added_after_the_first_query() {
+        let dir =
+            std::env::temp_dir().join(format!("igloo_df_test_refresh_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_test_parquet(&dir);
+        let engine = DataFusionEngine::new(dir.to_str().unwrap(), &[])
+            .await
+            .unwrap();
+
+        let first = engine.query("SELECT * FROM iceberg").await.unwrap();
+        assert_eq!(first.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+        std::fs::copy(dir.join("data.parquet"), dir.join("additional.parquet")).unwrap();
+        let second = engine.query("SELECT * FROM iceberg").await.unwrap();
+        assert_eq!(second.iter().map(RecordBatch::num_rows).sum::<usize>(), 4);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
