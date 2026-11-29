@@ -14,15 +14,58 @@ cargo run --locked -- crypto-demo
 
 For a technical review, start with [filter translation](src/pushdown.rs), [differential pushdown tests](tests/pushdown.rs), the [Arrow-native cache](src/cache_layer.rs), and the [market-metrics implementation](src/crypto_metrics.rs).
 
-### Implementation status
+## Start with an agent
 
-| Scope | Status |
-| --- | --- |
-| Default branch | Single-node PostgreSQL/Parquet federation, conservative filter pushdown, pgwire simple/prepared queries, and in-memory result caching. |
-| Default-branch change handling | JSON event files invalidate the cache. The Parquet-backed table named `iceberg` is not an Apache Iceberg table. |
-| ADBC on the default branch | Standalone experimental FFI example, separate from the DataFusion query path. |
-| [Draft preview #32](https://github.com/igloodb/igloodb/pull/32) | Agent interfaces, broader ADBC integration, native CDC foundations, and cache-safety work. See the PR for validation and release blockers; this work is not merged into the default branch. |
-| Roadmap | Distributed execution, Apache Iceberg integration, and stronger source-aware freshness. |
+Build this checkout with Rust 1.95+. The first build compiles DataFusion.
+The agent interfaces in this branch may not yet be available in published releases.
+
+```sh
+cargo build --locked
+./target/debug/igloo schema --demo
+./target/debug/igloo query --demo --sql 'SELECT event, count(*) AS total FROM sample_events GROUP BY event'
+./target/debug/igloo mcp --demo
+```
+
+The in-memory demo needs no database, files, credentials, configuration or ADBC
+driver. Configure the built binary as a stdio subprocess in an MCP client:
+
+```json
+{
+  "mcpServers": {
+    "igloo": {
+      "command": "/absolute/path/to/igloodb/target/debug/igloo",
+      "args": ["mcp", "--demo"]
+    }
+  }
+}
+```
+
+The tools are `igloo_capabilities`, `igloo_connectors`, `igloo_schema`,
+`igloo_explain`, and `igloo_query`. Agent queries are read-only, bypass the result cache, return typed
+JSON with exact integer/decimal strings, and have row, time and response limits.
+For shell agents, `query --json` reads a request from stdin and emits one JSON
+document; failures exit 2 with an error code and hint.
+
+Read the [agent guide](docs/AGENTS.md) for Codex and other client configurations,
+existing-source setup, Python/JavaScript examples, and the precise limits.
+The [copyable query skill](skills/igloo-query/SKILL.md) and [llms.txt](llms.txt)
+provide text context for agents. See the [market analysis](docs/MARKET_ANALYSIS.md)
+for the positioning, competitive landscape, and prioritized next steps.
+
+**Broad database connectivity:** the [connector guide](docs/CONNECTORS.md) explains
+the native, ADBC and Parquet routes, configuration, and the database validation
+matrix. PostgreSQL and SQLite ADBC 1.7.0 have live integration coverage; other
+compatible drivers are candidates awaiting database-specific validation. Run
+`igloo connectors` or call `igloo_connectors` for machine-readable coverage.
+The goal is broad support across databases, warehouses and lakehouses, with
+replication/CDC and JDBC/ODBC or native bridges as separate integration paths.
+
+**Current limitations:** No real Iceberg integration, vector search, persistent agent memory,
+or per-user source authorization. Experimental HTTP MCP uses a shared team token
+and requires operator-provided TLS for remote access. The separate pgwire endpoint is unauthenticated
+plaintext. Query response limits do not bound upstream scans/memory or guarantee
+upstream cancellation; independent sources do not share a consistent snapshot.
+
 
 ## 🏗️ How Igloo Works
 
@@ -46,7 +89,7 @@ flowchart LR
 ```
 
 - 🧠 **Query Engine:** Apache DataFusion — Arrow-native SQL execution
-- In-memory LRU cache with an entry limit and a TTL. Persistent backends are planned.
+- In-memory LRU cache with entry and byte limits and a TTL. Persistent backends are planned.
 - The CDC poller watches a local directory of JSON files. Publish each event under a new name with an atomic rename.
 - 📦 **Data Format:** Apache Arrow in memory, Parquet files on disk (a plain directory today, not a real Iceberg table; real Iceberg integration is planned)
 
@@ -74,7 +117,7 @@ To query existing PostgreSQL data, configure the connection string for that sour
 
 ### Locally (without Docker)
 
-Install Rust 1.88 or newer and start a PostgreSQL instance. Copy `igloo.example.toml` to `igloo.toml`, then set the source connection string. You can also export settings from the environment reference below. The application reads TOML and exported variables. A `.env` file requires a shell or external tool to export its values.
+Install Rust 1.95 or newer and start a PostgreSQL instance. Copy `igloo.example.toml` to `igloo.toml`, then set the source connection string. You can also export settings from the environment reference below. The application reads TOML and exported variables. A `.env` file requires a shell or external tool to export its values.
 
 To start the SQL server, use the command below with `IGLOO_LISTEN_ADDR` set. Plain `cargo run --locked` runs the original single-query demo. It needs a PostgreSQL `my_pg_table(user_id BIGINT, extra_info TEXT)`, which Igloo aliases as `pg_table`, plus the ADBC PostgreSQL driver. The checked-in fixture directory supplies a CDC event and an empty Parquet table. To see matching rows in the join, add Parquet data with the `user_id: Int64` and `data: Utf8` columns and a matching `user_id = 42` row on each side.
 
@@ -221,7 +264,7 @@ Igloo can push comparisons, null checks, list membership, and parts of `AND` to 
 
 ## 🛠️ Environment Variable Reference
 
-Igloo reads `igloo.toml` in the working directory or the file named by `IGLOO_CONFIG`. Exported environment variables take precedence. A PostgreSQL source, a Parquet path, and a CDC path are required for the server and the original demo. Serve mode additionally requires a listen address. Optional settings and their defaults are in the example config. [Example configuration](igloo.example.toml)
+Igloo reads `igloo.toml` in the working directory or the file named by `IGLOO_CONFIG`. Exported environment variables take precedence. Configure at least one native PostgreSQL, ADBC, or named Parquet source. The original demo requires a PostgreSQL source and legacy Parquet and CDC paths. Serve mode requires a listen address. Optional settings and their defaults are in the example config. [Example configuration](igloo.example.toml)
 
 ### General Configuration
 

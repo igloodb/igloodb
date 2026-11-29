@@ -33,8 +33,18 @@ jobs:
       uses: Swatinem/rust-cache@v2
     - name: Check formatting
       run: cargo fmt --all -- --check
+    - name: Check Arrow and DataFusion dependency versions
+      # ADBC accepts several Arrow majors, and Cargo can resolve two of them
+      # even when every direct dependency allows the same Arrow version.
+      run: |
+        cargo metadata --locked --format-version 1 | jq -e '
+          [.packages[] | select(.name == "parquet" or (.name | test("^arrow($|-)"))) | .version] as $arrow
+          | [.packages[] | select(.name | test("^datafusion($|-)")) | .version] as $datafusion
+          | ($arrow | length > 0) and ($arrow | all(startswith("58.")))
+            and ($datafusion | length > 0) and ($datafusion | all(startswith("54.")))
+        '
     - name: Run Clippy
-      run: cargo clippy --all-targets --all-features --locked -- -D warnings
+      run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
     - name: Check docs
       run: cargo doc --no-deps --locked
       env:
@@ -44,12 +54,11 @@ jobs:
     - name: Build
       run: cargo build --verbose --locked
     - name: Run tests
-      run: cargo test --verbose --locked
+      run: cargo test --workspace --verbose --locked
 
   msrv:
-    # Roadmap F0.2: the declared MSRV is load-bearing. Build and test on
-    # exactly the toolchain named by `package.rust-version` in Cargo.toml —
-    # read dynamically so there is a single source of truth.
+    # Iceberg 0.11 raised the floor to Rust 1.95. Cargo metadata reads the
+    # inherited workspace MSRV, so Cargo.toml is the single source of truth.
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -118,8 +127,39 @@ jobs:
     - uses: actions/checkout@v4
     - name: Cache cargo registry and build artifacts
       uses: Swatinem/rust-cache@v2
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+    - name: Install ADBC integration drivers
+      run: |
+        python -m pip install adbc-driver-sqlite==1.7.0 adbc-driver-postgresql==1.7.0
+        python - <<'PY'
+        import os
+        from pathlib import Path
+        import adbc_driver_sqlite
+        import adbc_driver_postgresql
+        with open(os.environ["GITHUB_ENV"], "a") as output:
+            for name, module in [("SQLITE", adbc_driver_sqlite), ("POSTGRES", adbc_driver_postgresql)]:
+                library = Path(module.__file__).parent / ("libadbc_driver_" + ("sqlite" if name == "SQLITE" else "postgresql") + ".so")
+                if not library.is_file():
+                    raise RuntimeError("Required ADBC test driver was not installed")
+                output.write("IGLOO_TEST_ADBC_" + name + "_DRIVER=" + str(library) + "\n")
+        PY
     # Seeds crypto_assets for the crypto-metrics federated integration test;
     # every other live-database test creates its own uniquely-named tables.
+    - name: Enable native logical replication in the disposable test service
+      env:
+        PGPASSWORD: postgres
+      run: |
+        psql -h localhost -U postgres -d igloo_test -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET wal_level = 'logical'"
+        docker restart "${{ job.services.postgres.id }}"
+        for attempt in $(seq 1 30); do
+          if pg_isready -h localhost -U postgres -d igloo_test; then
+            exit 0
+          fi
+          sleep 1
+        done
+        exit 1
     - name: Seed integration database
       run: psql 'postgres://postgres:postgres@localhost:5432/igloo_test' -f scripts/seed_test_db.sql
     - name: Run integration tests
@@ -130,5 +170,10 @@ jobs:
         cargo test --test pushdown --locked -- --nocapture
         cargo test --test multi_source --locked -- --nocapture
         cargo test --test pgwire_server --locked -- --nocapture --test-threads=2
+        cargo test --test agent_access --locked -- --nocapture --test-threads=2
+        cargo test --test agent_http --locked -- --nocapture --test-threads=2
+        cargo test --test connectors --locked -- --nocapture --test-threads=2
+        cargo test --test postgres_cdc --locked -- --nocapture --test-threads=2
+        cargo test --test cache_invalidation_race --locked -- --nocapture
       env:
         IGLOO_TEST_POSTGRES_URI: postgres://postgres:postgres@localhost:5432/igloo_test

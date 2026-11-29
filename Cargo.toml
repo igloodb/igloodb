@@ -1,44 +1,87 @@
-[package]
-name = "igloo"
-version = "0.1.0"
+[workspace]
+members = ["."]
+resolver = "3"
+
+[workspace.package]
 edition = "2021"
-# Keep this the true floor of the locked dependency graph: CI builds and
-# tests on exactly this toolchain (the `msrv` job reads it from here).
-rust-version = "1.88"
+# Apache Iceberg 0.11 requires Rust 1.95. The msrv CI job tests this floor.
+rust-version = "1.95"
 
-authors = ["Igloo Contributors"]
-description = "An experimental SQL query engine with an intelligent caching layer, built on DataFusion, Arrow and ADBC."
-license = "MIT"
-
-[dependencies]
-# DataFusion 54 and ADBC 0.23 share Arrow 58. The lockfile uses Parquet
-# 58.4.2, which switches to the patched Thrift 0.23 series.
-arrow = "58"
-datafusion = "54.2"
-datafusion-datasource = "54.2"
-adbc_core = "0.23"
-adbc_driver_manager = "0.23"
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
-# with-serde_json-1 / with-uuid-1 enable the FromSql impls the catalog's
-# json/jsonb and uuid column decoding relies on (see src/postgres_table.rs).
-tokio-postgres = { version = "0.7", features = [
+[workspace.dependencies]
+# Iceberg 0.11's DataFusion adapter uses DataFusion 54 and Arrow 58. ADBC
+# accepts more than one Arrow major, so keep its lockfile on Arrow 58 as well.
+arrow = "58.4.2"
+arrow-flight = { version = "58.4.2", features = ["flight-sql"] }
+datafusion = "54.2.0"
+iceberg = "0.11.0"
+iceberg-catalog-rest = "0.11.0"
+iceberg-datafusion = "0.11.0"
+object_store = "0.13.2"
+adbc_core = "0.25.0"
+adbc_driver_manager = "0.25.0"
+pgwire = { version = "0.41.2", default-features = false, features = ["server-api-ring", "pg-type-chrono"] }
+pgwire-replication = { version = "0.5.0", default-features = false, features = ["tls-rustls", "scram"] }
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }
+tokio-postgres = { version = "0.7.18", features = [
     "with-chrono-0_4",
     "with-serde_json-1",
     "with-uuid-1",
 ] }
-postgres-types = { version = "0.2", features = ["with-chrono-0_4"] }
-serde_json = "1"
-uuid = "1"
-async-trait = "0.1"
-chrono = "0.4"
-serde = { version = "1", features = ["derive"] }
-toml = "0.8"
-thiserror = "1"
-log = "0.4"
-env_logger = "0.11"
-num_cpus = "1"
-pgwire = "0.30.2"
-futures = "0.3.32"
+postgres-types = { version = "0.2.14", features = ["with-chrono-0_4"] }
+axum = "0.8.9"
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+tonic = "0.14.9"
+moka = "0.12.16"
+sha2 = "0.11.2"
+serde_json = "1.0.154"
+uuid = { version = "1.29.3", features = ["v4"] }
+async-trait = "0.1.92"
+chrono = "0.4.45"
+serde = { version = "1.0.229", features = ["derive"] }
+toml = "1.2.3"
+thiserror = "2.0.21"
+log = "0.4.35"
+env_logger = "0.11.12"
+num_cpus = "1.17.0"
+futures = "0.3.34"
+subtle = "2.6.1"
+rmcp = { version = "3.12.0", default-features = false }
+bytes = "1.12.2"
+
+[package]
+name = "igloo"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+authors = ["Igloo Contributors"]
+description = "An experimental SQL federation engine for developers and AI agents, built on DataFusion and Arrow."
+license = "MIT"
+
+[dependencies]
+arrow.workspace = true
+datafusion.workspace = true
+adbc_core.workspace = true
+adbc_driver_manager.workspace = true
+tokio.workspace = true
+tokio-postgres.workspace = true
+postgres-types.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+serde.workspace = true
+toml.workspace = true
+thiserror.workspace = true
+log.workspace = true
+env_logger.workspace = true
+num_cpus.workspace = true
+pgwire.workspace = true
+pgwire-replication.workspace = true
+futures.workspace = true
+axum.workspace = true
+subtle.workspace = true
+rmcp = { workspace = true, features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
 
 [dev-dependencies]
-bytes = "1"
+bytes.workspace = true
+rmcp = { workspace = true, features = ["client", "transport-streamable-http-client", "transport-streamable-http-client-reqwest"] }

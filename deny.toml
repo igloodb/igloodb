@@ -11,12 +11,9 @@ all-features = true
 # the exposure and a link to the tracking issue.
 yanked = "deny"
 ignore = [
-    # paste is an unmaintained proc-macro (RUSTSEC-2024-0436), pulled in
-    # transitively by the dependency graph. It runs at compile time.
-    # https://rustsec.org/advisories/RUSTSEC-2024-0436
-    "RUSTSEC-2024-0436",
-    # Advisory is for maintenance status. Arrow, DataFusion, pgwire, and
-    # tokio-postgres still depend on Chrono, and no release resolves it.
+    # Informational maintenance notice. Arrow and DataFusion require Chrono
+    # for temporal values, and the notice identifies no runtime vulnerability.
+    # Revisit when the upstream graph migrates.
     # https://github.com/chronotope/chrono/issues/1768
     "RUSTSEC-2026-0543",
 ]
@@ -36,19 +33,26 @@ allow = [
     "CC0-1.0",
     "Unicode-3.0",
     "OpenSSL",
+    # Mozilla CA trust-root data used by webpki-roots for native CDC TLS.
+    "CDLA-Permissive-2.0",
 ]
-
-# DataFusion's bzip2 support uses this Rust port of libbzip2. The license
-# permits modification and redistribution subject to its notice terms.
-[[licenses.exceptions]]
-crate = "libbz2-rs-sys@0.2.7"
-allow = ["bzip2-1.0.6"]
 
 # ring bundles code under MIT/ISC/OpenSSL; spell it out for cargo-deny.
 [[licenses.clarify]]
 crate = "ring"
 expression = "MIT AND ISC AND OpenSSL"
 license-files = [{ path = "LICENSE", hash = 0xbd0eed23 }]
+
+[[licenses.exceptions]]
+# DataFusion's bzip2 codec uses this permissively licensed implementation.
+crate = "libbz2-rs-sys"
+allow = ["bzip2-1.0.6"]
+
+[[licenses.exceptions]]
+# pgwire's SCRAM channel binding parses X.509 certificates with this
+# MPL-licensed dependency. MPL applies to the covered dependency files.
+crate = "x509-certificate"
+allow = ["MPL-2.0"]
 
 [bans]
 # Duplicate major versions bloat builds; keep visible but non-fatal.

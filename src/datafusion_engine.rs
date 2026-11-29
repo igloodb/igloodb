@@ -1,9 +1,8 @@
 // src/datafusion_engine.rs
 use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::catalog::{
-    CatalogProvider, MemoryCatalogProvider, MemorySchemaProvider, SchemaProvider, TableProvider,
-};
+use datafusion::catalog::memory::{MemoryCatalogProvider, MemorySchemaProvider};
+use datafusion::catalog::{CatalogProvider, SchemaProvider, TableProvider};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::TableReference;
 use datafusion::datasource::file_format::parquet::ParquetFormat;
@@ -25,7 +24,7 @@ use std::sync::Arc;
 use tokio_postgres::{Client, NoTls};
 
 use crate::catalog::{self, SourceTables, TableSchema};
-use crate::config::{validate_source_names, PostgresSource};
+use crate::config::{validate_source_names, Config, PostgresSource};
 use crate::errors::{IglooError, Result};
 use crate::postgres_table::PostgresTable;
 
@@ -42,12 +41,48 @@ pub struct DataFusionEngine {
     pub ctx: SessionContext,
 }
 
-pub(crate) struct ReadQuery {
+pub struct ReadQuery {
     pub plan: LogicalPlan,
     pub cache_key: Option<String>,
 }
 
 impl DataFusionEngine {
+    /// All configured connector families share the same DataFusion catalog and
+    /// agent/pgwire interfaces. Legacy constructors below remain available.
+    pub async fn from_config(config: &Config) -> Result<Self> {
+        validate_source_names(&config.postgres_sources)?;
+        let ctx = Self::new_context()?;
+        if let Some(path) = &config.parquet_path {
+            Self::register_iceberg_table(&ctx, path)?;
+        }
+        Self::register_postgres_sources(&ctx, &config.postgres_sources, true).await?;
+        crate::adbc_source::register(&ctx, &config.adbc_sources).await?;
+        for source in &config.parquet_sources {
+            if ctx.catalog(&source.name).is_some() {
+                return Err(IglooError::Config(format!(
+                    "catalog {:?} already exists",
+                    source.name
+                )));
+            }
+            let catalog = Arc::new(MemoryCatalogProvider::new());
+            let schema = Arc::new(MemorySchemaProvider::new());
+            for table in &source.tables {
+                let url = ListingTableUrl::parse(&table.path)?;
+                let options = ListingOptions::new(Arc::new(ParquetFormat::default()))
+                    .with_file_extension(".parquet");
+                let arrow_schema = options.infer_schema(&ctx.state(), &url).await?;
+                let config = ListingTableConfig::new(url)
+                    .with_listing_options(options)
+                    .with_schema(arrow_schema);
+                schema
+                    .register_table(table.name.clone(), Arc::new(ListingTable::try_new(config)?))?;
+            }
+            catalog.register_schema("public", schema)?;
+            ctx.register_catalog(source.name.clone(), catalog);
+        }
+        Ok(Self { ctx })
+    }
+
     /// Builds the engine, registering the Parquet-backed `iceberg` table and
     /// every PostgreSQL base table discovered in each configured source.
     /// Filter pushdown to PostgreSQL is enabled.
@@ -66,6 +101,17 @@ impl DataFusionEngine {
         filter_pushdown: bool,
     ) -> Result<Self> {
         validate_source_names(sources)?;
+        let ctx = Self::new_context()?;
+        Self::register_iceberg_table(&ctx, parquet_path)?;
+        Self::register_postgres_sources(&ctx, sources, filter_pushdown).await?;
+        log::info!(
+            "DataFusion context initialized with the Iceberg table and {} PostgreSQL source(s).",
+            sources.len()
+        );
+        Ok(Self { ctx })
+    }
+
+    fn new_context() -> Result<SessionContext> {
         // Enable DataFusion's information_schema so BI tools (and tests) can
         // run `SHOW TABLES` / query `information_schema` against Igloo.
         let config = SessionConfig::new().with_information_schema(true);
@@ -74,14 +120,7 @@ impl DataFusionEngine {
         let runtime = RuntimeEnvBuilder::new()
             .with_object_list_cache_limit(0)
             .build_arc()?;
-        let ctx = SessionContext::new_with_config_rt(config, runtime);
-        Self::register_iceberg_table(&ctx, parquet_path)?;
-        Self::register_postgres_sources(&ctx, sources, filter_pushdown).await?;
-        log::info!(
-            "DataFusion context initialized with the Iceberg table and {} PostgreSQL source(s).",
-            sources.len()
-        );
-        Ok(Self { ctx })
+        Ok(SessionContext::new_with_config_rt(config, runtime))
     }
 
     /// Registers the Parquet files backing the Iceberg table as `iceberg`.
@@ -223,7 +262,7 @@ impl DataFusionEngine {
         tokio::spawn(async move {
             if let Err(e) = connection.await {
                 // The URI (and any credentials in it) is never logged.
-                log::error!("PostgreSQL connection error on source {:?}: {}", name, e);
+                log::error!("PostgreSQL connection error on source {name:?}: {e}");
             }
         });
         Ok(Arc::new(client))
@@ -258,7 +297,6 @@ impl DataFusionEngine {
     }
 
     pub async fn query(&self, sql: &str) -> Result<Vec<RecordBatch>> {
-        log::debug!("Executing SQL query in DataFusion: {}", sql);
         let df = self.ctx.sql(sql).await?;
         let results = df.collect().await?;
         log::debug!(
@@ -281,11 +319,6 @@ impl DataFusionEngine {
         sql: &str,
         params: Vec<ScalarValue>,
     ) -> Result<Vec<RecordBatch>> {
-        log::debug!(
-            "Executing SQL query in DataFusion with {} parameter(s): {}",
-            params.len(),
-            sql
-        );
         let df = self.ctx.sql(sql).await?;
         let df = if params.is_empty() {
             df
@@ -309,14 +342,13 @@ impl DataFusionEngine {
     /// SQL, unknown tables) propagate so callers can reject statements at
     /// prepare time.
     pub async fn describe_query(&self, sql: &str) -> Result<QueryDescription> {
-        log::debug!("Planning SQL query for describe: {}", sql);
         let plan = self.ctx.state().create_logical_plan(sql).await?;
         Self::describe_plan(&plan)
     }
 
     /// The wire server shares this context across connections. Reject statements
     /// that can change it or write to a data source before executing anything.
-    pub(crate) async fn plan_read_query(&self, sql: &str) -> Result<ReadQuery> {
+    pub async fn plan_read_query(&self, sql: &str) -> Result<ReadQuery> {
         let state = self.ctx.state();
         let statement = state.sql_to_statement(sql, &state.config_options().sql_parser.dialect)?;
         let query_key = match &statement {
@@ -338,19 +370,19 @@ impl DataFusionEngine {
         Ok(ReadQuery { plan, cache_key })
     }
 
-    pub(crate) fn describe_plan(plan: &LogicalPlan) -> Result<QueryDescription> {
+    pub fn describe_plan(plan: &LogicalPlan) -> Result<QueryDescription> {
         Ok(QueryDescription {
             schema: plan.schema().inner().clone(),
             param_types: Self::parameter_types(plan)?,
         })
     }
 
-    pub(crate) fn parameter_types(plan: &LogicalPlan) -> Result<Vec<Option<DataType>>> {
+    pub fn parameter_types(plan: &LogicalPlan) -> Result<Vec<Option<DataType>>> {
         // Inferred types omit untyped placeholders, so collect names as well.
         ordered_param_types(plan.get_parameter_names()?, plan.get_parameter_types()?)
     }
 
-    pub(crate) async fn execute_read_query(
+    pub async fn execute_read_query(
         &self,
         plan: LogicalPlan,
         params: Vec<ScalarValue>,
