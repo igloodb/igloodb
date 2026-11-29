@@ -30,6 +30,19 @@ services:
       IGLOO_PARQUET_PATH: /app/dummy_iceberg_cdc/
       IGLOO_CDC_PATH: /app/dummy_iceberg_cdc
       IGLOO_LISTEN_ADDR: 0.0.0.0:5442
+      IGLOO_ADMIN_USER: ${IGLOO_ADMIN_USER:-igloo}
+      IGLOO_ADMIN_PASSWORD: ${IGLOO_ADMIN_PASSWORD:?Set a strong Igloo administrator password}
+      IGLOO_TLS_CERT_FILE: /run/igloo/tls/cert.pem
+      IGLOO_TLS_KEY_FILE: /run/igloo/tls/key.pem
+    volumes:
+      - type: bind
+        source: ${IGLOO_TLS_CERT_FILE:?Set the path to the PEM certificate chain}
+        target: /run/igloo/tls/cert.pem
+        read_only: true
+      - type: bind
+        source: ${IGLOO_TLS_KEY_FILE:?Set the path to the PEM private key}
+        target: /run/igloo/tls/key.pem
+        read_only: true
 
 volumes:
   pgdata:

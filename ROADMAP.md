@@ -42,7 +42,8 @@ This roadmap distinguishes the code on `main` from unreleased work:
 | Quality gates | Unit/live PostgreSQL/pgwire suites, MSRV, coverage, Clippy and dependency auditing configured in CI | 175 tests passed with both ADBC drivers enabled; strict Clippy cleanup and agent/connector integration suites |
 | Iceberg | A legacy table named `iceberg` reads local Parquet with a fixed schema | Named Parquet removes the fixed-schema restriction for that route; real Iceberg semantics remain unimplemented |
 
-Pgwire is currently unauthenticated plaintext. There is no shared transaction or
+The feature branch uses SCRAM-SHA-256 and requires TLS for non-loopback pgwire
+listeners. There is no shared transaction or
 snapshot across independent sources. Cache capacity is bounded by entries, not
 bytes. ADBC streaming does not bound driver batch sizes or interrupt blocked
 native calls. These remain engineering work, not production guarantees.
@@ -272,7 +273,8 @@ sources where appropriate. ADBC itself is not a CDC protocol.
 
 ### F4.2 Authentication, authorization, TLS
 
-- [ ] Add authenticated/encrypted network access and scoped catalog/table policy,
+- [x] Add SCRAM-SHA-256, TLS, login rate limits, and hashed HTTP MCP access tokens.
+- [ ] Add scoped catalog/table policy,
   including references through views/CTEs and cache isolation between principals.
 - [ ] Test denied access, invalid credentials, TLS failures and secret redaction.
 - [ ] Document least-privilege source roles and trusted native-driver configuration.

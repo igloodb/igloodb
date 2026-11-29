@@ -225,17 +225,24 @@ Streamable HTTP at `/mcp`. Every client in a deployment shares one configured
 source scope. It does not provide separate user permissions or tenant isolation.
 The agent query contract and cache bypass are unchanged.
 
-Supply exactly one of `IGLOO_MCP_HTTP_TOKEN` or `IGLOO_MCP_HTTP_TOKEN_FILE`.
-Tokens must contain 32–256 printable non-space ASCII bytes. Secret files may end
-with a newline and are re-read for each request. Atomically replace or remove the
-file to reject the old token on subsequent requests. Already authenticated
-requests/streams are not forcibly terminated. Environment tokens last for the process lifetime.
-Keep tokens in client-supported secret settings, never prompts or committed files.
+Issue a 256-bit bearer token and point the HTTP endpoint at its digest file.
+Issuance prints the `igloo_` token once and writes only the SHA-256 digest
+and expiry to the file. The default lifetime is 90 days. Pass a smaller
+lifetime in seconds as the final argument if needed.
 
 ```sh
-# Set IGLOO_MCP_HTTP_TOKEN_FILE to an absolute operator-owned secret file.
-igloo mcp-http --demo --listen 127.0.0.1:8000
+igloo token issue ./mcp-token-digest.json
+IGLOO_ACCESS_TOKEN_FILE=./mcp-token-digest.json igloo mcp-http --demo --listen 127.0.0.1:8000
 ```
+
+Keep the token in the client's credential settings. Remove the digest file
+to revoke access on the next HTTP request. To rotate, issue to a new path
+and atomically move the new digest file over the configured path.
+
+Existing deployments can use one legacy credential source,
+`IGLOO_MCP_HTTP_TOKEN` or `IGLOO_MCP_HTTP_TOKEN_FILE`, with a 32–256 byte
+printable ASCII token. The HTTP endpoint accepts one configured credential
+source at a time.
 
 Connect a compatible Streamable HTTP client to `http://127.0.0.1:8000/mcp` with
 an `Authorization: Bearer ...` header. The demo uses no database credentials.

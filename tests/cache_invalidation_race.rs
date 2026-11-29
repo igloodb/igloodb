@@ -9,7 +9,10 @@ use std::time::Duration;
 use igloo::cache_layer::Cache;
 use igloo::config::PostgresSource;
 use igloo::datafusion_engine::DataFusionEngine;
-use igloo::server::serve_with_listener;
+use igloo::server::serve_with_security;
+
+#[path = "support/pgwire.rs"]
+mod pgwire_support;
 use tokio::net::TcpListener;
 use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
 use uuid::Uuid;
@@ -213,13 +216,16 @@ async fn pgwire_inflight_scans_cannot_refill_cache_after_clear() {
     let cache = Arc::new(Cache::new(16, Duration::from_secs(300)));
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind pgwire");
     let addr = listener.local_addr().expect("pgwire address");
-    let server = tokio::spawn(serve_with_listener(engine, cache.clone(), listener));
-    let (client, client_connection) = tokio_postgres::connect(
-        &format!("host={} port={} user=igloo", addr.ip(), addr.port()),
-        NoTls,
-    )
-    .await
-    .expect("connect pgwire client");
+    let server = tokio::spawn(serve_with_security(
+        engine,
+        cache.clone(),
+        listener,
+        pgwire_support::security(),
+    ));
+    let (client, client_connection) =
+        tokio_postgres::connect(&pgwire_support::connection_string(addr), NoTls)
+            .await
+            .expect("connect pgwire client");
     let client = Arc::new(client);
     let client_task = tokio::spawn(client_connection);
 

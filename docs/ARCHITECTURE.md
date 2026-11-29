@@ -12,7 +12,7 @@ TTL, and generation-fenced fills for immutable reads. Agent queries bypass that 
 | --- | --- |
 | `igloo` | Root facade that preserves the `igloo::*` imports, the `igloo` executable, and the integration suites in `tests/`. |
 | `igloo-core` | SQL planning and execution, configuration, catalog and providers, cache, native CDC, and the read-only agent contract. Owns `DataFusionEngine`, `AgentSession`, and `IglooError`. |
-| `igloo-auth` | HTTP MCP bearer credential validation and rotation. Owns `HttpAuth`. |
+| `igloo-auth` | Password validation, login rate limits, and hashed HTTP MCP credentials. Owns `LoginLimiter` and `HttpAuth`. |
 | `igloo-wire` | PostgreSQL wire and MCP transports. Owns `server::serve_with_listener`, `mcp::http_router`, and the protocol responses. |
 | `igloo-adbc` | Standalone PostgreSQL ADBC demo and typed driver or Arrow errors. The preview DataFusion provider is in `igloo-core::adbc_source`. |
 | `igloo-iceberg` | Registers the legacy `iceberg` Parquet listing with its original schema. Real Iceberg registration is tracked in the roadmap. |
@@ -71,6 +71,6 @@ The CDC poller validates new local JSON event files on Tokio's blocking pool. An
 
 ## Current boundaries
 
-- The wire endpoint uses unauthenticated plaintext. PostgreSQL source connections use `NoTls`. The server currently sends complete portal results and has limited type and transaction support.
+- The wire endpoint uses SCRAM and requires TLS on network listeners. PostgreSQL source connections use `NoTls`. The server sends complete portal results and has limited type and transaction support.
 - Source schemas are discovered at startup. Named Parquet sources infer their schemas. The native PostgreSQL replication probe is available through `igloo cdc-check`. Schema refresh and first-class Apache Iceberg remain on the roadmap.
 - PostgreSQL scans and Arrow results can be fully materialized in memory. The cache limits entry count and retained Arrow bytes. Selective invalidation, memory budgets, and streaming execution remain open. [Roadmap](https://github.com/igloodb/igloodb/blob/main/ROADMAP.md)

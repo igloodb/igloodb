@@ -26,7 +26,6 @@ use datafusion::arrow::datatypes::{DataType, Date32Type, Schema, TimeUnit};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::scalar::ScalarValue;
 use futures::{stream, Sink, SinkExt};
-use pgwire::api::auth::noop::NoopStartupHandler;
 use pgwire::api::portal::{Format, Portal};
 use pgwire::api::query::{ExtendedQueryHandler, SimpleQueryHandler};
 use pgwire::api::results::{
@@ -48,42 +47,61 @@ use igloo_core::cache_layer::{Cache, CacheLookup};
 use igloo_core::datafusion_engine::{DataFusionEngine, QueryDescription, ReadQuery};
 use igloo_core::errors::Result;
 
+use crate::security::SecureStartup;
+pub use crate::security::{PgWireSecurity, TlsIdentity};
+
 /// Binds `listen_addr` and serves connections until the task is aborted.
 pub async fn serve(
     engine: Arc<DataFusionEngine>,
     cache: Arc<Cache>,
     listen_addr: &str,
 ) -> Result<()> {
+    let security = PgWireSecurity::from_environment()?;
     let listener = TcpListener::bind(listen_addr).await?;
-    log::warn!(
-        "pgwire endpoint on {} is UNAUTHENTICATED plaintext; \
-         do not expose it beyond localhost or a trusted network",
-        listen_addr
-    );
-    serve_with_listener(engine, cache, listener).await
+    serve_with_security(engine, cache, listener, security).await
 }
 
-/// Serves connections on an already-bound listener. Split from [`serve`]
-/// so tests can bind port 0 and discover the address first.
+/// Serves an already-bound listener using the configured administrator and TLS identity.
 pub async fn serve_with_listener(
     engine: Arc<DataFusionEngine>,
     cache: Arc<Cache>,
     listener: TcpListener,
 ) -> Result<()> {
-    let factory = Arc::new(IglooHandlerFactory {
-        handler: Arc::new(IglooQueryHandler { engine, cache }),
-    });
+    let security = PgWireSecurity::from_environment()?;
+    serve_with_security(engine, cache, listener, security).await
+}
+
+/// Serves an already-bound listener with explicit SCRAM and transport settings.
+pub async fn serve_with_security(
+    engine: Arc<DataFusionEngine>,
+    cache: Arc<Cache>,
+    listener: TcpListener,
+    security: PgWireSecurity,
+) -> Result<()> {
+    let address = listener.local_addr()?;
+    security.validate_listener(address)?;
+    let tls = security.tls_acceptor();
     log::info!(
-        "Igloo pgwire server listening on {}",
-        listener.local_addr()?
+        "Igloo pgwire server listening on {address} (TLS: {})",
+        tls.is_some()
     );
     loop {
-        let (socket, peer_addr) = listener.accept().await?;
-        log::debug!("pgwire connection accepted from {}", peer_addr);
-        let factory = factory.clone();
+        let (socket, peer) = listener.accept().await?;
+        let Ok(startup) = security.startup() else {
+            log::error!("Could not initialize pgwire authentication");
+            continue;
+        };
+        let handlers = IglooHandlerFactory {
+            handler: Arc::new(IglooQueryHandler {
+                engine: engine.clone(),
+                cache: cache.clone(),
+                startup: Arc::new(startup),
+            }),
+        };
+        let tls = tls.clone();
         tokio::spawn(async move {
-            if process_socket(socket, None, factory).await.is_err() {
-                log::error!("pgwire connection from {peer_addr} ended with an error");
+            if process_socket(socket, tls, handlers).await.is_err() {
+                log::debug!("pgwire connection from {peer} ended with an error");
             }
         });
     }
@@ -92,10 +110,12 @@ pub async fn serve_with_listener(
 struct IglooQueryHandler {
     engine: Arc<DataFusionEngine>,
     cache: Arc<Cache>,
+    startup: Arc<SecureStartup>,
 }
 
 impl IglooQueryHandler {
     async fn describe(&self, sql: &str) -> PgWireResult<QueryDescription> {
+        self.startup.require_authenticated()?;
         let query = self
             .engine
             .plan_read_query(sql)
@@ -134,10 +154,6 @@ impl IglooQueryHandler {
     }
 }
 
-/// Startup without authentication: every connection is accepted. This is
-/// deliberate for the spike and loudly warned about in [`serve`].
-impl NoopStartupHandler for IglooQueryHandler {}
-
 #[async_trait]
 impl SimpleQueryHandler for IglooQueryHandler {
     async fn do_query<C>(&self, _client: &mut C, query: &str) -> PgWireResult<Vec<Response>>
@@ -146,6 +162,7 @@ impl SimpleQueryHandler for IglooQueryHandler {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
+        self.startup.require_authenticated()?;
         let query = self
             .engine
             .plan_read_query(query)
@@ -174,6 +191,7 @@ impl ExtendedQueryHandler for IglooQueryHandler {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
+        self.startup.require_authenticated()?;
         validate_bind_formats(&message)?;
         let statement_name = message.statement_name.as_deref().unwrap_or(DEFAULT_NAME);
         let portal_name = message.portal_name.as_deref().unwrap_or(DEFAULT_NAME);
@@ -262,6 +280,7 @@ impl ExtendedQueryHandler for IglooQueryHandler {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
+        self.startup.require_authenticated()?;
         let sql: &str = portal.statement.statement.as_str();
 
         let query = self
@@ -816,7 +835,10 @@ fn encode_cell(
 ) -> PgWireResult<()> {
     macro_rules! encode_primitive {
         ($array_ty:ty) => {{
-            let array = column.as_any().downcast_ref::<$array_ty>().unwrap();
+            let array = column
+                .as_any()
+                .downcast_ref::<$array_ty>()
+                .ok_or_else(|| user_error("invalid Arrow array type".to_owned()))?;
             let value = (!array.is_null(row_idx)).then(|| array.value(row_idx));
             encoder.encode_field(&value)
         }};
@@ -836,11 +858,14 @@ fn encode_cell(
         DataType::BinaryView => encode_primitive!(BinaryViewArray),
         DataType::Boolean => encode_primitive!(BooleanArray),
         DataType::Date32 => {
-            let array = column.as_any().downcast_ref::<Date32Array>().unwrap();
+            let array = column
+                .as_any()
+                .downcast_ref::<Date32Array>()
+                .ok_or_else(|| user_error("invalid Arrow date array".to_owned()))?;
             let value = (!array.is_null(row_idx))
                 .then(|| {
-                    chrono::NaiveDate::from_ymd_opt(1970, 1, 1)
-                        .unwrap()
+                    chrono::DateTime::UNIX_EPOCH
+                        .date_naive()
                         .checked_add_signed(chrono::Duration::days(array.value(row_idx) as i64))
                         .ok_or_else(|| user_error("date out of range".to_string()))
                 })
@@ -851,7 +876,7 @@ fn encode_cell(
             let array = column
                 .as_any()
                 .downcast_ref::<TimestampNanosecondArray>()
-                .unwrap();
+                .ok_or_else(|| user_error("invalid Arrow timestamp array".to_owned()))?;
             let value = (!array.is_null(row_idx))
                 .then(|| chrono::DateTime::from_timestamp_nanos(array.value(row_idx)));
             if timezone.is_some() {
@@ -882,7 +907,7 @@ impl PgWireServerHandlers for IglooHandlerFactory {
     }
 
     fn startup_handler(&self) -> Arc<impl pgwire::api::auth::StartupHandler> {
-        self.handler.clone()
+        self.handler.startup.clone()
     }
 }
 

@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+igloo-auth.workspace = true
 igloo-core.workspace = true
 igloo-wire.workspace = true
 datafusion.workspace = true

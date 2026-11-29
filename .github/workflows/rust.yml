@@ -170,6 +170,7 @@ jobs:
         cargo test --test pushdown --locked -- --nocapture
         cargo test --test multi_source --locked -- --nocapture
         cargo test --test pgwire_server --locked -- --nocapture --test-threads=2
+        cargo test --test pgwire_security --locked -- --nocapture
         cargo test --test agent_access --locked -- --nocapture --test-threads=2
         cargo test --test agent_http --locked -- --nocapture --test-threads=2
         cargo test --test connectors --locked -- --nocapture --test-threads=2

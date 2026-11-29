@@ -61,9 +61,8 @@ The goal is broad support across databases, warehouses and lakehouses, with
 replication/CDC and JDBC/ODBC or native bridges as separate integration paths.
 
 **Current limitations:** No real Iceberg integration, vector search, persistent agent memory,
-or per-user source authorization. Experimental HTTP MCP uses a shared team token
-and requires operator-provided TLS for remote access. The separate pgwire endpoint is unauthenticated
-plaintext. Query response limits do not bound upstream scans/memory or guarantee
+or per-user source authorization. HTTP MCP uses a shared team credential and
+requires a TLS reverse proxy for remote access. Query response limits do not bound upstream scans/memory or guarantee
 upstream cancellation; independent sources do not share a consistent snapshot.
 
 
@@ -99,7 +98,7 @@ There are two primary ways to run Igloo: using Docker Compose (recommended for e
 
 ### Using Docker Compose
 
-From the project root, build and start the Igloo SQL server and its PostgreSQL source.
+Set `IGLOO_ADMIN_PASSWORD`, `IGLOO_TLS_CERT_FILE`, and `IGLOO_TLS_KEY_FILE` before starting Compose. Its SQL service listens on a container network address and uses TLS.
 
 ```sh
 docker compose up -d --build
@@ -109,7 +108,7 @@ docker compose logs -f igloo
 After Igloo logs that it is listening on port 5442, run this query from another shell.
 
 ```sh
-psql 'postgres://igloo@127.0.0.1:5442/postgres?sslmode=disable' \
+psql 'host=localhost port=5442 user=igloo dbname=postgres sslmode=verify-full sslrootcert=/path/to/ca.pem' \
     -c 'SELECT 1'
 ```
 
@@ -126,6 +125,8 @@ To start the SQL server, use the command below with `IGLOO_LISTEN_ADDR` set. Pla
 Igloo can run as a long-lived server speaking the **PostgreSQL wire protocol**, so `psql`, BI tools, and any Postgres driver can query it directly:
 
 ```sh
+read -rsp 'Igloo administrator password: ' IGLOO_ADMIN_PASSWORD
+export IGLOO_ADMIN_PASSWORD
 IGLOO_LISTEN_ADDR=127.0.0.1:5442 cargo run --locked -- serve
 # in another shell:
 psql 'postgres://igloo@127.0.0.1:5442/postgres?sslmode=disable' \
@@ -140,7 +141,20 @@ SELECT CAST($1 AS bigint) AS user_id
 \g
 ```
 
-DataFusion infers parameter types from query context when possible. Results use the text or binary format requested by the client for supported types. **The endpoint uses unauthenticated plaintext. Keep it on localhost or a trusted network.**
+DataFusion infers parameter types from query context when possible. Results use the text or binary format requested by the client for supported types. The endpoint authenticates with SCRAM-SHA-256. See [SQL authentication](#sql-authentication) for transport settings.
+
+### SQL authentication
+
+`IGLOO_ADMIN_USER` defaults to `igloo`. Set `IGLOO_ADMIN_PASSWORD` to a unique
+password of at least 16 characters. Igloo rejects common placeholders before
+serving connections. Failed SCRAM exchanges incur a 500 ms delay. Igloo limits
+attempts to 10 failures per username and 50 per source IP in 15 minutes.
+In-progress exchanges reserve their slots until completion.
+
+Set both `IGLOO_TLS_CERT_FILE` and `IGLOO_TLS_KEY_FILE` to require TLS on every
+connection and enable SCRAM channel binding. Without that pair, Igloo accepts
+connections only on a loopback listener. PostgreSQL clients should use
+`sslmode=verify-full` with the CA for the server certificate. [Security model reference](https://github.com/akkio-inc/Igloo/blob/main/SECURITY.md#security-model)
 
 ### Crypto market metrics demo (`igloo crypto-demo`)
 

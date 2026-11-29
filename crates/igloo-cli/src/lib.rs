@@ -8,9 +8,10 @@ use igloo_core::cache_layer::Cache;
 use igloo_core::cdc_sync::CdcListener;
 use igloo_core::config::Config;
 use igloo_core::datafusion_engine::DataFusionEngine;
-use igloo_core::errors::Result;
+use igloo_core::errors::{IglooError, Result};
 use igloo_core::{adbc_postgres, config};
-use igloo_wire::server;
+use igloo_wire::server::{self, PgWireSecurity};
+use std::io::Write;
 use std::sync::Arc;
 
 pub async fn run() -> Result<()> {
@@ -26,6 +27,9 @@ pub async fn run() -> Result<()> {
         if matches!(command.as_str(), "--version" | "-V") {
             println!("igloo {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
+        }
+        if command == "token" {
+            return issue_token(&args[1..]);
         }
         if matches!(
             command.as_str(),
@@ -134,6 +138,27 @@ pub async fn run() -> Result<()> {
     Ok(())
 }
 
+fn issue_token(args: &[String]) -> Result<()> {
+    let (path, ttl) = match args {
+        [action, path] if action == "issue" => (path, igloo_auth::DEFAULT_TOKEN_TTL),
+        [action, path, seconds] if action == "issue" => {
+            let seconds = seconds.parse().map_err(|_| {
+                IglooError::Config("token lifetime must be a number of seconds".to_owned())
+            })?;
+            (path, std::time::Duration::from_secs(seconds))
+        }
+        _ => {
+            return Err(IglooError::Config(
+                "usage: igloo token issue <digest-file> [ttl-seconds]".to_owned(),
+            ));
+        }
+    };
+    let token = igloo_auth::issue_access_token(std::path::Path::new(path), ttl)
+        .map_err(|error| IglooError::Config(error.to_string()))?;
+    writeln!(std::io::stdout().lock(), "{token}")?;
+    Ok(())
+}
+
 /// Runs the pgwire server until killed, with the query cache kept fresh
 /// by a background CDC polling task.
 async fn serve(config: config::Config) -> Result<()> {
@@ -145,6 +170,9 @@ async fn serve(config: config::Config) -> Result<()> {
             std::process::exit(2);
         }
     };
+    let security = PgWireSecurity::from_environment()?;
+    let listener = tokio::net::TcpListener::bind(&listen_addr).await?;
+    security.validate_listener(listener.local_addr()?)?;
     log::info!("Initializing DataFusionEngine for serve mode...");
     let engine = Arc::new(DataFusionEngine::from_config(&config).await?);
 
@@ -159,7 +187,7 @@ async fn serve(config: config::Config) -> Result<()> {
         AbortOnDrop(task.abort_handle())
     });
 
-    server::serve(engine, cache, &listen_addr).await
+    server::serve_with_security(engine, cache, listener, security).await
 }
 
 /// Stop the background poller even if the serve future is cancelled.

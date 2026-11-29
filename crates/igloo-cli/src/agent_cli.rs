@@ -19,7 +19,9 @@ Usage:
   igloo connectors                           Connector routes and verified coverage
   igloo cdc-check [--source NAME] --publication NAME [--timeout-ms N]
                                             PostgreSQL logical replication probe
-  igloo serve                                PostgreSQL wire server (configured)
+  igloo serve                                PostgreSQL wire server with SCRAM
+  igloo token issue <digest-file> [ttl-seconds]
+                                            Issue a hashed MCP access token
   igloo crypto-demo                          Deterministic market analytics demo
 
 query/explain JSON: {\"sql\":\"SELECT 1\",\"max_rows\":100,\"timeout_ms\":10000}
@@ -31,8 +33,8 @@ variables. Native PostgreSQL and --demo need no ADBC driver; adbc_sources do.
 No model API key is required. Agent queries bypass cache.
 JSON commands exit 0 on success or 2 with an error object; diagnostics use stderr.
 See docs/AGENTS.md for setup, exact encodings, limits, and MCP client examples.
-HTTP MCP binds to loopback by default and requires IGLOO_MCP_HTTP_TOKEN or
-IGLOO_MCP_HTTP_TOKEN_FILE. Igloo serves plaintext HTTP; non-loopback binding
+HTTP MCP binds to loopback by default. Configure IGLOO_ACCESS_TOKEN_FILE,
+IGLOO_MCP_HTTP_TOKEN, or IGLOO_MCP_HTTP_TOKEN_FILE. Igloo serves plaintext HTTP; non-loopback binding
 requires --behind-tls-proxy and an explicit --allowed-host for the TLS proxy.
 ";
 

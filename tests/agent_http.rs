@@ -168,3 +168,44 @@ async fn streamable_http_requires_bearer_auth_and_supports_token_revocation() {
     server.abort();
     let _ = std::fs::remove_file(token_path);
 }
+
+#[tokio::test]
+async fn issued_digest_token_authenticates_until_revoked() {
+    let token_path = token_file();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_igloo"))
+        .args(["token", "issue"])
+        .arg(&token_path)
+        .arg("120")
+        .output()
+        .expect("issue a real token through the CLI");
+    assert!(output.status.success());
+    let token = std::str::from_utf8(&output.stdout).unwrap().trim();
+    assert!(token.starts_with("igloo_"));
+    assert_eq!(token.len(), 70);
+    assert!(!std::fs::read_to_string(&token_path)
+        .unwrap()
+        .contains(token));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = http_router(
+        AgentSession::demo().unwrap(),
+        HttpAuth::AccessTokenFile(token_path.clone()),
+        Vec::new(),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = mcp_client(address, token).await;
+    assert_eq!(client.list_all_tools().await.unwrap().len(), 5);
+    client.cancel().await.unwrap();
+
+    // Removing the digest file revokes access on the next HTTP request.
+    std::fs::remove_file(token_path).unwrap();
+    let response = raw_request(
+        address,
+        Some(&format!("Bearer {token}")),
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+    server.abort();
+}

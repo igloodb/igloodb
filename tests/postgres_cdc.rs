@@ -221,14 +221,24 @@ async fn cdc_check_cli_uses_source_env_and_cleans_up_temporary_slot() {
     .await
     .unwrap()
     .unwrap();
-    let slots_after: i64 = client
-        .query_one(
-            "SELECT count(*) FROM pg_replication_slots WHERE temporary AND slot_name LIKE 'igloo_probe_%'",
-            &[],
-        )
-        .await
-        .unwrap()
-        .get(0);
+    // The child can exit before PostgreSQL processes the replication socket close.
+    let slots_released = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let slots_after: i64 = client
+                .query_one(
+                    "SELECT count(*) FROM pg_replication_slots WHERE temporary AND slot_name LIKE 'igloo_probe_%'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if slots_after == slots_before {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
     let cleanup = client
         .batch_execute(&format!(
             "DROP PUBLICATION IF EXISTS {publication}; DROP TABLE IF EXISTS {table};"
@@ -249,10 +259,7 @@ async fn cdc_check_cli_uses_source_env_and_cleans_up_temporary_slot() {
     assert_eq!(response["slot"], "temporary");
     assert_eq!(response["query_cache_integration"], false);
     assert_eq!(response["cross_source_snapshot"], false);
-    assert_eq!(
-        slots_after, slots_before,
-        "temporary slot must be cleaned up"
-    );
+    assert!(slots_released.is_ok(), "temporary slot must be cleaned up");
 }
 
 #[test]

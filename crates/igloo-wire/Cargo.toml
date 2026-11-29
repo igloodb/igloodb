@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+getrandom.workspace = true
+ring.workspace = true
+rustls.workspace = true
 igloo-core.workspace = true
 igloo-auth.workspace = true
 async-trait.workspace = true
