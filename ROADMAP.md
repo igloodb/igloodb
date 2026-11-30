@@ -1,6 +1,6 @@
 # Igloo roadmap
 
-Updated **27 October 2026**. Igloo is an experimental, single-node SQL federation
+Updated **28 October 2026**. Igloo is an experimental, single-node SQL federation
 engine built with Rust, DataFusion and Arrow. The goal is to query data across
 databases, warehouses and lakehouses through familiar SQL clients and simple
 interfaces for developers and their AI agents.
@@ -10,17 +10,23 @@ types, authentication, query semantics and failure behavior before it is called
 supported. Live database access and replication into open table formats are
 separate capabilities.
 
+The agreed delivery program prioritizes reliable developer/agent workflows,
+CDC-backed caching and explicit per-source freshness. It assumes one full-time
+maintainer, a public experimental release within six months, and an 18–24 month
+production target governed by correctness and adoption gates. See the
+[complete delivery plan](docs/PROJECT_PLAN.md). Broad source coverage remains
+the expansion direction after the initial PostgreSQL workflow is validated.
+
 ## Current status
 
 This roadmap distinguishes the code on `main` from unreleased work:
 
-- **Main:** the baseline reviewed is
-  [`1633204`](https://github.com/igloodb/igloodb/commit/163320482d98bc3d6c49eb85acb0f511461a8284).
-- **Preview:** [PR #32](https://github.com/igloodb/igloodb/pull/32), reviewed at
-  [`b5a210d`](https://github.com/igloodb/igloodb/commit/b5a210d54a2e78a9a8c9497e2476061aad771d36).
-  These features are implemented and tested on that branch, but are not merged
-  into `main` or available as a tagged release. The PR remains draft while
-  dependency advisory failures are addressed.
+- **Main:** the Phase 0 baseline is
+  [`cf9a492`](https://github.com/igloodb/igloodb/commit/cf9a492fe08ae2cf1272d3c68dbde9458c4f06fd).
+- **Preview:** the Phase 0 feature branch incorporates the draft
+  [PR #32](https://github.com/igloodb/igloodb/pull/32) at
+  [`64ef817`](https://github.com/igloodb/igloodb/commit/64ef817a630dd8941794831d5d4f0b702f317c89).
+  The `main` and preview columns describe those two source revisions.
 - **Planned:** unchecked work below. A checked item is labeled **Preview** when
   its implementation is not on `main`.
 
@@ -36,7 +42,8 @@ This roadmap distinguishes the code on `main` from unreleased work:
 | Quality gates | Unit/live PostgreSQL/pgwire suites, MSRV, coverage, Clippy and dependency auditing configured in CI | 175 tests passed with both ADBC drivers enabled; strict Clippy cleanup and agent/connector integration suites |
 | Iceberg | A legacy table named `iceberg` reads local Parquet with a fixed schema | Named Parquet removes the fixed-schema restriction for that route; real Iceberg semantics remain unimplemented |
 
-Pgwire is currently unauthenticated plaintext. There is no shared transaction or
+The feature branch uses SCRAM-SHA-256 and requires TLS for non-loopback pgwire
+listeners. There is no shared transaction or
 snapshot across independent sources. Cache capacity is bounded by entries, not
 bytes. ADBC streaming does not bound driver batch sizes or interrupt blocked
 native calls. These remain engineering work, not production guarantees.
@@ -45,20 +52,36 @@ Preview references: [agent contract](https://github.com/igloodb/igloodb/blob/b5a
 [connector strategy and evidence](https://github.com/igloodb/igloodb/blob/b5a210d54a2e78a9a8c9497e2476061aad771d36/docs/CONNECTORS.md),
 and [market analysis](https://github.com/igloodb/igloodb/blob/b5a210d54a2e78a9a8c9497e2476061aad771d36/docs/MARKET_ANALYSIS.md).
 
+### Current implementation increment (unreleased source preview)
+
+- Authenticated Streamable HTTP MCP shares the existing agent kernel; local
+  stdio remains available. Shared clients use one trusted-team source scope.
+  TLS termination is an operator-provided reverse proxy, not built-in TLS.
+- Result cache has a configurable 64 MiB default estimated byte budget and
+  generation-fenced fills, preventing a query from repopulating after invalidation.
+- Native PostgreSQL `pgoutput` consumption and committed-marker tracking are
+  available as library building blocks and `igloo cdc-check` diagnostics.
+  They are not connected to query caching or incremental materializations.
+- Agent requests still bypass cache. Strict federated cache validation,
+  query-scoped native snapshots, publication/schema/privilege validation and
+  incremental maintenance are unfinished.
+- The Phase 0 lockfile includes the Zstandard fixes. Cargo Deny lists a
+  targeted exception for Chrono's informational maintenance advisory.
+
 ## Immediate priorities
 
 | Order | Deliverable | Evidence needed to finish |
 | --- | --- | --- |
-| 1 | Make the preview ready to merge and release | Resolve dependency advisories, retain Rust 1.88 compatibility, pass required checks and publish reproducible setup instructions |
-| 2 | Certify more live database connectors | Real driver/server tests, documented types/authentication, failure tests and at least one cross-source join per certified integration |
-| 3 | Improve agent setup and execution limits | Tested client configurations, stable JSON errors, installation path, source-side timeouts and explicit cancellation/resource behavior |
-| 4 | Read replicated lakehouse data correctly | Iceberg catalog/object-store integration, snapshot/delete/schema correctness and an OLake interoperability test |
-| 5 | Make freshness observable and enforceable | Source watermarks, dependency-aware invalidation and tested behavior during lag, disconnects and restarts |
+| 1 | Make the preview ready to merge and release | Audit the dependency graph, pass the required checks on Rust 1.95 and publish reproducible setup instructions |
+| 2 | Integrate native CDC with strict per-source cache validation | Committed read barriers, publication/dependency coverage, query snapshots, race-safe admission and fallback through lag/disconnect/restart |
+| 3 | Improve agent setup, shared access and execution limits | Tested clients, authenticated HTTP MCP, stable JSON errors, source timeouts/cancellation and observable budgets |
+| 4 | Add incremental maintenance beside invalidation | COUNT/SUM first; supported grouped aggregates and inner joins compared with full recomputation through mutations and recovery |
+| 5 | Expand certified source coverage | Real driver/server/auth/type/failure tests; later correct Iceberg reads and OLake interoperability |
 
 Database certification, agent usability and the Iceberg reader can progress
-independently once the release foundation is sound. A workspace split or a
-distributed runtime is not a prerequisite for these deliverables. There are no
-committed dates or unmeasured speedup promises in this roadmap.
+independently once the release foundation is sound. The workspace keeps one
+binary for these deliverables. There are no committed dates or unmeasured
+speedup promises in this roadmap.
 
 ## Phase 0 — Foundation
 
@@ -77,14 +100,15 @@ committed dates or unmeasured speedup promises in this roadmap.
 
 ### F0.2 Workspace layout and dependency hygiene
 
-- [x] CI reads the declared MSRV from `Cargo.toml`; the current minimum is Rust 1.88.
+- [x] CI reads the declared MSRV from `Cargo.toml`. Iceberg 0.11 requires Rust 1.95.
 - [x] License, advisory and dependency-source checks are configured in `deny.toml`.
-- [ ] Resolve current transitive dependency advisories before releasing the
-  preview. Do not mark dependency health complete merely because auditing exists.
-- [ ] Establish an upgrade policy for DataFusion, Arrow, ADBC and the MCP SDK,
-  preserving federation results and the agent response contract across upgrades.
-- [ ] Split into workspace crates when connector reuse or build isolation justifies
-  it; preserve public APIs and tests rather than blocking features on a refactor.
+- [x] Update the transitive compression dependencies to releases with the
+  security fixes identified in the PR #32 audit.
+- [x] Keep the DataFusion, Arrow, Iceberg and ADBC versions together in
+  `workspace.dependencies`. CI checks that Arrow and DataFusion each resolve
+  to a single major.
+- [x] Split the engine into workspace crates. Keep the root library imports,
+  the `igloo` binary, and the integration test entry points.
 
 ### F0.3 Fail-fast configuration system
 
@@ -249,7 +273,8 @@ sources where appropriate. ADBC itself is not a CDC protocol.
 
 ### F4.2 Authentication, authorization, TLS
 
-- [ ] Add authenticated/encrypted network access and scoped catalog/table policy,
+- [x] Add SCRAM-SHA-256, TLS, login rate limits, and hashed HTTP MCP access tokens.
+- [ ] Add scoped catalog/table policy,
   including references through views/CTEs and cache isolation between principals.
 - [ ] Test denied access, invalid credentials, TLS failures and secret redaction.
 - [ ] Document least-privilege source roles and trusted native-driver configuration.

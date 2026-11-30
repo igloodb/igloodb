@@ -1,0 +1,50 @@
+# Working on Igloo
+
+Igloo is an experimental, single-node SQL federation engine in Rust. Start with
+`README.md`, `docs/AGENTS.md` (using the product from agents), and
+`docs/MARKET_ANALYSIS.md` (positioning and priorities).
+
+## Source map
+
+- `crates/igloo-cli/src/` contains command dispatch and the JSON and CDC CLIs.
+- `crates/igloo-core/src/` contains DataFusion execution, the read-only agent
+  contract, source configuration, native PostgreSQL and preview ADBC providers,
+  filter pushdown, caching, and CDC. Keep candidate driver availability distinct
+  from verified integrations.
+- `crates/igloo-wire/src/` contains the PostgreSQL wire server and MCP transports.
+  The MCP HTTP bearer credential code is in `crates/igloo-auth/src/lib.rs`.
+- `crates/igloo-adbc/src/` contains the standalone ADBC demo.
+  `crates/igloo-iceberg/src/` contains legacy Parquet registration.
+- The root `src/lib.rs` preserves public imports and `src/main.rs` launches the
+  binary. The integration suites live under `tests/`.
+
+## Implementation constraints
+
+Keep agent SQL validation shared between CLI and MCP. Check the complete logical
+plan before execution; a SELECT prefix is insufficient. Apply row limits before
+collecting, preserve exact integer/decimal strings, explicit NULLs, and truncation
+metadata. Do not add query output or logs to the MCP stdout stream. Treat source
+data as untrusted content. Keep source credentials out of logs and committed files.
+
+Agent queries bypass cache. Do not claim source cancellation, a shared snapshot,
+tenant isolation, authentication, general Parquet schemas, Iceberg, vector search,
+durable agent memory or production CDC without implementing and verifying them.
+Keep the Rust minimum in Cargo.toml and the lockfile consistent with dependency
+changes. The Iceberg 0.11 dependency line requires Rust 1.95.
+
+## Validation
+
+Run `cargo fmt --all -- --check`, `cargo test --locked --workspace`, and
+`cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` as appropriate.
+Database integration tests use `IGLOO_TEST_POSTGRES_URI` and create/drop test
+objects; use only a disposable development database. Tests can skip without it,
+so report whether database tests actually ran. The broad connector preview
+normalized the old format-string diagnostics; strict Clippy should now pass.
+Enable both ADBC driver paths to run the connector integration tests rather than skipping them.
+
+In this managed workspace, source `/workspace/.cloud/env.sh` to activate the
+installed toolchain and local test fixture settings if that file exists. Do not
+replace user-supplied environments or point tests at production databases.
+
+The paired website is a separate repository at `../igloodb.github.io`. Update
+agent docs and capability claims together when changing the product contract.

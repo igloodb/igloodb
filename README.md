@@ -12,17 +12,59 @@ The self-contained market analytics demo uses deterministic synthetic OHLCV data
 cargo run --locked -- crypto-demo
 ```
 
-For a technical review, start with [filter translation](src/pushdown.rs), [differential pushdown tests](tests/pushdown.rs), the [Arrow-native cache](src/cache_layer.rs), and the [market-metrics implementation](src/crypto_metrics.rs).
+For a technical review, start with [filter translation](crates/igloo-core/src/pushdown.rs), [differential pushdown tests](tests/pushdown.rs), the [Arrow-native cache](crates/igloo-core/src/cache_layer.rs), and the [market-metrics implementation](crates/igloo-core/src/crypto_metrics.rs).
 
-### Implementation status
+## Start with an agent
 
-| Scope | Status |
-| --- | --- |
-| Default branch | Single-node PostgreSQL/Parquet federation, conservative filter pushdown, pgwire simple/prepared queries, and in-memory result caching. |
-| Default-branch change handling | JSON event files invalidate the cache. The Parquet-backed table named `iceberg` is not an Apache Iceberg table. |
-| ADBC on the default branch | Standalone experimental FFI example, separate from the DataFusion query path. |
-| [Draft preview #32](https://github.com/igloodb/igloodb/pull/32) | Agent interfaces, broader ADBC integration, native CDC foundations, and cache-safety work. See the PR for validation and release blockers; this work is not merged into the default branch. |
-| Roadmap | Distributed execution, Apache Iceberg integration, and stronger source-aware freshness. |
+Build this checkout with Rust 1.95+. The first build compiles DataFusion.
+The agent interfaces in this branch may not yet be available in published releases.
+
+```sh
+cargo build --locked
+./target/debug/igloo schema --demo
+./target/debug/igloo query --demo --sql 'SELECT event, count(*) AS total FROM sample_events GROUP BY event'
+./target/debug/igloo mcp --demo
+```
+
+The in-memory demo needs no database, files, credentials, configuration or ADBC
+driver. Configure the built binary as a stdio subprocess in an MCP client:
+
+```json
+{
+  "mcpServers": {
+    "igloo": {
+      "command": "/absolute/path/to/igloodb/target/debug/igloo",
+      "args": ["mcp", "--demo"]
+    }
+  }
+}
+```
+
+The tools are `igloo_capabilities`, `igloo_connectors`, `igloo_schema`,
+`igloo_explain`, and `igloo_query`. Agent queries are read-only, bypass the result cache, return typed
+JSON with exact integer/decimal strings, and have row, time and response limits.
+For shell agents, `query --json` reads a request from stdin and emits one JSON
+document; failures exit 2 with an error code and hint.
+
+Read the [agent guide](docs/AGENTS.md) for Codex and other client configurations,
+existing-source setup, Python/JavaScript examples, and the precise limits.
+The [copyable query skill](skills/igloo-query/SKILL.md) and [llms.txt](llms.txt)
+provide text context for agents. See the [market analysis](docs/MARKET_ANALYSIS.md)
+for the positioning, competitive landscape, and prioritized next steps.
+
+**Broad database connectivity:** the [connector guide](docs/CONNECTORS.md) explains
+the native, ADBC and Parquet routes, configuration, and the database validation
+matrix. PostgreSQL and SQLite ADBC 1.7.0 have live integration coverage; other
+compatible drivers are candidates awaiting database-specific validation. Run
+`igloo connectors` or call `igloo_connectors` for machine-readable coverage.
+The goal is broad support across databases, warehouses and lakehouses, with
+replication/CDC and JDBC/ODBC or native bridges as separate integration paths.
+
+**Current limitations:** No real Iceberg integration, vector search, persistent agent memory,
+or per-user source authorization. HTTP MCP uses a shared team credential and
+requires a TLS reverse proxy for remote access. Query response limits do not bound upstream scans/memory or guarantee
+upstream cancellation; independent sources do not share a consistent snapshot.
+
 
 ## 🏗️ How Igloo Works
 
@@ -46,7 +88,7 @@ flowchart LR
 ```
 
 - 🧠 **Query Engine:** Apache DataFusion — Arrow-native SQL execution
-- In-memory LRU cache with an entry limit and a TTL. Persistent backends are planned.
+- In-memory LRU cache with entry and byte limits and a TTL. Persistent backends are planned.
 - The CDC poller watches a local directory of JSON files. Publish each event under a new name with an atomic rename.
 - 📦 **Data Format:** Apache Arrow in memory, Parquet files on disk (a plain directory today, not a real Iceberg table; real Iceberg integration is planned)
 
@@ -56,7 +98,7 @@ There are two primary ways to run Igloo: using Docker Compose (recommended for e
 
 ### Using Docker Compose
 
-From the project root, build and start the Igloo SQL server and its PostgreSQL source.
+Set `IGLOO_ADMIN_PASSWORD`, `IGLOO_TLS_CERT_FILE`, and `IGLOO_TLS_KEY_FILE` before starting Compose. Its SQL service listens on a container network address and uses TLS.
 
 ```sh
 docker compose up -d --build
@@ -66,7 +108,7 @@ docker compose logs -f igloo
 After Igloo logs that it is listening on port 5442, run this query from another shell.
 
 ```sh
-psql 'postgres://igloo@127.0.0.1:5442/postgres?sslmode=disable' \
+psql 'host=localhost port=5442 user=igloo dbname=postgres sslmode=verify-full sslrootcert=/path/to/ca.pem' \
     -c 'SELECT 1'
 ```
 
@@ -74,7 +116,7 @@ To query existing PostgreSQL data, configure the connection string for that sour
 
 ### Locally (without Docker)
 
-Install Rust 1.88 or newer and start a PostgreSQL instance. Copy `igloo.example.toml` to `igloo.toml`, then set the source connection string. You can also export settings from the environment reference below. The application reads TOML and exported variables. A `.env` file requires a shell or external tool to export its values.
+Install Rust 1.95 or newer and start a PostgreSQL instance. Copy `igloo.example.toml` to `igloo.toml`, then set the source connection string. You can also export settings from the environment reference below. The application reads TOML and exported variables. A `.env` file requires a shell or external tool to export its values.
 
 To start the SQL server, use the command below with `IGLOO_LISTEN_ADDR` set. Plain `cargo run --locked` runs the original single-query demo. It needs a PostgreSQL `my_pg_table(user_id BIGINT, extra_info TEXT)`, which Igloo aliases as `pg_table`, plus the ADBC PostgreSQL driver. The checked-in fixture directory supplies a CDC event and an empty Parquet table. To see matching rows in the join, add Parquet data with the `user_id: Int64` and `data: Utf8` columns and a matching `user_id = 42` row on each side.
 
@@ -83,6 +125,8 @@ To start the SQL server, use the command below with `IGLOO_LISTEN_ADDR` set. Pla
 Igloo can run as a long-lived server speaking the **PostgreSQL wire protocol**, so `psql`, BI tools, and any Postgres driver can query it directly:
 
 ```sh
+read -rsp 'Igloo administrator password: ' IGLOO_ADMIN_PASSWORD
+export IGLOO_ADMIN_PASSWORD
 IGLOO_LISTEN_ADDR=127.0.0.1:5442 cargo run --locked -- serve
 # in another shell:
 psql 'postgres://igloo@127.0.0.1:5442/postgres?sslmode=disable' \
@@ -97,7 +141,20 @@ SELECT CAST($1 AS bigint) AS user_id
 \g
 ```
 
-DataFusion infers parameter types from query context when possible. Results use the text or binary format requested by the client for supported types. **The endpoint uses unauthenticated plaintext. Keep it on localhost or a trusted network.**
+DataFusion infers parameter types from query context when possible. Results use the text or binary format requested by the client for supported types. The endpoint authenticates with SCRAM-SHA-256. See [SQL authentication](#sql-authentication) for transport settings.
+
+### SQL authentication
+
+`IGLOO_ADMIN_USER` defaults to `igloo`. Set `IGLOO_ADMIN_PASSWORD` to a unique
+password of at least 16 characters. Igloo rejects common placeholders before
+serving connections. Failed SCRAM exchanges incur a 500 ms delay. Igloo limits
+attempts to 10 failures per username and 50 per source IP in 15 minutes.
+In-progress exchanges reserve their slots until completion.
+
+Set both `IGLOO_TLS_CERT_FILE` and `IGLOO_TLS_KEY_FILE` to require TLS on every
+connection and enable SCRAM channel binding. Without that pair, Igloo accepts
+connections only on a loopback listener. PostgreSQL clients should use
+`sslmode=verify-full` with the CA for the server certificate. [Security model reference](https://github.com/akkio-inc/Igloo/blob/main/SECURITY.md#security-model)
 
 ### Crypto market metrics demo (`igloo crypto-demo`)
 
@@ -109,7 +166,7 @@ IGLOO_CRYPTO_PARQUET_PATH=/data/ohlcv \
     cargo run -- crypto-demo                   # or point it at your own OHLCV Parquet files
 ```
 
-The metric SQL builders live in `src/crypto_metrics.rs` and also work against the `crypto_ohlcv` table from your own sessions; a federated variant joins the Postgres `crypto_assets` reference table (see `scripts/seed_test_db.sql`).
+The metric SQL builders live in `crates/igloo-core/src/crypto_metrics.rs` and also work against the `crypto_ohlcv` table from your own sessions; a federated variant joins the Postgres `crypto_assets` reference table (see `scripts/seed_test_db.sql`).
 
 ## 🏗️ Example Code
 
@@ -217,11 +274,11 @@ The multi-source suite (`cargo test --test multi_source`) additionally creates a
 
 ### Filter pushdown to PostgreSQL
 
-Igloo can push comparisons, null checks, list membership, and parts of `AND` to PostgreSQL. It pushes a predicate only when the remote result preserves every possible match, then DataFusion rechecks the original predicate. Translation accounts for source types, string escaping, collation, encoding, and float comparisons. Unsupported predicates run locally. `PostgresTable::rows_fetched()` measures scan rows, and `DataFusionEngine::new_with_pushdown(.., false)` provides a comparison path for the differential tests. [Translation](src/pushdown.rs) · [Integration tests](tests/pushdown.rs)
+Igloo can push comparisons, null checks, list membership, and parts of `AND` to PostgreSQL. It pushes a predicate only when the remote result preserves every possible match, then DataFusion rechecks the original predicate. Translation accounts for source types, string escaping, collation, encoding, and float comparisons. Unsupported predicates run locally. `PostgresTable::rows_fetched()` measures scan rows, and `DataFusionEngine::new_with_pushdown(.., false)` provides a comparison path for the differential tests. [Translation](crates/igloo-core/src/pushdown.rs) · [Integration tests](tests/pushdown.rs)
 
 ## 🛠️ Environment Variable Reference
 
-Igloo reads `igloo.toml` in the working directory or the file named by `IGLOO_CONFIG`. Exported environment variables take precedence. A PostgreSQL source, a Parquet path, and a CDC path are required for the server and the original demo. Serve mode additionally requires a listen address. Optional settings and their defaults are in the example config. [Example configuration](igloo.example.toml)
+Igloo reads `igloo.toml` in the working directory or the file named by `IGLOO_CONFIG`. Exported environment variables take precedence. Configure at least one native PostgreSQL, ADBC, or named Parquet source. The original demo requires a PostgreSQL source and legacy Parquet and CDC paths. Serve mode requires a listen address. Optional settings and their defaults are in the example config. [Example configuration](igloo.example.toml)
 
 ### General Configuration
 
@@ -261,7 +318,7 @@ The original no-argument demo loads the PostgreSQL ADBC driver at runtime. Insta
 ### Test Configuration
 
 *   `IGLOO_TEST_POSTGRES_URI` (for integration tests):
-    *   **Purpose:** Points the integration tests in `src/postgres_table.rs` at a live PostgreSQL instance. When unset, those tests print a note to stderr and skip, so a plain `cargo test` stays green without a database.
+    *   **Purpose:** Points the integration tests in `crates/igloo-core/src/postgres_table.rs` at a live PostgreSQL instance. When unset, those tests print a note to stderr and skip, so a plain `cargo test` stays green without a database.
     *   **Local flow:**
         ```bash
         psql 'postgres://postgres:postgres@localhost:5432/mydb' -f scripts/seed_test_db.sql

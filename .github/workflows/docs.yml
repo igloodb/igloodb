@@ -24,7 +24,7 @@ jobs:
       - name: Cache cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
       - name: Build rustdoc
-        run: cargo doc --no-deps
+        run: cargo doc --workspace --no-deps --locked
       - name: Assemble site
         run: |
           mkdir -p _site
