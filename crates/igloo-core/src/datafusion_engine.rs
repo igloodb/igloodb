@@ -50,8 +50,34 @@ impl DataFusionEngine {
     /// All configured connector families share the same DataFusion catalog and
     /// agent/pgwire interfaces. Legacy constructors below remain available.
     pub async fn from_config(config: &Config) -> Result<Self> {
+        Ok(Self::from_config_with_disk_cache(config).await?.0)
+    }
+
+    pub async fn from_config_with_disk_cache(
+        config: &Config,
+    ) -> Result<(Self, Option<Arc<crate::disk_cache::DiskRangeCache>>)> {
         validate_source_names(&config.postgres_sources)?;
-        let ctx = Self::new_context()?;
+        let cache = if let Some(settings) = &config.parquet_cache {
+            let settings = settings.clone();
+            match tokio::task::spawn_blocking(move || {
+                crate::disk_cache::DiskRangeCache::open(&settings.directory, settings.max_bytes)
+            })
+            .await
+            {
+                Ok(Ok(cache)) => Some(Arc::new(cache)),
+                Ok(Err(error)) => {
+                    log::warn!("Local Parquet range cache unavailable ({:?})", error.kind());
+                    None
+                }
+                Err(_) => {
+                    log::warn!("Local Parquet range cache initialization did not complete");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let ctx = Self::new_context_with_cache(cache.clone())?;
         if let Some(path) = &config.parquet_path {
             Self::register_iceberg_table(&ctx, path)?;
         }
@@ -80,7 +106,7 @@ impl DataFusionEngine {
             catalog.register_schema("public", schema)?;
             ctx.register_catalog(source.name.clone(), catalog);
         }
-        Ok(Self { ctx })
+        Ok((Self { ctx }, cache))
     }
 
     /// Builds the engine, registering the Parquet-backed `iceberg` table and
@@ -112,6 +138,12 @@ impl DataFusionEngine {
     }
 
     fn new_context() -> Result<SessionContext> {
+        Self::new_context_with_cache(None)
+    }
+
+    fn new_context_with_cache(
+        cache: Option<Arc<crate::disk_cache::DiskRangeCache>>,
+    ) -> Result<SessionContext> {
         // Enable DataFusion's information_schema so BI tools (and tests) can
         // run `SHOW TABLES` / query `information_schema` against Igloo.
         let config = SessionConfig::new().with_information_schema(true);
@@ -120,6 +152,11 @@ impl DataFusionEngine {
         let runtime = RuntimeEnvBuilder::new()
             .with_object_list_cache_limit(0)
             .build_arc()?;
+        if let Some(cache) = cache {
+            if let Ok(url) = url::Url::parse("file:///") {
+                runtime.register_object_store(&url, cache);
+            }
+        }
         Ok(SessionContext::new_with_config_rt(config, runtime))
     }
 

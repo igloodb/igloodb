@@ -7,7 +7,8 @@
 //! the value and how to set it — there are no silent localhost defaults.
 
 use std::fmt;
-use std::path::Path;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
@@ -61,6 +62,9 @@ struct FileConfig {
     #[serde(default)]
     parquet_sources: Vec<ParquetSource>,
     listen_addr: Option<String>,
+    observability_addr: Option<String>,
+    parquet_cache_dir: Option<String>,
+    parquet_cache_max_bytes: Option<u64>,
     cache_max_entries: Option<u64>,
     cache_max_bytes: Option<u64>,
     cache_ttl_seconds: Option<u64>,
@@ -83,6 +87,7 @@ struct FileSource {
 const DEFAULT_CACHE_MAX_ENTRIES: u64 = 1024;
 /// Default cache entry TTL when not configured.
 const DEFAULT_CACHE_TTL_SECONDS: u64 = 300;
+const DEFAULT_PARQUET_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
 /// Default CDC polling interval in serve mode.
 const DEFAULT_CDC_POLL_SECONDS: u64 = 10;
 /// Default PostgreSQL schema to introspect when none is configured.
@@ -134,6 +139,13 @@ impl PostgresSource {
     }
 }
 
+/// Optional persistent cache for ranges read from local Parquet files.
+#[derive(Debug, Clone)]
+pub struct ParquetCacheConfig {
+    pub directory: PathBuf,
+    pub max_bytes: u64,
+}
+
 /// Fully-resolved application configuration.
 #[derive(Debug)]
 pub struct Config {
@@ -153,6 +165,10 @@ pub struct Config {
     /// Address for the pgwire server (`igloo serve`). Optional because the
     /// demo mode doesn't need it; serve mode fails fast when it is absent.
     pub listen_addr: Option<String>,
+    /// HTTP listener for metrics and health probes in serve mode.
+    pub observability_addr: SocketAddr,
+    /// Local Parquet range cache, enabled when a directory is configured.
+    pub parquet_cache: Option<ParquetCacheConfig>,
     /// Maximum cached query results before LRU eviction (default 1024).
     pub cache_max_entries: usize,
     /// Estimated Arrow batches and key bytes retained by the result cache.
@@ -208,6 +224,9 @@ impl Config {
             mut adbc_sources,
             parquet_sources,
             listen_addr: file_listen_addr,
+            observability_addr: file_observability_addr,
+            parquet_cache_dir: file_parquet_cache_dir,
+            parquet_cache_max_bytes: file_parquet_cache_max_bytes,
             cache_max_entries: file_cache_max_entries,
             cache_max_bytes: file_cache_max_bytes,
             cache_ttl_seconds: file_cache_ttl_seconds,
@@ -232,6 +251,35 @@ impl Config {
             source.resolve(&env)?;
         }
         let listen_addr = env("IGLOO_LISTEN_ADDR").or(file_listen_addr);
+        let observability_addr = match env("IGLOO_OBSERVABILITY_ADDR").or(file_observability_addr) {
+            Some(address) => address.parse().map_err(|_| {
+                IglooError::Config("observability_addr must be a valid socket address".into())
+            })?,
+            None => SocketAddr::from(([127, 0, 0, 1], 8080)),
+        };
+        let parquet_cache_dir = env("IGLOO_PARQUET_CACHE_DIR").or(file_parquet_cache_dir);
+        let parquet_cache_max_bytes =
+            env_u64(&env, "IGLOO_PARQUET_CACHE_MAX_BYTES")?.or(file_parquet_cache_max_bytes);
+        let parquet_cache = match (parquet_cache_dir, parquet_cache_max_bytes) {
+            (Some(path), bytes) if !path.trim().is_empty() && !path.contains("://") => {
+                let max_bytes = bytes.unwrap_or(DEFAULT_PARQUET_CACHE_MAX_BYTES);
+                if max_bytes == 0 {
+                    return Err(IglooError::Config(
+                        "parquet_cache_max_bytes must be positive".into(),
+                    ));
+                }
+                Some(ParquetCacheConfig {
+                    directory: path.into(),
+                    max_bytes,
+                })
+            }
+            (None, None) => None,
+            _ => {
+                return Err(IglooError::Config(
+                    "parquet_cache_dir must be a non-empty local directory".into(),
+                ))
+            }
+        };
         let cache_max_entries = env_u64(&env, "IGLOO_CACHE_MAX_ENTRIES")?
             .or(file_cache_max_entries)
             .unwrap_or(DEFAULT_CACHE_MAX_ENTRIES);
@@ -252,6 +300,8 @@ impl Config {
             adbc_sources,
             parquet_sources,
             listen_addr,
+            observability_addr,
+            parquet_cache,
             cache_max_entries: usize::try_from(cache_max_entries).map_err(|_| {
                 IglooError::Config("cache_max_entries exceeds this platform's capacity".into())
             })?,
@@ -630,6 +680,9 @@ mod tests {
             adbc_sources: Vec::new(),
             parquet_sources: Vec::new(),
             listen_addr: None,
+            observability_addr: None,
+            parquet_cache_dir: None,
+            parquet_cache_max_bytes: None,
             cache_max_entries: None,
             cache_max_bytes: None,
             cache_ttl_seconds: None,
@@ -730,6 +783,26 @@ mod tests {
         });
         let err = invalid.unwrap_err().to_string();
         assert!(err.contains("listen_addr"), "got: {err}");
+    }
+
+    #[test]
+    fn cache_directory_is_opt_in_and_observability_defaults_to_loopback() {
+        let config = Config::from_sources(full_file(), no_env).unwrap();
+        assert!(config.parquet_cache.is_none());
+        assert_eq!(config.observability_addr.to_string(), "127.0.0.1:8080");
+        let config = Config::from_sources(full_file(), |key| match key {
+            "IGLOO_PARQUET_CACHE_DIR" => Some("/cache/igloo".into()),
+            "IGLOO_PARQUET_CACHE_MAX_BYTES" => Some("4096".into()),
+            "IGLOO_OBSERVABILITY_ADDR" => Some("127.0.0.1:0".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(config.parquet_cache.unwrap().max_bytes, 4096);
+        assert_eq!(config.observability_addr.port(), 0);
+        assert!(Config::from_sources(full_file(), |key| {
+            (key == "IGLOO_PARQUET_CACHE_DIR").then(|| "s3://bucket".into())
+        })
+        .is_err());
     }
 
     #[test]

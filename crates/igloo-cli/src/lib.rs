@@ -10,6 +10,7 @@ use igloo_core::config::Config;
 use igloo_core::datafusion_engine::DataFusionEngine;
 use igloo_core::errors::{IglooError, Result};
 use igloo_core::{adbc_postgres, config};
+use igloo_wire::observability::Observability;
 use igloo_wire::server::{self, PgWireSecurity};
 use std::io::Write;
 use std::sync::Arc;
@@ -173,21 +174,33 @@ async fn serve(config: config::Config) -> Result<()> {
     let security = PgWireSecurity::from_environment()?;
     let listener = tokio::net::TcpListener::bind(&listen_addr).await?;
     security.validate_listener(listener.local_addr()?)?;
-    log::info!("Initializing DataFusionEngine for serve mode...");
-    let engine = Arc::new(DataFusionEngine::from_config(&config).await?);
+    let observability_listener = tokio::net::TcpListener::bind(config.observability_addr).await?;
+    let observability = Observability::default();
+    let http = async {
+        observability
+            .serve(observability_listener)
+            .await
+            .map_err(IglooError::from)
+    };
+    let pgwire = async {
+        log::info!("Initializing DataFusionEngine for serve mode...");
+        let (engine, disk_cache) = DataFusionEngine::from_config_with_disk_cache(&config).await?;
+        let cache = Arc::new(Cache::with_limits(
+            config.cache_max_entries,
+            config.cache_max_bytes,
+            config.cache_ttl,
+        ));
+        let _polling_guard = config.cdc_path.as_deref().map(|path| {
+            let poller = Arc::new(CdcListener::new(path));
+            let task = poller.spawn_polling(cache.clone(), config.cdc_poll_interval);
+            AbortOnDrop(task.abort_handle())
+        });
 
-    let cache = Arc::new(Cache::with_limits(
-        config.cache_max_entries,
-        config.cache_max_bytes,
-        config.cache_ttl,
-    ));
-    let _polling_guard = config.cdc_path.as_deref().map(|path| {
-        let poller = Arc::new(CdcListener::new(path));
-        let task = poller.spawn_polling(cache.clone(), config.cdc_poll_interval);
-        AbortOnDrop(task.abort_handle())
-    });
-
-    server::serve_with_security(engine, cache, listener, security).await
+        observability.mark_ready(cache.clone(), disk_cache);
+        server::serve_with_security(Arc::new(engine), cache, listener, security).await
+    };
+    tokio::try_join!(http, pgwire)?;
+    Ok(())
 }
 
 /// Stop the background poller even if the serve future is cancelled.

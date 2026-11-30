@@ -26,6 +26,8 @@ iceberg = "0.11.0"
 iceberg-catalog-rest = "0.11.0"
 iceberg-datafusion = "0.11.0"
 object_store = "0.13.2"
+tempfile = "3.27.0"
+url = "2.5.9"
 adbc_core = "0.25.0"
 adbc_driver_manager = "0.25.0"
 pgwire = { version = "0.41.2", default-features = false, features = ["server-api-ring", "pg-type-chrono"] }
@@ -86,8 +88,10 @@ adbc_core.workspace = true
 adbc_driver_manager.workspace = true
 chrono.workspace = true
 datafusion.workspace = true
+object_store.workspace = true
 pgwire-replication.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 tokio-postgres.workspace = true
 uuid.workspace = true
 rmcp = { workspace = true, features = ["client", "transport-streamable-http-client", "transport-streamable-http-client-reqwest"] }

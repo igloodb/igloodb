@@ -62,9 +62,8 @@ postgres_uri = "postgres://postgres:postgres@localhost:5432/mydb"
 # uri = "postgres://postgres:postgres@crm-host:5432/crm"
 
 # Address for the pgwire server started by `igloo serve` (env override:
-# IGLOO_LISTEN_ADDR). Optional — only required in serve mode. The endpoint
-# is currently UNAUTHENTICATED plaintext; keep it on localhost or a
-# trusted network.
+# IGLOO_LISTEN_ADDR). Optional, required in serve mode. SCRAM authentication
+# requires IGLOO_ADMIN_PASSWORD. Non-loopback addresses require TLS.
 # listen_addr = "127.0.0.1:5442"
 
 # Query-result cache tuning (optional; defaults shown). Env overrides:
@@ -74,6 +73,15 @@ postgres_uri = "postgres://postgres:postgres@localhost:5432/mydb"
 # cache_max_entries = 1024
 # cache_max_bytes = 67108864
 # cache_ttl_seconds = 300
+
+# Persistent local Parquet range cache (Unix). Set a directory to enable it.
+# Override with IGLOO_PARQUET_CACHE_DIR and IGLOO_PARQUET_CACHE_MAX_BYTES.
+# parquet_cache_dir = "/absolute/path/to/igloo-cache"
+# parquet_cache_max_bytes = 268435456
+
+# Health, readiness, and Prometheus metrics. Defaults to loopback.
+# Override with IGLOO_OBSERVABILITY_ADDR.
+# observability_addr = "127.0.0.1:8080"
 
 # How often `igloo serve` polls cdc_path for new CDC events that
 # invalidate the cache (optional; default shown). Env override:
