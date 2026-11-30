@@ -88,13 +88,22 @@ flowchart LR
 ```
 
 - 🧠 **Query Engine:** Apache DataFusion — Arrow-native SQL execution
-- In-memory LRU cache with entry and byte limits and a TTL. Persistent backends are planned.
+- Moka LRU result cache with an Arrow-weighted byte limit, entry limit, and TTL.
+- Optional persistent disk cache for local Parquet ranges. Igloo checks the source file version before reusing a range after a restart.
 - The CDC poller watches a local directory of JSON files. Publish each event under a new name with an atomic rename.
 - 📦 **Data Format:** Apache Arrow in memory, Parquet files on disk (a plain directory today, not a real Iceberg table; real Iceberg integration is planned)
 
 ## 🚀 Running the Project
 
 There are two primary ways to run Igloo: using Docker Compose (recommended for ease of setup) or running it locally.
+
+`igloo serve` exposes `/healthz`, `/readyz`, and Prometheus `/metrics` on `127.0.0.1:8080`.
+`/readyz` returns HTTP 503 until the engine and listeners initialize. Set `IGLOO_OBSERVABILITY_ADDR`
+to change the bind address. The metrics include result-cache and Parquet-cache hits, misses, and bytes.
+
+On Unix, set `IGLOO_PARQUET_CACHE_DIR` to enable persistent local Parquet range caching.
+`IGLOO_PARQUET_CACHE_MAX_BYTES` defaults to 256 MiB. Igloo uses a private subdirectory and
+reads directly from the source if it cannot open the cache.
 
 ### Using Docker Compose
 

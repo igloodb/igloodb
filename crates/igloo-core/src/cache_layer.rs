@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::sql::sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
+use moka::sync::Cache as MokaCache;
 
 /// Default result-cache byte budget (64 MiB).
 pub const DEFAULT_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -113,15 +114,20 @@ pub struct CacheStats {
     pub bytes: usize,
 }
 
-struct Entry {
+#[derive(Clone)]
+struct CachedValue {
     batches: Arc<Vec<RecordBatch>>,
+    bytes: u32,
+}
+
+struct Entry {
     bytes: usize,
     inserted_at: Instant,
     last_used: u64,
 }
 
 struct Inner {
-    store: HashMap<String, Entry>,
+    entries: HashMap<String, Entry>,
     tick: u64,
     hits: u64,
     misses: u64,
@@ -150,6 +156,7 @@ pub struct CacheMiss {
 /// Thread-safe query-result cache; share it as `Arc<Cache>`.
 pub struct Cache {
     inner: Mutex<Inner>,
+    store: MokaCache<String, CachedValue>,
     max_entries: usize,
     max_bytes: usize,
     ttl: Duration,
@@ -191,8 +198,13 @@ impl Cache {
             "Initializing cache: max_entries={max_entries}, max_bytes={max_bytes}, ttl={ttl:?}"
         );
         Self {
+            store: MokaCache::builder()
+                .max_capacity(max_bytes as u64)
+                .eviction_policy(moka::policy::EvictionPolicy::lru())
+                .weigher(|_key: &String, value: &CachedValue| value.bytes)
+                .build(),
             inner: Mutex::new(Inner {
-                store: HashMap::new(),
+                entries: HashMap::new(),
                 tick: 0,
                 hits: 0,
                 misses: 0,
@@ -227,17 +239,25 @@ impl Cache {
         inner.tick += 1;
         let tick = inner.tick;
 
-        if let Some(entry) = inner.store.get_mut(&key) {
-            if now.duration_since(entry.inserted_at) < self.ttl {
+        if let Some(entry) = inner.entries.get_mut(&key) {
+            let expired = now.duration_since(entry.inserted_at) >= self.ttl;
+            if !expired {
                 entry.last_used = tick;
-                let batches = entry.batches.clone();
-                inner.hits += 1;
-                return CacheLookup::Hit(batches);
+                if let Some(batches) = self.store.get(&key) {
+                    inner.hits += 1;
+                    return CacheLookup::Hit(batches.batches);
+                }
             }
-            if let Some(entry) = inner.store.remove(&key) {
+            if let Some(entry) = inner.entries.remove(&key) {
                 inner.bytes = inner.bytes.saturating_sub(entry.bytes);
             }
-            inner.evictions_ttl += 1;
+            self.store.invalidate(&key);
+            self.store.run_pending_tasks();
+            if expired {
+                inner.evictions_ttl += 1;
+            } else {
+                inner.evictions_bytes += 1;
+            }
         }
         inner.misses += 1;
         CacheLookup::Miss(CacheMiss {
@@ -290,20 +310,22 @@ impl Cache {
 
         // A replacement first releases its old allocation. This also means
         // an oversized replacement cannot leave a stale value cached.
-        if let Some(old) = inner.store.remove(&key) {
+        if let Some(old) = inner.entries.remove(&key) {
             inner.bytes = inner.bytes.saturating_sub(old.bytes);
         }
-        if bytes > self.max_bytes {
+        self.store.invalidate(&key);
+        self.store.run_pending_tasks();
+        if bytes > self.max_bytes || bytes > u32::MAX as usize {
             inner.rejected_oversized += 1;
             return false;
         }
 
-        while inner.store.len() >= self.max_entries
+        while inner.entries.len() >= self.max_entries
             || inner.bytes.saturating_add(bytes) > self.max_bytes
         {
-            let by_entries = inner.store.len() >= self.max_entries;
+            let by_entries = inner.entries.len() >= self.max_entries;
             let Some((victim, live)) = inner
-                .store
+                .entries
                 .iter()
                 .map(|(key, entry)| {
                     (
@@ -317,29 +339,54 @@ impl Cache {
             else {
                 break;
             };
-            if let Some(evicted) = inner.store.remove(&victim) {
+            if live && !by_entries {
+                break;
+            }
+            if let Some(evicted) = inner.entries.remove(&victim) {
+                self.store.invalidate(&victim);
+                self.store.run_pending_tasks();
                 inner.bytes = inner.bytes.saturating_sub(evicted.bytes);
                 if !live {
                     inner.evictions_ttl += 1;
-                } else if by_entries {
-                    inner.evictions_lru += 1;
                 } else {
-                    inner.evictions_bytes += 1;
+                    inner.evictions_lru += 1;
                 }
             }
         }
 
-        inner.store.insert(
-            key,
-            Entry {
+        let byte_pressure = inner.bytes.saturating_add(bytes) > self.max_bytes;
+        self.store.insert(
+            key.clone(),
+            CachedValue {
                 batches,
+                bytes: bytes as u32,
+            },
+        );
+        self.store.run_pending_tasks();
+        inner.entries.insert(
+            key.clone(),
+            Entry {
                 bytes,
                 inserted_at: now,
                 last_used: tick,
             },
         );
         inner.bytes = inner.bytes.saturating_add(bytes);
-        true
+        if byte_pressure {
+            let removed: Vec<_> = inner
+                .entries
+                .keys()
+                .filter(|key| !self.store.contains_key(*key))
+                .cloned()
+                .collect();
+            for removed_key in removed {
+                if let Some(entry) = inner.entries.remove(&removed_key) {
+                    inner.bytes = inner.bytes.saturating_sub(entry.bytes);
+                    inner.evictions_bytes += 1;
+                }
+            }
+        }
+        inner.entries.contains_key(&key)
     }
 
     /// Removes every cached entry. Used when CDC signals that underlying
@@ -349,9 +396,11 @@ impl Cache {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let evicted = inner.store.len();
+        let evicted = inner.entries.len();
         inner.generation = inner.generation.wrapping_add(1);
-        inner.store.clear();
+        inner.entries.clear();
+        self.store.invalidate_all();
+        self.store.run_pending_tasks();
         inner.bytes = 0;
         log::debug!("Cache cleared; {evicted} entries evicted.");
     }
@@ -368,7 +417,7 @@ impl Cache {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .store
+            .entries
             .len()
     }
 
@@ -388,7 +437,7 @@ impl Cache {
             evictions_ttl: inner.evictions_ttl,
             evictions_bytes: inner.evictions_bytes,
             rejected_oversized: inner.rejected_oversized,
-            entries: inner.store.len(),
+            entries: inner.entries.len(),
             bytes: inner.bytes,
         }
     }
@@ -401,12 +450,13 @@ fn estimate_entry_bytes(key: &String, batches: &[RecordBatch]) -> usize {
     // batch and array; external Arc references and allocator overhead are
     // outside this cache budget estimate.
     let arrays = batches.iter().fold(0usize, |total, batch| {
-        batch.columns().iter().fold(total, |total, array| {
-            total.saturating_add(array.get_array_memory_size())
-        })
+        total.saturating_add(batch.get_array_memory_size())
     });
+    // Moka and the metadata map each own a key buffer.
     key.capacity()
+        .saturating_mul(2)
         .saturating_add(size_of::<Entry>())
+        .saturating_add(size_of::<CachedValue>())
         .saturating_add(batches.len().saturating_mul(size_of::<RecordBatch>()))
         .saturating_add(
             batches

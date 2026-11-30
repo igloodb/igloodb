@@ -3,6 +3,6 @@
 pub use igloo_cli::{agent_cli, cdc_cli};
 pub use igloo_core::{
     adbc_postgres, adbc_source, agent, cache_layer, catalog, cdc_sync, config, connectors,
-    crypto_metrics, datafusion_engine, errors, postgres_cdc, postgres_table, pushdown,
+    crypto_metrics, datafusion_engine, disk_cache, errors, postgres_cdc, postgres_table, pushdown,
 };
-pub use igloo_wire::{mcp, server};
+pub use igloo_wire::{mcp, observability, server};

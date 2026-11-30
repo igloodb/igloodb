@@ -8,6 +8,7 @@ pub mod config;
 pub mod connectors;
 pub mod crypto_metrics;
 pub mod datafusion_engine;
+pub mod disk_cache;
 pub mod errors;
 pub mod postgres_cdc;
 pub mod postgres_table;

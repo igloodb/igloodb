@@ -36,16 +36,15 @@ This roadmap distinguishes the code on `main` from unreleased work:
 | Catalogs | Multiple PostgreSQL sources, startup introspection, qualified names and collision-safe aliases | Generic ADBC metadata discovery and named local Parquet tables with inferred schemas |
 | Database coverage | Native PostgreSQL with integration suites | SQLite/PostgreSQL ADBC 1.7.0 on Linux x86_64; PostgreSQL 15; cross-connector and Parquet joins |
 | Query execution | DataFusion federation and conservative PostgreSQL filter pushdown | ADBC projection and streamed Arrow batches; filters and joins stay in DataFusion |
-| Cache | Thread-safe Arrow batches, canonicalized SQL keys, entry-count LRU bound, TTL and counters | Agent queries bypass cache; no additional freshness guarantee |
+| Cache | Thread-safe Arrow batches, canonicalized SQL keys, entry and byte limits, TTL and counters | Agent queries bypass the result cache |
 | Change events | Local JSON-file polling, event deduplication and whole-cache invalidation | No transaction-log CDC or OLake integration |
 | Configuration | Validated TOML plus environment overrides and secret redaction | PostgreSQL optional when ADBC or named Parquet sources are configured; driver options can reference environment variables |
 | Quality gates | Unit/live PostgreSQL/pgwire suites, MSRV, coverage, Clippy and dependency auditing configured in CI | 175 tests passed with both ADBC drivers enabled; strict Clippy cleanup and agent/connector integration suites |
 | Iceberg | A legacy table named `iceberg` reads local Parquet with a fixed schema | Named Parquet removes the fixed-schema restriction for that route; real Iceberg semantics remain unimplemented |
 
 The feature branch uses SCRAM-SHA-256 and requires TLS for non-loopback pgwire
-listeners. There is no shared transaction or
-snapshot across independent sources. Cache capacity is bounded by entries, not
-bytes. ADBC streaming does not bound driver batch sizes or interrupt blocked
+listeners. There is no shared transaction or snapshot across independent
+sources. ADBC streaming does not bound driver batch sizes or interrupt blocked
 native calls. These remain engineering work, not production guarantees.
 
 Preview references: [agent contract](https://github.com/igloodb/igloodb/blob/b5a210d54a2e78a9a8c9497e2476061aad771d36/docs/AGENTS.md),
@@ -57,8 +56,12 @@ and [market analysis](https://github.com/igloodb/igloodb/blob/b5a210d54a2e78a9a8
 - Authenticated Streamable HTTP MCP shares the existing agent kernel; local
   stdio remains available. Shared clients use one trusted-team source scope.
   TLS termination is an operator-provided reverse proxy, not built-in TLS.
-- Result cache has a configurable 64 MiB default estimated byte budget and
-  generation-fenced fills, preventing a query from repopulating after invalidation.
+- Moka limits the result cache to a configurable Arrow-weighted byte budget of
+  64 MiB by default. Generation-fenced fills prevent a query from repopulating
+  the cache after invalidation.
+- Optional local Parquet range caching survives restarts and checks source file
+  versions before reuse. The HTTP observability listener exposes health,
+  readiness, and Prometheus cache counters.
 - Native PostgreSQL `pgoutput` consumption and committed-marker tracking are
   available as library building blocks and `igloo cdc-check` diagnostics.
   They are not connected to query caching or incremental materializations.
@@ -157,7 +160,7 @@ features. An inbound endpoint remains planned.
 
 - [x] Store Arrow batches in a thread-safe LRU cache with entry-count limits,
   configurable TTL, canonicalized SQL keys and hit/miss/eviction counters.
-- [ ] Enforce cache byte budgets with measured accounting and concurrency tests.
+- [x] Enforce the Arrow result-cache budget with concurrency and wide-batch tests.
 - [ ] Introduce semantic plan fingerprints with equivalence/non-equivalence tests;
   never reuse results across incompatible source, schema or principal contexts.
 - [ ] Expose entry age, cache provenance and freshness policy to clients/metrics.
@@ -265,7 +268,8 @@ sources where appropriate. ADBC itself is not a CDC protocol.
 
 ### F4.1 Observability: metrics, tracing, query log
 
-- [ ] Export query latency, cache usage/bytes, source scans, connection usage,
+- [x] Export cache hits, misses, evictions, and bytes in Prometheus format.
+- [ ] Export query latency, source scans, connection usage,
   resource limits, cancellations and freshness lag with bounded metric labels.
 - [ ] Trace plan/cache/source execution and record structured query metadata with
   credentials, literals and source data redacted by default.
@@ -283,13 +287,14 @@ sources where appropriate. ADBC itself is not a CDC protocol.
 
 ### F4.3 Tiered / persistent cache
 
-- [ ] Add optional disk storage with byte limits, corruption detection and clean
-  recovery; revalidate source/schema/freshness metadata after restart.
+- [x] Cache local Parquet byte ranges on disk with a byte limit, corruption
+  recovery, and source version checks after restart.
 - [ ] Benchmark disk hits against recomputation on a documented workload.
 
 ### F4.4 Admin surface: CLI and HTTP API
 
-- [ ] Provide health/readiness, source status, cache inspection/invalidation and
+- [x] Serve HTTP health and readiness probes.
+- [ ] Provide source status, cache inspection/invalidation and
   controlled config reload with stable machine-readable output.
 - [ ] Authenticate network admin endpoints and test their access boundaries.
 - [ ] Distinguish local agent query commands from a live-server administration API.
