@@ -41,7 +41,8 @@ driver. Configure the built binary as a stdio subprocess in an MCP client:
 ```
 
 The tools are `igloo_capabilities`, `igloo_connectors`, `igloo_schema`,
-`igloo_explain`, and `igloo_query`. Agent queries are read-only, bypass the result cache, return typed
+`igloo_explain`, `igloo_query`, `igloo_ontology_graph`,
+`igloo_query_entity`, and `igloo_traverse`. Agent queries are read-only, bypass the result cache, return typed
 JSON with exact integer/decimal strings, and have row, time and response limits.
 For shell agents, `query --json` reads a request from stdin and emits one JSON
 document; failures exit 2 with an error code and hint.
@@ -65,6 +66,23 @@ or per-user source authorization. HTTP MCP uses a shared team credential and
 requires a TLS reverse proxy for remote access. Query response limits do not bound upstream scans/memory or guarantee
 upstream cancellation; independent sources do not share a consistent snapshot.
 
+
+## Ontology access
+
+An optional ontology gives registered tables named objects, properties, links,
+metrics and taxonomies. Start with [ontology.example.toml](ontology.example.toml),
+adapt its backing table paths to your sources, and set `ontology_path` in the
+Igloo configuration or `IGLOO_ONTOLOGY_PATH` in the environment. The `--ontology`
+flag can select a file for supported commands. The agent demo includes an in-memory
+crypto ontology; try `SELECT symbol FROM ontology.asset WHERE is_a(symbol, 'SmartContractPlatform')`
+with `query --demo --sql`. Both `ontology.asset` and `ontology.public."Asset"`
+are valid SQL names. The graph, entity query, and traversal MCP tools use exact
+ontology names such as `Asset` and `candles`.
+
+PII-marked fields are redacted in agent results. Source permissions and server
+access settings control physical SQL and pgwire access. Ontology queries retain the existing agent limits
+and cache bypass. Concept-level CDC invalidation and incremental materialized
+views are future work.
 
 ## 🏗️ How Igloo Works
 

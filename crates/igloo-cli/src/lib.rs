@@ -61,7 +61,13 @@ pub async fn run() -> Result<()> {
             }
             return Ok(());
         }
-        if !matches!(command.as_str(), "serve" | "crypto-demo") || args.len() > 1 {
+        if !matches!(command.as_str(), "serve" | "crypto-demo")
+            || (args.len() > 1
+                && !(command == "serve"
+                    && args.len() == 3
+                    && args[1] == "--ontology"
+                    && !args[2].starts_with("--")))
+        {
             eprintln!("Unknown command or argument. Run igloo --help.");
             std::process::exit(2);
         }
@@ -75,10 +81,17 @@ pub async fn run() -> Result<()> {
     if std::env::args().nth(1).as_deref() == Some("crypto-demo") {
         let dir = std::env::var("IGLOO_CRYPTO_PARQUET_PATH")
             .unwrap_or_else(|_| "./crypto_ohlcv_data".to_string());
-        return igloo_core::crypto_metrics::run_crypto_demo(&dir).await;
+        return igloo_core::crypto_metrics::run_crypto_demo_with_ontology(
+            &dir,
+            igloo_core::agent::DEMO_ONTOLOGY,
+        )
+        .await;
     }
 
-    let config = load_config_or_exit();
+    let mut config = load_config_or_exit();
+    if args.first().is_some_and(|arg| arg == "serve") && args.len() == 3 {
+        config.ontology_path = Some(args[2].clone().into());
+    }
 
     // `igloo serve` runs the long-lived pgwire server; plain `igloo` runs
     // the single-query demo below.

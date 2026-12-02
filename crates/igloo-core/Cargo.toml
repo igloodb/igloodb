@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 igloo-adbc.workspace = true
 igloo-iceberg.workspace = true
+igloo-ontology.workspace = true
 rmcp = { workspace = true, features = ["server"] }
 adbc_core.workspace = true
 adbc_driver_manager.workspace = true

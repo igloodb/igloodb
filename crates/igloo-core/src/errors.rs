@@ -3,6 +3,14 @@ use thiserror::Error;
 
 #[derive(Error, Debug)]
 pub enum IglooError {
+    #[error("Ontology file {}: {source}", path.display())]
+    OntologyFile {
+        path: std::path::PathBuf,
+        source: Box<IglooError>,
+    },
+    #[error("Ontology error: {0}")]
+    Ontology(#[from] igloo_ontology::OntologyError),
+
     #[error("DataFusion error: {0}")]
     DataFusion(#[from] datafusion::error::DataFusionError),
 

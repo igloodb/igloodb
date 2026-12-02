@@ -20,9 +20,10 @@ cargo build --locked
 ```
 
 `--demo` registers an in-memory `sample_events(id BIGINT, event VARCHAR,
-account_id BIGINT)` with four deterministic rows, including a NULL event. It
-ignores configuration and does not create files or access PostgreSQL. It differs
-from `crypto-demo`, which generates OHLCV Parquet data.
+account_id BIGINT)` with four deterministic rows, including a NULL event. It also
+loads the `Asset` and `OhlcvCandle` ontology objects from in-memory crypto data.
+The demo ignores server configuration and needs no files or PostgreSQL.
+`crypto-demo` uses the same ontology with its OHLCV Parquet report.
 
 ## Native MCP
 
@@ -65,11 +66,43 @@ events per account, then run it. Report whether results are truncated.”
 | `igloo_schema` | Optional `catalog`, `after`, `max_tables` | Tables, quoted qualified names, columns and `next_cursor` |
 | `igloo_explain` | `sql`, optional `max_rows`, `timeout_ms` | Logical plan without executing the query |
 | `igloo_query` | Same as explain | Typed column metadata, JSON row objects and truncation metadata |
+| `igloo_ontology_graph` | None | Object names, directed links, governed metrics and taxonomy parents |
+| `igloo_query_entity` | `object`, optional `select`, `metrics`, `filters`, `group_by`, `order_by`, `limit`, `timeout_ms` | Bounded entity or metric rows |
+| `igloo_traverse` | `start_object`, optional `start_filters`, `hops`, `limit`, `timeout_ms` | Rows from the destination object after up to four directed links |
 
 Follow schema `next_cursor` by passing it as `after` until it is null. The default
 catalog can contain aliases of the named PostgreSQL source tables; prefer named
 source catalogs and use `qualified_name` verbatim. Schema discovery exposes
 registered tables, not every database object or relationship.
+
+### Query the ontology
+
+Check `ontology_loaded` in `igloo_capabilities`, then use `igloo_ontology_graph`
+for object and link names and `igloo_schema` with `{"catalog":"ontology"}` for
+properties and their metadata. To filter the demo's assets by taxonomy, call
+`igloo_query_entity` with:
+
+```json
+{
+  "object": "Asset",
+  "select": ["symbol", "name"],
+  "filters": [
+    {"property": "symbol", "op": "is_a", "value": "SmartContractPlatform"}
+  ],
+  "order_by": [{"name": "symbol"}],
+  "limit": 10
+}
+```
+
+The query returns ETH and SOL. Filters also accept `eq`, `ne`, `lt`, `lte`,
+`gt`, and `gte`. Use decimal strings for decimal filter values. Semantic queries
+use the same read-only, cache bypass, response size, and time policy as SQL
+queries. Use `limit` in place of `max_rows`. Agent output replaces fields tagged
+`pii` with `[REDACTED]` while public numeric values retain their exact encoding.
+
+For configured sources, point `ontology_path`, `IGLOO_ONTOLOGY_PATH`, or
+`--ontology PATH` at a specification that names registered physical tables.
+The example specification works with `--demo`. [Ontology example](../ontology.example.toml)
 
 ## Connect existing PostgreSQL and Parquet
 

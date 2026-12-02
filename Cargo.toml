@@ -11,6 +11,7 @@ edition = "2021"
 rust-version = "1.95"
 
 [workspace.dependencies]
+igloo-ontology = { version = "0.1.0", path = "crates/igloo-ontology" }
 igloo-core = { version = "0.1.0", path = "crates/igloo-core" }
 igloo-adbc = { version = "0.1.0", path = "crates/igloo-adbc" }
 igloo-wire = { version = "0.1.0", path = "crates/igloo-wire" }
