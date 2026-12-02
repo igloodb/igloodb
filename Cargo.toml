@@ -44,7 +44,7 @@ axum = "0.8.9"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 tonic = "0.14.9"
 moka = "0.12.16"
-sha2 = "0.11.2"
+sha2 = "0.11.3"
 getrandom = "0.4.3"
 ring = "0.17.14"
 rcgen = "0.14.10"
