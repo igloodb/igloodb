@@ -11,6 +11,7 @@ use datafusion::datasource::listing::{
 };
 use datafusion::error::DataFusionError;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+use datafusion::execution::FunctionRegistry;
 use datafusion::logical_expr::{Expr, LogicalPlan, Volatility};
 use datafusion::prelude::*;
 use datafusion::scalar::ScalarValue;
@@ -18,7 +19,11 @@ use datafusion::sql::parser::Statement;
 use datafusion::sql::sqlparser::ast::Statement as SqlStatement;
 use futures::TryStreamExt;
 
+use datafusion::catalog::view::ViewTable;
+use datafusion::dataframe::DataFrame;
+use igloo_ontology::{OntologyGraph, OntologySpec, Sensitivity};
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use tokio_postgres::{Client, NoTls};
@@ -47,6 +52,188 @@ pub struct ReadQuery {
 }
 
 impl DataFusionEngine {
+    /// Install a validated ontology after its backing sources have been registered.
+    pub async fn install_ontology_file(&self, path: &Path) -> Result<()> {
+        let wrap = |source: IglooError| IglooError::OntologyFile {
+            path: path.to_path_buf(),
+            source: Box::new(source),
+        };
+        let input = std::fs::read_to_string(path).map_err(|e| wrap(e.into()))?;
+        self.install_ontology(&input).await.map_err(wrap)
+    }
+
+    pub fn ontology(&self) -> Option<Arc<OntologyGraph>> {
+        self.ctx.state().config().get_extension::<OntologyGraph>()
+    }
+
+    pub async fn ontology_object(&self, name: &str) -> Result<DataFrame> {
+        let graph = self
+            .ontology()
+            .ok_or_else(|| ontology_error("no ontology installed".into()))?;
+        if !graph.spec().objects.contains_key(name) {
+            return Err(ontology_error(format!("unknown ontology object {name:?}")));
+        }
+        Ok(self
+            .ctx
+            .table(TableReference::partial(
+                "ontology",
+                name.to_ascii_lowercase(),
+            ))
+            .await?)
+    }
+
+    pub async fn install_ontology(&self, input: &str) -> Result<()> {
+        let graph = Arc::new(OntologyGraph::new(OntologySpec::from_toml(input)?)?);
+        let state = self.ctx.state();
+        let default_catalog = state.config_options().catalog.default_catalog.clone();
+        let catalog = self
+            .ctx
+            .catalog(&default_catalog)
+            .ok_or_else(|| ontology_error("default catalog is missing".into()))?;
+        if self.ctx.catalog("ontology").is_some()
+            || catalog.schema("ontology").is_some()
+            || self.ontology().is_some()
+        {
+            return Err(ontology_error(
+                "ontology catalog or schema already exists".into(),
+            ));
+        }
+        let schema = Arc::new(MemorySchemaProvider::new());
+        let mut schemas = HashMap::new();
+        let mut names = std::collections::HashSet::new();
+        for (name, object) in &graph.spec().objects {
+            let normalized = name.to_ascii_lowercase();
+            if !names.insert(normalized.clone()) {
+                return Err(ontology_error(format!(
+                    "ontology object name collision: {name}"
+                )));
+            }
+            let reference = TableReference::parse_str(&object.table);
+            if !matches!(reference, TableReference::Full { .. }) {
+                return Err(ontology_error(format!("object {name}: table must be source.schema.table (quote identifiers containing dots)")));
+            }
+            let provider = self
+                .ctx
+                .table_provider(reference.clone())
+                .await
+                .map_err(|e| {
+                    ontology_error(format!(
+                        "object {name}: backing table {:?}: {e}",
+                        object.table
+                    ))
+                })?;
+            let provider: Arc<dyn TableProvider> = if provider.as_ref().is::<PostgresTable>() {
+                Arc::new(catalog::OntologySource(provider))
+            } else {
+                provider
+            };
+            let source = datafusion::datasource::provider_as_source(provider);
+            let plan = datafusion::logical_expr::LogicalPlanBuilder::scan(reference, source, None)?
+                .build()?;
+            let df = DataFrame::new(self.ctx.state(), plan);
+            let mut exprs = Vec::new();
+            for (property, spec) in &object.properties {
+                let expr = if let Some(column) = &spec.column {
+                    // Column::new_unqualified keeps dots and punctuation as part of the identifier.
+                    df.schema()
+                        .field_with_unqualified_name(column)
+                        .map_err(|e| {
+                            ontology_error(format!("object {name}, property {property}: {e}"))
+                        })?;
+                    Expr::Column(datafusion::common::Column::new_unqualified(column))
+                } else if let Some(expr) = &spec.expr {
+                    df.parse_sql_expr(expr).map_err(|e| {
+                        ontology_error(format!("object {name}, property {property}: {e}"))
+                    })?
+                } else {
+                    return Err(ontology_error(format!(
+                        "object {name}: property {property} has no expression"
+                    )));
+                };
+                let mut metadata = HashMap::new();
+                if let Some(concept) = &spec.concept {
+                    metadata.insert("igloo.ontology.concept".to_string(), concept.clone());
+                }
+                if let Some(unit) = &spec.unit {
+                    metadata.insert("igloo.ontology.unit".to_string(), unit.clone());
+                }
+                metadata.insert(
+                    "igloo.ontology.sensitivity".to_string(),
+                    match spec.sensitivity {
+                        Sensitivity::Public => "public",
+                        Sensitivity::Internal => "internal",
+                        Sensitivity::Pii => "pii",
+                    }
+                    .to_string(),
+                );
+                exprs.push(expr.alias_with_metadata(property, Some(metadata.into())));
+            }
+            let projected = df
+                .select(exprs)
+                .map_err(|e| ontology_error(format!("object {name}: invalid properties: {e}")))?;
+            let plan = projected.into_unoptimized_plan();
+            schemas.insert(name.clone(), plan.schema().inner().clone());
+            let provider = Arc::new(catalog::OntologyView(ViewTable::new(plan, None)));
+            schema.register_table(normalized.clone(), provider.clone())?;
+            if normalized != *name {
+                schema.register_table(name.clone(), provider)?;
+            }
+        }
+        for (name, link) in &graph.spec().links {
+            for key in &link.join_keys {
+                let from = schemas
+                    .get(&link.from)
+                    .and_then(|s| s.field_with_name(&key.from).ok());
+                let to = schemas
+                    .get(&link.to)
+                    .and_then(|s| s.field_with_name(&key.to).ok());
+                if let (Some(from), Some(to)) = (from, to) {
+                    if datafusion::logical_expr::binary::comparison_coercion(
+                        from.data_type(),
+                        to.data_type(),
+                    )
+                    .is_none()
+                    {
+                        return Err(ontology_error(format!(
+                            "link {name}: incompatible join key types"
+                        )));
+                    }
+                } else {
+                    return Err(ontology_error(format!("link {name}: missing join key")));
+                }
+            }
+        }
+        let ontology_catalog = Arc::new(MemoryCatalogProvider::new());
+        ontology_catalog.register_schema("public", schema.clone())?;
+        // Serialize publication with other installations; preparation above does not hold a lock.
+        let state_ref = self.ctx.state_ref();
+        let mut state = state_ref.write();
+        let catalog = state
+            .catalog_list()
+            .catalog(&default_catalog)
+            .ok_or_else(|| ontology_error("default catalog is missing".into()))?;
+        if state.catalog_list().catalog("ontology").is_some()
+            || catalog.schema("ontology").is_some()
+            || state.config().get_extension::<OntologyGraph>().is_some()
+        {
+            return Err(ontology_error(
+                "ontology catalog or schema already exists".into(),
+            ));
+        }
+        if state.udf("is_a").is_ok() {
+            return Err(ontology_error("function is_a already exists".into()));
+        }
+        catalog.register_schema("ontology", schema)?;
+        state
+            .catalog_list()
+            .register_catalog("ontology".into(), ontology_catalog);
+        state.register_udf(Arc::new(crate::ontology_rewrite::placeholder()))?;
+        state.add_analyzer_rule(Arc::new(crate::ontology_rewrite::TaxonomyExpandRule(
+            graph.clone(),
+        )));
+        state.config_mut().set_extension(graph);
+        Ok(())
+    }
     /// All configured connector families share the same DataFusion catalog and
     /// agent/pgwire interfaces. Legacy constructors below remain available.
     pub async fn from_config(config: &Config) -> Result<Self> {
@@ -106,7 +293,11 @@ impl DataFusionEngine {
             catalog.register_schema("public", schema)?;
             ctx.register_catalog(source.name.clone(), catalog);
         }
-        Ok((Self { ctx }, cache))
+        let engine = Self { ctx };
+        if let Some(path) = &config.ontology_path {
+            engine.install_ontology_file(path).await?;
+        }
+        Ok((engine, cache))
     }
 
     /// Builds the engine, registering the Parquet-backed `iceberg` table and
@@ -218,7 +409,7 @@ impl DataFusionEngine {
         for source in &discovered {
             let client = clients
                 .get(source.source.as_str())
-                .expect("client registered above");
+                .ok_or_else(|| IglooError::Config("missing registered source client".into()))?;
             let catalog_provider = Arc::new(MemoryCatalogProvider::new());
             for table in &source.tables {
                 let provider = Self::table_provider(client.clone(), table, filter_pushdown);
@@ -258,7 +449,7 @@ impl DataFusionEngine {
                     alias.table.schema.as_str(),
                     alias.table.name.as_str(),
                 ))
-                .expect("provider built above")
+                .ok_or_else(|| IglooError::Config("missing registered source provider".into()))?
                 .clone();
             ctx.register_table(TableReference::bare(alias.alias.as_str()), provider)?;
             log::debug!(
@@ -310,10 +501,9 @@ impl DataFusionEngine {
         if let Some(existing) = catalog.schema(name) {
             return Ok(existing);
         }
-        catalog.register_schema(name, Arc::new(MemorySchemaProvider::new()))?;
-        Ok(catalog
-            .schema(name)
-            .expect("schema registered on the line above"))
+        let schema = Arc::new(MemorySchemaProvider::new());
+        catalog.register_schema(name, schema.clone())?;
+        Ok(schema)
     }
 
     pub async fn query(&self, sql: &str) -> Result<Vec<RecordBatch>> {
@@ -423,10 +613,15 @@ impl DataFusionEngine {
     }
 }
 
+fn ontology_error(message: String) -> IglooError {
+    IglooError::Ontology(igloo_ontology::OntologyError::Invalid(message))
+}
+
 fn is_cacheable_plan(plan: &LogicalPlan) -> Result<bool> {
     let mut cacheable = true;
     plan.apply_with_subqueries(|node| {
-        if matches!(node, LogicalPlan::Extension(_))
+        if matches!(node, LogicalPlan::TableScan(scan) if datafusion::datasource::source_as_provider(&scan.source).is_ok_and(|provider| provider.as_ref().is::<catalog::OntologyView>()))
+            || matches!(node, LogicalPlan::Extension(_))
             || matches!(node, LogicalPlan::TableScan(scan) if scan.source.get_logical_plan().is_some())
         {
             // A provider or extension can hide expressions from this plan.

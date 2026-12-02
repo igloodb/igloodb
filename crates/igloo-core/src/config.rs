@@ -50,6 +50,7 @@ impl fmt::Display for Secret {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileConfig {
+    ontology_path: Option<PathBuf>,
     parquet_path: Option<String>,
     cdc_path: Option<String>,
     postgres_uri: Option<String>,
@@ -149,6 +150,8 @@ pub struct ParquetCacheConfig {
 /// Fully-resolved application configuration.
 #[derive(Debug)]
 pub struct Config {
+    /// Optional ontology specification loaded after sources.
+    pub ontology_path: Option<PathBuf>,
     /// Optional legacy directory registered as the fixed-schema `iceberg` table.
     pub parquet_path: Option<String>,
     /// Optional directory watched for JSON cache-invalidation event files.
@@ -216,6 +219,7 @@ impl Config {
     /// without touching the process environment.
     fn from_sources(file: FileConfig, env: impl Fn(&str) -> Option<String>) -> Result<Self> {
         let FileConfig {
+            ontology_path: file_ontology_path,
             parquet_path: file_parquet_path,
             cdc_path: file_cdc_path,
             postgres_uri: file_postgres_uri,
@@ -294,6 +298,9 @@ impl Config {
             .unwrap_or(DEFAULT_CDC_POLL_SECONDS);
 
         let config = Self {
+            ontology_path: env("IGLOO_ONTOLOGY_PATH")
+                .map(PathBuf::from)
+                .or(file_ontology_path),
             parquet_path,
             cdc_path,
             postgres_sources,
@@ -316,6 +323,13 @@ impl Config {
     }
 
     fn validate(&self) -> Result<()> {
+        if self
+            .ontology_path
+            .as_ref()
+            .is_some_and(|path| path.as_os_str().is_empty())
+        {
+            return Err(IglooError::Config("ontology_path must not be empty".into()));
+        }
         if self
             .parquet_path
             .as_ref()
@@ -672,6 +686,7 @@ mod tests {
 
     fn full_file() -> FileConfig {
         FileConfig {
+            ontology_path: None,
             parquet_path: Some("/data/parquet".into()),
             cdc_path: Some("/data/cdc".into()),
             postgres_uri: Some("postgres://u:p@db:5432/mydb".into()),
@@ -1172,6 +1187,20 @@ mod tests {
     }
 
     // --- misc ---------------------------------------------------------------
+
+    #[test]
+    fn ontology_path_from_file_and_environment() {
+        let mut file = full_file();
+        file.ontology_path = Some("file.toml".into());
+        let config = Config::from_sources(file, |key| {
+            (key == "IGLOO_ONTOLOGY_PATH").then(|| "env.toml".to_owned())
+        })
+        .unwrap();
+        assert_eq!(
+            config.ontology_path.as_deref(),
+            Some(std::path::Path::new("env.toml"))
+        );
+    }
 
     #[test]
     fn empty_paths_are_rejected() {

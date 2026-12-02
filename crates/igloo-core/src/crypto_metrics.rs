@@ -21,6 +21,7 @@ use datafusion::datasource::listing::{
 use datafusion::parquet::arrow::ArrowWriter;
 use datafusion::prelude::SessionContext;
 
+use crate::datafusion_engine::DataFusionEngine;
 use crate::errors::Result;
 
 /// Name the OHLCV table is registered under.
@@ -29,6 +30,7 @@ pub const CRYPTO_TABLE: &str = "crypto_ohlcv";
 /// Assets the synthetic sample data covers; the `crypto_assets` reference
 /// table seeded by `scripts/seed_test_db.sql` uses the same symbols.
 pub const SAMPLE_ASSETS: [&str; 3] = ["BTC", "ETH", "SOL"];
+const SAMPLE_HOURS: usize = 24 * 7;
 
 /// Arrow schema of the `crypto_ohlcv` table: hourly candles per asset.
 pub fn crypto_ohlcv_schema() -> SchemaRef {
@@ -146,15 +148,47 @@ pub fn metrics_suite() -> Vec<(&'static str, String)> {
     ]
 }
 
+/// Registers the crypto demo fixture without writing Parquet files.
+pub fn register_demo_tables(ctx: &SessionContext) -> Result<()> {
+    register_demo_assets(ctx)?;
+    ctx.register_batch(CRYPTO_TABLE, sample_ohlcv_batch(SAMPLE_HOURS)?)?;
+    Ok(())
+}
+
+fn register_demo_assets(ctx: &SessionContext) -> Result<()> {
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("symbol", DataType::Utf8, false),
+        Field::new("name", DataType::Utf8, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from(SAMPLE_ASSETS.to_vec())),
+            Arc::new(StringArray::from(vec!["Bitcoin", "Ethereum", "Solana"])),
+        ],
+    )?;
+    ctx.register_batch("crypto_assets", batch)?;
+    Ok(())
+}
+
 /// Writes `hours` of deterministic synthetic hourly candles per sample asset
 /// into `dir/sample_ohlcv.parquet`.
+pub fn write_sample_ohlcv(dir: &std::path::Path, hours: usize) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let batch = sample_ohlcv_batch(hours)?;
+    let file = std::fs::File::create(dir.join("sample_ohlcv.parquet"))?;
+    let mut writer = ArrowWriter::try_new(file, batch.schema(), None)?;
+    writer.write(&batch)?;
+    writer.close()?;
+    Ok(())
+}
+
+/// Generates deterministic synthetic hourly candles per sample asset.
 ///
 /// The series is a sine wave with LCG-derived noise so runs are reproducible
 /// with no extra dependencies. The LCG is for synthetic fixture data ONLY —
 /// it is not a cryptographic or statistical RNG and must not be used as one.
-pub fn write_sample_ohlcv(dir: &std::path::Path, hours: usize) -> Result<()> {
-    std::fs::create_dir_all(dir)?;
-
+fn sample_ohlcv_batch(hours: usize) -> Result<RecordBatch> {
     let base_ns: i64 = 1_700_000_000_000_000_000; // 2023-11-14T22:13:20Z
     let hour_ns: i64 = 3_600 * 1_000_000_000;
 
@@ -198,9 +232,8 @@ pub fn write_sample_ohlcv(dir: &std::path::Path, hours: usize) -> Result<()> {
         }
     }
 
-    let schema = crypto_ohlcv_schema();
-    let batch = RecordBatch::try_new(
-        schema.clone(),
+    Ok(RecordBatch::try_new(
+        crypto_ohlcv_schema(),
         vec![
             Arc::new(TimestampNanosecondArray::from(ts)),
             Arc::new(StringArray::from(asset)),
@@ -210,19 +243,22 @@ pub fn write_sample_ohlcv(dir: &std::path::Path, hours: usize) -> Result<()> {
             Arc::new(Float64Array::from(close)),
             Arc::new(Float64Array::from(volume)),
         ],
-    )?;
-
-    let file = std::fs::File::create(dir.join("sample_ohlcv.parquet"))?;
-    let mut writer = ArrowWriter::try_new(file, schema, None)?;
-    writer.write(&batch)?;
-    writer.close()?;
-    Ok(())
+    )?)
 }
 
 /// Runs the whole metric suite over the Parquet data in `dir`, generating
 /// deterministic sample data first if the directory holds no `.parquet`
 /// file. Self-contained: needs no Postgres and no configuration.
 pub async fn run_crypto_demo(dir: &str) -> Result<()> {
+    run_crypto_demo_impl(dir, None).await
+}
+
+/// Runs the crypto report with ontology views backed by its Parquet candles.
+pub async fn run_crypto_demo_with_ontology(dir: &str, ontology: &str) -> Result<()> {
+    run_crypto_demo_impl(dir, Some(ontology)).await
+}
+
+async fn run_crypto_demo_impl(dir: &str, ontology: Option<&str>) -> Result<()> {
     let path = std::path::Path::new(dir);
     let has_parquet = path.is_dir()
         && std::fs::read_dir(path)?
@@ -230,11 +266,16 @@ pub async fn run_crypto_demo(dir: &str) -> Result<()> {
             .any(|e| e.path().extension().is_some_and(|ext| ext == "parquet"));
     if !has_parquet {
         log::info!("No parquet data in {dir:?}; writing deterministic sample OHLCV data.");
-        write_sample_ohlcv(path, 24 * 7)?;
+        write_sample_ohlcv(path, SAMPLE_HOURS)?;
     }
 
     let ctx = SessionContext::new();
     register_crypto_table(&ctx, dir)?;
+    if let Some(ontology) = ontology {
+        register_demo_assets(&ctx)?;
+        let engine = DataFusionEngine { ctx: ctx.clone() };
+        engine.install_ontology(ontology).await?;
+    }
 
     for (name, sql) in metrics_suite() {
         let batches = ctx.sql(&sql).await?.collect().await?;

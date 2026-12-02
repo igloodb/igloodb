@@ -14,6 +14,7 @@
 //! mappable columns at all is skipped entirely (also with a warning).
 
 use arrow::datatypes::{DataType, Field, TimeUnit};
+use std::sync::Arc;
 use tokio_postgres::Client;
 
 use crate::errors::Result;
@@ -387,6 +388,190 @@ pub fn resolve_aliases<'a>(sources: &'a [SourceTables], reserved: &[&str]) -> Ve
         }
     }
     out
+}
+
+/// A view boundary that restores ontology field metadata on physical batches.
+/// DataFusion's physical planner otherwise drops metadata on nonliteral aliases.
+#[derive(Debug)]
+pub(crate) struct OntologyView(pub datafusion::catalog::view::ViewTable);
+
+#[async_trait::async_trait]
+impl datafusion::catalog::TableProvider for OntologyView {
+    fn schema(&self) -> datafusion::arrow::datatypes::SchemaRef {
+        self.0.schema()
+    }
+    fn table_type(&self) -> datafusion::logical_expr::TableType {
+        datafusion::logical_expr::TableType::View
+    }
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&datafusion::logical_expr::Expr],
+    ) -> datafusion::error::Result<Vec<datafusion::logical_expr::TableProviderFilterPushDown>> {
+        self.0.supports_filters_pushdown(filters)
+    }
+    async fn scan(
+        &self,
+        state: &dyn datafusion::catalog::Session,
+        projection: Option<&Vec<usize>>,
+        filters: &[datafusion::logical_expr::Expr],
+        limit: Option<usize>,
+    ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        let child = self.0.scan(state, projection, filters, limit).await?;
+        let schema = match projection {
+            Some(indices) => Arc::new(self.schema().project(indices)?),
+            None => self.schema(),
+        };
+        Ok(Arc::new(OntologyMetadataExec::new(child, schema)?))
+    }
+}
+
+#[derive(Debug)]
+struct OntologyMetadataExec {
+    child: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+    properties: Arc<datafusion::physical_plan::PlanProperties>,
+}
+impl OntologyMetadataExec {
+    fn new(
+        child: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+        schema: datafusion::arrow::datatypes::SchemaRef,
+    ) -> datafusion::error::Result<Self> {
+        use datafusion::physical_plan::ExecutionPlanProperties;
+        let eq = child
+            .equivalence_properties()
+            .clone()
+            .with_new_schema(schema)?;
+        let properties = Arc::new(child.properties().as_ref().clone().with_eq_properties(eq));
+        Ok(Self { child, properties })
+    }
+}
+impl datafusion::physical_plan::DisplayAs for OntologyMetadataExec {
+    fn fmt_as(
+        &self,
+        _: datafusion::physical_plan::DisplayFormatType,
+        f: &mut std::fmt::Formatter<'_>,
+    ) -> std::fmt::Result {
+        write!(f, "OntologyMetadataExec")
+    }
+}
+impl datafusion::physical_plan::ExecutionPlan for OntologyMetadataExec {
+    fn name(&self) -> &str {
+        "OntologyMetadataExec"
+    }
+    fn properties(&self) -> &Arc<datafusion::physical_plan::PlanProperties> {
+        &self.properties
+    }
+    fn children(&self) -> Vec<&Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        vec![&self.child]
+    }
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn datafusion::physical_plan::ExecutionPlan>>,
+    ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        let [child] = children.as_slice() else {
+            return Err(datafusion::error::DataFusionError::Internal(
+                "ontology metadata expects one child".into(),
+            ));
+        };
+        Ok(Arc::new(Self::new(child.clone(), self.schema())?))
+    }
+    fn maintains_input_order(&self) -> Vec<bool> {
+        vec![true]
+    }
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<datafusion::execution::TaskContext>,
+    ) -> datafusion::error::Result<datafusion::physical_plan::SendableRecordBatchStream> {
+        use futures::TryStreamExt;
+        let schema = self.schema();
+        let output_schema = schema.clone();
+        let stream = self
+            .child
+            .execute(partition, context)?
+            .and_then(move |batch| {
+                let schema = output_schema.clone();
+                async move {
+                    batch
+                        .with_schema(schema)
+                        .map_err(datafusion::error::DataFusionError::from)
+                }
+            });
+        Ok(Box::pin(
+            datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(schema, stream),
+        ))
+    }
+}
+
+/// Restores short same-column IN predicates after DataFusion simplifies them
+/// to ORs, solely for backing tables used by ontology views.
+#[derive(Debug)]
+pub(crate) struct OntologySource(pub Arc<dyn datafusion::catalog::TableProvider>);
+
+fn ontology_filter(expr: &datafusion::logical_expr::Expr) -> datafusion::logical_expr::Expr {
+    use datafusion::logical_expr::{Expr, Operator};
+    fn gather(expr: &Expr, column: &mut Option<Expr>, values: &mut Vec<Expr>) -> bool {
+        match expr {
+            Expr::BinaryExpr(b) if b.op == Operator::Or => {
+                gather(&b.left, column, values) && gather(&b.right, column, values)
+            }
+            Expr::BinaryExpr(b) if b.op == Operator::Eq => {
+                let (col, value) = match (b.left.as_ref(), b.right.as_ref()) {
+                    (Expr::Column(_), Expr::Literal(..)) => (b.left.as_ref(), b.right.as_ref()),
+                    (Expr::Literal(..), Expr::Column(_)) => (b.right.as_ref(), b.left.as_ref()),
+                    _ => return false,
+                };
+                if let Some(existing) = column {
+                    if existing != col {
+                        return false;
+                    }
+                } else {
+                    *column = Some(col.clone());
+                }
+                values.push(value.clone());
+                true
+            }
+            _ => false,
+        }
+    }
+    let mut col = None;
+    let mut values = Vec::new();
+    if matches!(expr, Expr::BinaryExpr(b) if b.op == Operator::Or)
+        && gather(expr, &mut col, &mut values)
+    {
+        return col.map_or_else(|| expr.clone(), |col| col.in_list(values, false));
+    }
+    expr.clone()
+}
+
+#[async_trait::async_trait]
+impl datafusion::catalog::TableProvider for OntologySource {
+    fn schema(&self) -> datafusion::arrow::datatypes::SchemaRef {
+        self.0.schema()
+    }
+    fn table_type(&self) -> datafusion::logical_expr::TableType {
+        self.0.table_type()
+    }
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&datafusion::logical_expr::Expr],
+    ) -> datafusion::error::Result<Vec<datafusion::logical_expr::TableProviderFilterPushDown>> {
+        let normalized: Vec<_> = filters
+            .iter()
+            .map(|filter| ontology_filter(filter))
+            .collect();
+        self.0
+            .supports_filters_pushdown(&normalized.iter().collect::<Vec<_>>())
+    }
+    async fn scan(
+        &self,
+        state: &dyn datafusion::catalog::Session,
+        projection: Option<&Vec<usize>>,
+        filters: &[datafusion::logical_expr::Expr],
+        limit: Option<usize>,
+    ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        let normalized: Vec<_> = filters.iter().map(ontology_filter).collect();
+        self.0.scan(state, projection, &normalized, limit).await
+    }
 }
 
 #[cfg(test)]

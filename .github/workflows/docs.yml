@@ -3,6 +3,8 @@ name: Docs
 on:
   push:
     branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
   workflow_dispatch:
 
 permissions:
@@ -14,6 +16,7 @@ concurrency:
 
 jobs:
   build:
+    name: Build docs
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -25,6 +28,10 @@ jobs:
         uses: Swatinem/rust-cache@v2
       - name: Build rustdoc
         run: cargo doc --workspace --no-deps --locked
+      - name: Install Pandoc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pandoc
       - name: Assemble site
         run: |
           mkdir -p _site
@@ -53,11 +60,13 @@ jobs:
           HTML
           touch _site/.nojekyll
       - name: Upload Pages artifact
+        if: github.event_name != 'pull_request' && github.event.repository.has_pages
         uses: actions/upload-pages-artifact@v3
         with:
           path: _site
 
   deploy:
+    if: github.event_name != 'pull_request' && github.event.repository.has_pages
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10

@@ -18,7 +18,9 @@ use serde_json::Value;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 
-use igloo_core::agent::{AgentError, AgentSession, QueryRequest, SchemaRequest};
+use igloo_core::agent::{
+    AgentError, AgentSession, EntityQueryRequest, QueryRequest, SchemaRequest, TraverseRequest,
+};
 
 #[derive(Clone)]
 pub struct IglooMcp {
@@ -37,6 +39,36 @@ impl IglooMcp {
             session,
             tool_router: Self::tool_router(),
         }
+    }
+
+    #[tool(
+        description = "Discover the loaded ontology graph.",
+        annotations(read_only_hint = true, destructive_hint = false)
+    )]
+    async fn igloo_ontology_graph(&self) -> CallToolResult {
+        result(self.session.ontology_graph())
+    }
+
+    #[tool(
+        description = "Query ontology entities with structured filters and metrics.",
+        annotations(read_only_hint = true, destructive_hint = false)
+    )]
+    async fn igloo_query_entity(
+        &self,
+        Parameters(request): Parameters<EntityQueryRequest>,
+    ) -> CallToolResult {
+        result(self.session.query_entity(request).await)
+    }
+
+    #[tool(
+        description = "Traverse a bounded directed ontology path.",
+        annotations(read_only_hint = true, destructive_hint = false)
+    )]
+    async fn igloo_traverse(
+        &self,
+        Parameters(request): Parameters<TraverseRequest>,
+    ) -> CallToolResult {
+        result(self.session.traverse(request).await)
     }
 
     #[tool(

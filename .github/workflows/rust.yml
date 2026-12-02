@@ -173,6 +173,7 @@ jobs:
         cargo test --test pgwire_security --locked -- --nocapture
         cargo test --test agent_access --locked -- --nocapture --test-threads=2
         cargo test --test agent_http --locked -- --nocapture --test-threads=2
+        cargo test --test ontology_integration --locked -- --nocapture
         cargo test --test connectors --locked -- --nocapture --test-threads=2
         cargo test --test postgres_cdc --locked -- --nocapture --test-threads=2
         cargo test --test cache_invalidation_race --locked -- --nocapture

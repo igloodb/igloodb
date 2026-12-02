@@ -8,9 +8,14 @@ use arrow::array::{Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::json::writer::{JsonArray, WriterBuilder};
 use arrow::record_batch::RecordBatch;
+use datafusion::common::{
+    tree_node::{TreeNode, TreeNodeRecursion},
+    Column, ScalarValue,
+};
 use datafusion::dataframe::DataFrame;
 use datafusion::execution::context::SQLOptions;
-use datafusion::prelude::{SessionConfig, SessionContext};
+use datafusion::logical_expr::{Expr, ExprSchemable, JoinType};
+use datafusion::prelude::{lit, SessionConfig, SessionContext};
 use datafusion::sql::sqlparser::{ast::Statement, dialect::GenericDialect, parser::Parser};
 use futures::TryStreamExt;
 use rmcp::schemars::{self, JsonSchema};
@@ -26,6 +31,43 @@ pub const MAX_SQL_BYTES: usize = 65_536;
 pub const MAX_ROWS: usize = 1000;
 pub const DEFAULT_TIMEOUT_MS: u64 = 10_000;
 pub const MAX_TIMEOUT_MS: u64 = 30_000;
+
+pub const DEMO_ONTOLOGY: &str = r#"
+[objects.Asset]
+table = "datafusion.public.crypto_assets"
+primary_key = "symbol"
+[objects.Asset.properties.symbol]
+column = "symbol"
+[objects.Asset.properties.name]
+column = "name"
+[objects.OhlcvCandle]
+table = "datafusion.public.crypto_ohlcv"
+primary_key = ["symbol", "timestamp"]
+[objects.OhlcvCandle.properties.symbol]
+column = "asset"
+[objects.OhlcvCandle.properties.timestamp]
+column = "ts"
+[objects.OhlcvCandle.properties.close]
+column = "close"
+[objects.OhlcvCandle.properties.volume]
+column = "volume"
+[links.candles]
+from = "Asset"
+to = "OhlcvCandle"
+join_keys = [{ from = "symbol", to = "symbol" }]
+cardinality = "one_to_many"
+[metrics.avg_close]
+object = "OhlcvCandle"
+expr = "avg(close)"
+[metrics.total_volume]
+object = "OhlcvCandle"
+expr = "sum(volume)"
+[taxonomies.crypto.nodes.Layer1]
+members = ["BTC"]
+[taxonomies.crypto.nodes.SmartContractPlatform]
+parent = "Layer1"
+members = ["ETH", "SOL"]
+"#;
 
 #[derive(Debug, Serialize)]
 pub struct AgentError {
@@ -50,8 +92,16 @@ impl AgentError {
 
 impl From<crate::errors::IglooError> for AgentError {
     fn from(error: crate::errors::IglooError) -> Self {
+        let code = if matches!(
+            error,
+            crate::errors::IglooError::Ontology(_) | crate::errors::IglooError::OntologyFile { .. }
+        ) {
+            "ontology_error"
+        } else {
+            "query_error"
+        };
         Self::new(
-            "query_error",
+            code,
             error.to_string(),
             "Inspect igloo_schema and use DataFusion SQL with qualified table names.",
         )
@@ -86,6 +136,57 @@ pub struct SchemaRequest {
     pub max_tables: Option<usize>,
 }
 
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SemanticFilter {
+    pub property: String,
+    /// One of eq, ne, lt, lte, gt, gte, or is_a.
+    pub op: String,
+    pub value: Value,
+}
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SemanticOrder {
+    pub name: String,
+    #[serde(default)]
+    pub descending: bool,
+}
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EntityQueryRequest {
+    pub object: String,
+    #[serde(default)]
+    pub select: Vec<String>,
+    #[serde(default)]
+    pub metrics: Vec<String>,
+    #[serde(default)]
+    pub filters: Vec<SemanticFilter>,
+    #[serde(default)]
+    pub group_by: Vec<String>,
+    #[serde(default)]
+    pub order_by: Vec<SemanticOrder>,
+    pub limit: Option<usize>,
+    pub timeout_ms: Option<u64>,
+}
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TraverseRequest {
+    pub start_object: String,
+    #[serde(default)]
+    pub start_filters: Vec<SemanticFilter>,
+    #[serde(default)]
+    pub hops: Vec<String>,
+    pub limit: Option<usize>,
+    pub timeout_ms: Option<u64>,
+}
+fn invalid_semantic(message: impl Into<String>) -> AgentError {
+    AgentError::new(
+        "invalid_request",
+        message,
+        "Inspect igloo_ontology_graph and use declared object, property, metric and link names.",
+    )
+}
+
 /// A dedicated agent context. Requests are serialized and bypass the result cache.
 pub struct AgentSession {
     pub engine: DataFusionEngine,
@@ -95,12 +196,23 @@ pub struct AgentSession {
 
 impl AgentSession {
     pub async fn configured() -> Result<Self, AgentError> {
-        let config = Config::load().map_err(|_| AgentError::new(
+        Self::configured_with_ontology(None).await
+    }
+
+    pub async fn configured_with_ontology(
+        path: Option<std::path::PathBuf>,
+    ) -> Result<Self, AgentError> {
+        let mut config = Config::load().map_err(|_| AgentError::new(
             "configuration_error", "Could not load Igloo configuration.",
             "Set IGLOO_CONFIG to an absolute TOML path; see igloo.example.toml. Use --demo to try without PostgreSQL."
         ))?;
+        if path.is_some() {
+            config.ontology_path = path;
+        }
         let engine = DataFusionEngine::from_config(&config).await.map_err(|error| {
-            if matches!(&error, crate::errors::IglooError::Connector { .. }) {
+            if matches!(&error, crate::errors::IglooError::Ontology(_) | crate::errors::IglooError::OntologyFile { .. }) {
+                AgentError::new("ontology_error", error.to_string(), "Check the ontology specification and referenced tables.")
+            } else if matches!(&error, crate::errors::IglooError::Connector { .. }) {
                 // These adapter errors have already removed driver/vendor text
                 // that could include credentials. Keep their source and stage.
                 AgentError::new("connection_error", error.to_string(),
@@ -148,9 +260,26 @@ impl AgentSession {
         Ok(Self::new(DataFusionEngine { ctx }, true))
     }
 
+    pub async fn demo_with_ontology() -> Result<Self, AgentError> {
+        Self::demo_with_ontology_path(None).await
+    }
+
+    pub async fn demo_with_ontology_path(
+        path: Option<&std::path::Path>,
+    ) -> Result<Self, AgentError> {
+        let session = Self::demo()?;
+        crate::crypto_metrics::register_demo_tables(&session.engine.ctx)?;
+        if let Some(path) = path {
+            session.engine.install_ontology_file(path).await?;
+        } else {
+            session.engine.install_ontology(DEMO_ONTOLOGY).await?;
+        }
+        Ok(session)
+    }
+
     pub fn capabilities(&self) -> Value {
         json!({"ok": true, "contract_version": "1", "engine": "igloo", "version": env!("CARGO_PKG_VERSION"),
-            "demo": self.demo, "read_only": true, "sql_dialect": "DataFusion 54",
+            "demo": self.demo, "ontology_loaded": self.engine.ontology().is_some(), "semantic_tools": ["igloo_ontology_graph", "igloo_query_entity", "igloo_traverse"], "read_only": true, "sql_dialect": "DataFusion 54",
             "max_rows": MAX_ROWS, "default_max_rows": 100, "max_timeout_ms": MAX_TIMEOUT_MS,
             "default_timeout_ms": DEFAULT_TIMEOUT_MS, "max_response_bytes": MAX_RESPONSE_BYTES,
             "max_sql_bytes": MAX_SQL_BYTES, "cache": "bypass", "int64_encoding": "decimal_string",
@@ -216,50 +345,314 @@ impl AgentSession {
             if explain {
                 return bounded(json!({"ok": true, "plan": df.logical_plan().display_indent_schema().to_string(), "executed": false, "demo": self.demo}));
             }
-            let schema = Arc::new(df.schema().as_arrow().clone());
-            let mut names = HashSet::new();
-            if schema.fields().iter().any(|field| !names.insert(field.name())) {
-                return Err(AgentError::new("duplicate_columns", "Result column names must be unique.", "Give duplicate columns distinct SQL aliases."));
-            }
-            // Limit the plan before execution, then stream rather than collecting
-            // an unbounded result and truncating it afterward. One extra row is
-            // enough to report truncation accurately.
-            let mut stream = df.limit(0, Some(max_rows + 1))?.execute_stream().await?;
-            let mut batches = Vec::new();
-            let mut count = 0;
-            while let Some(batch) = stream.try_next().await? {
-                count += batch.num_rows();
-                batches.push(batch);
-            }
-            let truncated = count > max_rows;
-            let mut remaining = max_rows;
-            let mut writer = WriterBuilder::new().with_explicit_nulls(true).build::<_, JsonArray>(LimitedWriter(Vec::new()));
-            for batch in batches {
-                let take = remaining.min(batch.num_rows());
-                if take == 0 { break; }
-                let batch = batch.slice(0, take);
-                // Keep 64-bit integers and decimals exact in JavaScript clients.
-                let fields: Vec<_> = schema.fields().iter().map(|f| {
-                    if stringify(f.data_type()) { Arc::new(f.as_ref().clone().with_data_type(DataType::Utf8)) }
-                    else { f.clone() }
-                }).collect();
-                let arrays = batch.columns().iter().map(|col| {
-                    if stringify(col.data_type()) { arrow::compute::cast(col, &DataType::Utf8) }
-                    else { Ok(col.clone()) }
-                }).collect::<Result<Vec<_>, _>>().map_err(crate::errors::IglooError::from)?;
-                let encoded = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).map_err(crate::errors::IglooError::from)?;
-                writer.write(&encoded).map_err(|_| response_too_large())?;
-                remaining -= take;
-            }
-            writer.finish().map_err(|_| response_too_large())?;
-            let bytes = writer.into_inner().0;
-            let rows: Value = if bytes.is_empty() { json!([]) } else {
-                serde_json::from_slice(&bytes).map_err(|_| AgentError::new("encoding_error", "Could not encode query results.", "Cast unsupported output types to VARCHAR."))?
-            };
-            bounded(json!({"ok": true, "columns": columns(&schema), "rows": rows,
-                "row_count": max_rows - remaining, "truncated": truncated, "max_rows": max_rows,
-                "elapsed_ms": started.elapsed().as_millis(), "cache": "bypass", "demo": self.demo}))
+            self.execute_bounded(df, max_rows, started).await
         }).await.map_err(|_| AgentError::new("timeout", "Query exceeded its time budget.", "Use filters, fewer columns, or an aggregate; upstream PostgreSQL work may continue."))?
+    }
+
+    async fn execute_bounded(
+        &self,
+        df: DataFrame,
+        max_rows: usize,
+        started: Instant,
+    ) -> Result<Value, AgentError> {
+        let schema = Arc::new(df.schema().as_arrow().clone());
+        let sensitive = pii_outputs(df.logical_plan());
+        let mut names = HashSet::new();
+        if schema
+            .fields()
+            .iter()
+            .any(|field| !names.insert(field.name()))
+        {
+            return Err(AgentError::new(
+                "duplicate_columns",
+                "Result column names must be unique.",
+                "Give duplicate columns distinct SQL aliases.",
+            ));
+        }
+        // Limit the plan before execution, then stream rather than collecting
+        // an unbounded result and truncating it afterward. One extra row is
+        // enough to report truncation accurately.
+        SQLOptions::new()
+            .with_allow_ddl(false)
+            .with_allow_dml(false)
+            .with_allow_statements(false)
+            .verify_plan(df.logical_plan())
+            .map_err(|_| invalid_semantic("Plan is not read-only."))?;
+        let mut stream = df.limit(0, Some(max_rows + 1))?.execute_stream().await?;
+        let mut batches = Vec::new();
+        let mut count = 0;
+        while let Some(batch) = stream.try_next().await? {
+            count += batch.num_rows();
+            batches.push(batch);
+        }
+        let truncated = count > max_rows;
+        let mut remaining = max_rows;
+        let mut writer = WriterBuilder::new()
+            .with_explicit_nulls(true)
+            .build::<_, JsonArray>(LimitedWriter(Vec::new()));
+        for batch in batches {
+            let take = remaining.min(batch.num_rows());
+            if take == 0 {
+                break;
+            }
+            let batch = batch.slice(0, take);
+            // Keep 64-bit integers and decimals exact in JavaScript clients.
+            let fields: Vec<_> = schema
+                .fields()
+                .iter()
+                .enumerate()
+                .map(|(i, f)| {
+                    if sensitive[i] || stringify(f.data_type()) {
+                        Arc::new(f.as_ref().clone().with_data_type(DataType::Utf8))
+                    } else {
+                        f.clone()
+                    }
+                })
+                .collect();
+            let arrays = batch
+                .columns()
+                .iter()
+                .enumerate()
+                .map(|(i, col)| {
+                    if sensitive[i] {
+                        Ok(Arc::new(StringArray::from(
+                            (0..col.len())
+                                .map(|i| {
+                                    if col.is_null(i) {
+                                        None
+                                    } else {
+                                        Some("[REDACTED]")
+                                    }
+                                })
+                                .collect::<Vec<_>>(),
+                        )) as arrow::array::ArrayRef)
+                    } else if stringify(col.data_type()) {
+                        arrow::compute::cast(col, &DataType::Utf8)
+                    } else {
+                        Ok(col.clone())
+                    }
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(crate::errors::IglooError::from)?;
+            let encoded = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)
+                .map_err(crate::errors::IglooError::from)?;
+            writer.write(&encoded).map_err(|_| response_too_large())?;
+            remaining -= take;
+        }
+        writer.finish().map_err(|_| response_too_large())?;
+        let bytes = writer.into_inner().0;
+        let rows: Value = if bytes.is_empty() {
+            json!([])
+        } else {
+            serde_json::from_slice(&bytes).map_err(|_| {
+                AgentError::new(
+                    "encoding_error",
+                    "Could not encode query results.",
+                    "Cast unsupported output types to VARCHAR.",
+                )
+            })?
+        };
+        bounded(
+            json!({"ok": true, "columns": result_columns(&schema, &sensitive), "rows": rows,
+                "row_count": max_rows - remaining, "truncated": truncated, "max_rows": max_rows,
+                "elapsed_ms": started.elapsed().as_millis(), "cache": "bypass", "demo": self.demo}),
+        )
+    }
+
+    pub fn ontology_graph(&self) -> Result<Value, AgentError> {
+        let graph = self
+            .engine
+            .ontology()
+            .ok_or_else(|| invalid_semantic("No ontology is loaded."))?;
+        bounded(json!({"ok": true, "ontology": graph.compact_summary()}))
+    }
+
+    pub async fn query_entity(&self, request: EntityQueryRequest) -> Result<Value, AgentError> {
+        let max_rows = request.limit.unwrap_or(100);
+        let timeout_ms = request.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
+        validate_limits(max_rows, timeout_ms)?;
+        let started = Instant::now();
+        tokio::time::timeout(Duration::from_millis(timeout_ms), async {
+            let _permit = self
+                .gate
+                .acquire()
+                .await
+                .map_err(|_| invalid_semantic("Query service unavailable."))?;
+            let graph = self
+                .engine
+                .ontology()
+                .ok_or_else(|| invalid_semantic("No ontology is loaded."))?;
+            let object = graph
+                .spec()
+                .objects
+                .get(&request.object)
+                .ok_or_else(|| invalid_semantic("Unknown object."))?;
+            let check = |name: &str| {
+                if object.properties.contains_key(name) {
+                    Ok(())
+                } else {
+                    Err(invalid_semantic(format!("Unknown property: {name}")))
+                }
+            };
+            let mut df = self.engine.ontology_object(&request.object).await?;
+            for filter in &request.filters {
+                check(&filter.property)?;
+                let expr = semantic_filter(&df, filter, &graph)?;
+                df = df.filter(expr)?;
+            }
+            for name in request.select.iter().chain(&request.group_by) {
+                check(name)?;
+            }
+            let grouped = !request.metrics.is_empty() || !request.group_by.is_empty();
+            let selected = if grouped && request.select.is_empty() {
+                &request.group_by
+            } else {
+                &request.select
+            };
+            let mut names = HashSet::new();
+            for name in selected.iter().chain(&request.metrics) {
+                if !names.insert(name.clone()) {
+                    return Err(invalid_semantic("Duplicate output name."));
+                }
+            }
+            let mut groups = HashSet::new();
+            for name in &request.group_by {
+                if !groups.insert(name) {
+                    return Err(invalid_semantic("Duplicate group_by property."));
+                }
+            }
+            if request.metrics.iter().any(|name| groups.contains(name)) {
+                return Err(invalid_semantic(
+                    "Metric name conflicts with a group_by property.",
+                ));
+            }
+            if grouped {
+                if selected.iter().any(|name| !groups.contains(name)) {
+                    return Err(invalid_semantic(
+                        "Selected properties must appear in group_by.",
+                    ));
+                }
+                let mut expressions = Vec::new();
+                for name in &request.metrics {
+                    let metric = graph
+                        .spec()
+                        .metrics
+                        .get(name)
+                        .ok_or_else(|| invalid_semantic("Unknown metric."))?;
+                    if metric.object != request.object {
+                        return Err(invalid_semantic("Metric belongs to another object."));
+                    }
+                    let expr = df.parse_sql_expr(&metric.expr)?;
+                    if !matches!(expr, Expr::AggregateFunction(_)) {
+                        return Err(invalid_semantic("Metric must be an aggregate expression."));
+                    }
+                    expressions.push(expr.alias(name));
+                }
+                df = df.aggregate(
+                    request.group_by.iter().map(|n| exact_col(n)).collect(),
+                    expressions,
+                )?;
+                let output = selected
+                    .iter()
+                    .chain(&request.metrics)
+                    .map(|name| exact_col(name))
+                    .collect::<Vec<_>>();
+                df = df.select(output)?;
+            } else if !selected.is_empty() {
+                df = df.select(selected.iter().map(|n| exact_col(n)).collect::<Vec<_>>())?;
+            }
+            if !request.order_by.is_empty() {
+                let mut order = Vec::new();
+                for item in &request.order_by {
+                    if !df.schema().fields().iter().any(|f| f.name() == &item.name) {
+                        return Err(invalid_semantic("Unknown order_by output."));
+                    }
+                    order.push(exact_col(&item.name).sort(!item.descending, false));
+                }
+                df = df.sort(order)?;
+            }
+            self.execute_bounded(df, max_rows, started).await
+        })
+        .await
+        .map_err(|_| {
+            AgentError::new(
+                "timeout",
+                "Query exceeded its time budget.",
+                "Use filters or fewer rows.",
+            )
+        })?
+    }
+
+    pub async fn traverse(&self, request: TraverseRequest) -> Result<Value, AgentError> {
+        let max_rows = request.limit.unwrap_or(100);
+        let timeout_ms = request.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
+        validate_limits(max_rows, timeout_ms)?;
+        let started = Instant::now();
+        tokio::time::timeout(Duration::from_millis(timeout_ms), async {
+            let _permit = self
+                .gate
+                .acquire()
+                .await
+                .map_err(|_| invalid_semantic("Query service unavailable."))?;
+            let graph = self
+                .engine
+                .ontology()
+                .ok_or_else(|| invalid_semantic("No ontology is loaded."))?;
+            let path = graph
+                .resolve_path(&request.start_object, &request.hops)
+                .map_err(|e| invalid_semantic(e.to_string()))?;
+            let object = graph
+                .spec()
+                .objects
+                .get(&request.start_object)
+                .ok_or_else(|| invalid_semantic("Unknown object."))?;
+            let mut df = self.engine.ontology_object(&request.start_object).await?;
+            for filter in &request.start_filters {
+                if !object.properties.contains_key(&filter.property) {
+                    return Err(invalid_semantic("Unknown filter property."));
+                }
+                let expr = semantic_filter(&df, filter, &graph)?;
+                df = df.filter(expr)?;
+            }
+            for (i, edge) in path.into_iter().enumerate() {
+                let left_alias = format!("semantic_left_{i}");
+                let right_alias = format!("semantic_right_{i}");
+                df = df.alias(&left_alias)?;
+                let right = self
+                    .engine
+                    .ontology_object(&edge.link.to)
+                    .await?
+                    .alias(&right_alias)?;
+                let predicates = edge
+                    .link
+                    .join_keys
+                    .iter()
+                    .map(|key| {
+                        Expr::Column(Column::new(Some(left_alias.as_str()), key.from.as_str())).eq(
+                            Expr::Column(Column::new(Some(right_alias.as_str()), key.to.as_str())),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                df = df.join_on(right, JoinType::Inner, predicates)?;
+                let names = &graph.spec().objects[&edge.link.to].properties;
+                let cols: Vec<_> = names
+                    .keys()
+                    .map(|name| {
+                        Expr::Column(Column::new(Some(right_alias.as_str()), name.as_str()))
+                    })
+                    .collect();
+                df = df.select(cols)?;
+            }
+            self.execute_bounded(df, max_rows, started).await
+        })
+        .await
+        .map_err(|_| {
+            AgentError::new(
+                "timeout",
+                "Query exceeded its time budget.",
+                "Use filters or fewer rows.",
+            )
+        })?
     }
 
     pub async fn schema(&self, request: SchemaRequest) -> Result<Value, AgentError> {
@@ -346,6 +739,145 @@ impl AgentSession {
     }
 }
 
+fn validate_limits(rows: usize, timeout: u64) -> Result<(), AgentError> {
+    if !(1..=MAX_ROWS).contains(&rows) || !(1..=MAX_TIMEOUT_MS).contains(&timeout) {
+        return Err(invalid_semantic(
+            "limit must be 1..1000 and timeout_ms must be 1..30000.",
+        ));
+    }
+    Ok(())
+}
+fn semantic_filter(
+    df: &DataFrame,
+    filter: &SemanticFilter,
+    graph: &igloo_ontology::OntologyGraph,
+) -> Result<Expr, AgentError> {
+    let column = exact_col(&filter.property);
+    if filter.op == "is_a" {
+        let concept = filter
+            .value
+            .as_str()
+            .ok_or_else(|| invalid_semantic("is_a requires a concept string."))?;
+        let values = graph
+            .expand_concept(concept)
+            .map_err(|e| invalid_semantic(e.to_string()))?;
+        return Ok(column.in_list(values.into_iter().map(lit).collect(), false));
+    }
+    let field = df.schema().field_with_unqualified_name(&filter.property)?;
+    let value = match field.data_type() {
+        DataType::Int64 => ScalarValue::Int64(Some(
+            filter
+                .value
+                .as_i64()
+                .or_else(|| filter.value.as_str().and_then(|v| v.parse().ok()))
+                .ok_or_else(|| invalid_semantic("Expected exact Int64."))?,
+        )),
+        DataType::UInt64 => ScalarValue::UInt64(Some(
+            filter
+                .value
+                .as_u64()
+                .or_else(|| filter.value.as_str().and_then(|v| v.parse().ok()))
+                .ok_or_else(|| invalid_semantic("Expected exact UInt64."))?,
+        )),
+        DataType::Decimal128(_, _) | DataType::Decimal256(_, _) => {
+            let v = filter
+                .value
+                .as_str()
+                .ok_or_else(|| invalid_semantic("Decimal values must be strings."))?;
+            return compare(
+                column,
+                filter.op.as_str(),
+                lit(v.to_owned()).cast_to(field.data_type(), df.schema())?,
+            );
+        }
+        _ => match &filter.value {
+            Value::String(v) => ScalarValue::Utf8(Some(v.clone())),
+            Value::Bool(v) => ScalarValue::Boolean(Some(*v)),
+            Value::Number(v) if v.is_i64() => ScalarValue::Int64(v.as_i64()),
+            Value::Number(v) if v.is_u64() => ScalarValue::UInt64(v.as_u64()),
+            Value::Number(v) => ScalarValue::Float64(v.as_f64()),
+            _ => return Err(invalid_semantic("Unsupported filter value.")),
+        },
+    };
+    compare(column, &filter.op, lit(value))
+}
+fn compare(column: Expr, op: &str, value: Expr) -> Result<Expr, AgentError> {
+    Ok(match op {
+        "eq" => column.eq(value),
+        "ne" => column.not_eq(value),
+        "lt" => column.lt(value),
+        "lte" => column.lt_eq(value),
+        "gt" => column.gt(value),
+        "gte" => column.gt_eq(value),
+        _ => return Err(invalid_semantic("Unknown filter operator.")),
+    })
+}
+
+fn exact_col(name: &str) -> Expr {
+    Expr::Column(Column::new_unqualified(name))
+}
+fn pii_outputs(plan: &datafusion::logical_expr::LogicalPlan) -> Vec<bool> {
+    use datafusion::logical_expr::LogicalPlan;
+    let inputs = plan.inputs();
+    let flags: Vec<_> = inputs.iter().map(|p| pii_outputs(p)).collect();
+    let sensitive_expr = |expr: &Expr| {
+        let mut sensitive = expr.column_refs().iter().any(|column| {
+            inputs.iter().zip(&flags).any(|(input, sensitivity)| {
+                input
+                    .schema()
+                    .index_of_column(column)
+                    .ok()
+                    .is_some_and(|i| sensitivity[i])
+            })
+        });
+        let walked = expr.apply(|node| {
+            if let Expr::ScalarSubquery(subquery) = node {
+                sensitive |= pii_outputs(&subquery.subquery)
+                    .first()
+                    .copied()
+                    .unwrap_or(true);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
+        sensitive || walked.is_err()
+    };
+    let expressions: Option<Vec<&Expr>> = match plan {
+        LogicalPlan::Projection(p) => Some(p.expr.iter().collect()),
+        LogicalPlan::Aggregate(a) => Some(a.group_expr.iter().chain(&a.aggr_expr).collect()),
+        _ => None,
+    };
+    plan.schema()
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(i, field)| {
+            field
+                .metadata()
+                .get("igloo.ontology.sensitivity")
+                .is_some_and(|v| v == "pii")
+                || matches!(plan, LogicalPlan::Window(window) if i >= window.input.schema().fields().len() && window.window_expr.get(i - window.input.schema().fields().len()).is_some_and(&sensitive_expr))
+                || expressions
+                    .as_ref()
+                    .and_then(|e| e.get(i))
+                    .is_some_and(|e| sensitive_expr(e))
+                || (expressions.is_none()
+                    && inputs.iter().zip(&flags).any(|(input, sensitivity)| {
+                        if input.schema().fields().len() == plan.schema().fields().len() || matches!(plan, LogicalPlan::Window(_)) && i < input.schema().fields().len() {
+                            sensitivity[i]
+                        } else {
+                            let (qualifier, f) = plan.schema().qualified_field(i);
+                            let c = Column::new(qualifier.cloned(), f.name());
+                            input
+                                .schema()
+                                .index_of_column(&c)
+                                .ok()
+                                .is_some_and(|j| sensitivity[j])
+                        }
+                    }))
+        })
+        .collect()
+}
+
 fn stringify(data_type: &DataType) -> bool {
     matches!(
         data_type,
@@ -353,14 +885,30 @@ fn stringify(data_type: &DataType) -> bool {
     )
 }
 
+fn result_columns(schema: &Schema, sensitive: &[bool]) -> Vec<Value> {
+    columns(schema)
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut value)| {
+            if sensitive[i] {
+                value["json_encoding"] = json!("redacted_string");
+            }
+            value
+        })
+        .collect()
+}
+
 fn columns(schema: &Schema) -> Vec<Value> {
     schema
         .fields()
         .iter()
         .map(|field| {
-            json!({"name": field.name(),
-        "data_type": field.data_type().to_string(), "nullable": field.is_nullable(),
-        "json_encoding": if stringify(field.data_type()) { "string" } else { "native" }})
+            let mut value = json!({"name": field.name(), "data_type": field.data_type().to_string(), "nullable": field.is_nullable(), "json_encoding": if stringify(field.data_type()) { "string" } else { "native" }});
+            let metadata = field.metadata();
+            if ["igloo.ontology.concept", "igloo.ontology.unit", "igloo.ontology.sensitivity"].iter().any(|key| metadata.contains_key(*key)) {
+                value["ontology"] = json!({"concept": metadata.get("igloo.ontology.concept"), "unit": metadata.get("igloo.ontology.unit"), "sensitivity": metadata.get("igloo.ontology.sensitivity")});
+            }
+            value
         })
         .collect()
 }
@@ -396,6 +944,114 @@ impl Write for LimitedWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn demo_semantic_query() {
+        let session = AgentSession::demo_with_ontology().await.unwrap();
+        let request: EntityQueryRequest = serde_json::from_value(json!({"object":"OhlcvCandle", "select":["symbol"], "metrics":["avg_close"], "group_by":["symbol"], "filters":[{"property":"symbol","op":"is_a","value":"SmartContractPlatform"}]})).unwrap();
+        let result = session.query_entity(request).await.unwrap();
+        assert_eq!(result["row_count"], 2);
+    }
+
+    #[tokio::test]
+    async fn grouped_semantics_allow_defaults_subsets_and_deduplication() {
+        let session = AgentSession::demo_with_ontology().await.unwrap();
+        for request in [
+            json!({"object":"OhlcvCandle", "metrics":["avg_close"], "group_by":["symbol"]}),
+            json!({"object":"OhlcvCandle", "select":["symbol"], "metrics":["avg_close"], "group_by":["timestamp", "symbol"]}),
+            json!({"object":"OhlcvCandle", "group_by":["symbol"]}),
+        ] {
+            assert_eq!(
+                session
+                    .query_entity(serde_json::from_value(request).unwrap())
+                    .await
+                    .unwrap()["ok"],
+                true
+            );
+        }
+        let invalid = json!({"object":"OhlcvCandle", "select":["close"], "group_by":["symbol"], "metrics":["avg_close"]});
+        assert_eq!(
+            session
+                .query_entity(serde_json::from_value(invalid).unwrap())
+                .await
+                .unwrap_err()
+                .code,
+            "invalid_request"
+        );
+    }
+
+    #[tokio::test]
+    async fn demo_traversal() {
+        let session = AgentSession::demo_with_ontology().await.unwrap();
+        let request: TraverseRequest =
+            serde_json::from_value(json!({"start_object":"Asset", "hops":["candles"], "limit":2}))
+                .unwrap();
+        let result = session.traverse(request).await.unwrap();
+        assert_eq!(result["row_count"], 2);
+        assert_eq!(result["truncated"], true);
+    }
+
+    #[tokio::test]
+    async fn semantic_requests_reject_unknown_fields_and_excessive_paths() {
+        let session = AgentSession::demo_with_ontology().await.unwrap();
+        let unknown: EntityQueryRequest =
+            serde_json::from_value(json!({"object":"Asset", "select":["missing"]})).unwrap();
+        assert_eq!(
+            session.query_entity(unknown).await.unwrap_err().code,
+            "invalid_request"
+        );
+        let duplicate: EntityQueryRequest =
+            serde_json::from_value(json!({"object":"Asset", "select":["symbol","symbol"]}))
+                .unwrap();
+        assert_eq!(
+            session.query_entity(duplicate).await.unwrap_err().code,
+            "invalid_request"
+        );
+        let path: TraverseRequest = serde_json::from_value(json!({"start_object":"Asset", "hops":["candles", "candles", "candles", "candles", "candles"]})).unwrap();
+        assert_eq!(
+            session.traverse(path).await.unwrap_err().code,
+            "invalid_request"
+        );
+    }
+
+    #[tokio::test]
+    async fn pii_projection_preserves_public_exact_values() {
+        let session = AgentSession::demo().unwrap();
+        session
+            .engine
+            .install_ontology(
+                r#"
+[objects.Event]
+table = "datafusion.public.sample_events"
+primary_key = "id"
+[objects.Event.properties.id]
+column = "id"
+[objects.Event.properties.secret]
+column = "event"
+sensitivity = "pii"
+"#,
+            )
+            .await
+            .unwrap();
+        let result = session
+            .query(
+                QueryRequest {
+                    sql: "SELECT id, secret AS alias FROM ontology.event ORDER BY id".into(),
+                    max_rows: Some(10),
+                    timeout_ms: None,
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["rows"][0]["id"], "1");
+        assert_eq!(result["rows"][0]["alias"], "[REDACTED]");
+        let scalar = session.query(QueryRequest { sql: "SELECT (SELECT concat(secret, '') FROM ontology.event ORDER BY id LIMIT 1) AS derived".into(), max_rows: None, timeout_ms: None }, false).await.unwrap();
+        assert_eq!(scalar["rows"][0]["derived"], "[REDACTED]");
+        let window = session.query(QueryRequest { sql: "SELECT id, first_value(concat(secret, '')) OVER (ORDER BY id) AS derived FROM ontology.event ORDER BY id".into(), max_rows: None, timeout_ms: None }, false).await.unwrap();
+        assert_eq!(window["rows"][0]["id"], "1");
+        assert_eq!(window["rows"][0]["derived"], "[REDACTED]");
+    }
 
     #[tokio::test]
     async fn timeout_includes_waiting_for_query_slot_and_session_recovers() {

@@ -11,6 +11,7 @@ TTL, and generation-fenced fills for immutable reads. Agent queries bypass that 
 | Crate | Responsibility and public boundary |
 | --- | --- |
 | `igloo` | Root facade that preserves the `igloo::*` imports, the `igloo` executable, and the integration suites in `tests/`. |
+| `igloo-ontology` | Validates ontology specifications and provides taxonomy expansion, link resolution, and lineage. |
 | `igloo-core` | SQL planning and execution, configuration, catalog and providers, cache, native CDC, and the read-only agent contract. Owns `DataFusionEngine`, `AgentSession`, and `IglooError`. |
 | `igloo-auth` | Password validation, login rate limits, and hashed HTTP MCP credentials. Owns `LoginLimiter` and `HttpAuth`. |
 | `igloo-wire` | PostgreSQL wire and MCP transports. Owns `server::serve_with_listener`, `mcp::http_router`, and the protocol responses. |
@@ -28,6 +29,7 @@ flowchart LR
   wire --> auth[igloo-auth]
   wire --> core
   auth --> core
+  core --> ontology[igloo-ontology]
   core --> adbc[igloo-adbc]
   core --> iceberg[igloo-iceberg]
 ```
@@ -54,6 +56,10 @@ One `tokio-postgres` connection per configured source serves catalog discovery a
 The provider discovers base tables at startup and skips unsupported column types. It handles the common integer and float widths, booleans, text, byte arrays, dates, and timestamps. Zoned timestamps are represented as UTC instants. UUID and JSON values are exposed as Arrow strings. The `iceberg` listing expects Parquet with `user_id: Int64` and `data: Utf8`.
 
 A PostgreSQL scan reads the projected columns and can push a subset of compatible predicates. DataFusion rechecks every pushed predicate locally, so the remote filter must preserve every match. Translation checks the source text type and encoding and accounts for SQL collation and float semantics. The provider only pushes a scan limit when there are no predicates to recheck. For empty projections such as an unfiltered `COUNT(*)`, it asks PostgreSQL for the row count and represents that count with a zero-column Arrow batch. Other scans fetch and buffer remote rows while DataFusion builds the physical plan.
+
+## Ontology access
+
+An optional ontology maps objects and properties to registered source tables, declares links, metrics and taxonomies, and exposes virtual views through both `ontology.<object>` and `ontology.public.<object>`. The analyzer expands `is_a` predicates into membership expressions. Supported filters may then be pushed to sources and rechecked by DataFusion. Semantic agent queries build logical expressions from structured requests, bypass the cache, and apply the normal read-only and response limits. Field sensitivity metadata drives PII redaction in agent output. Source permissions and server settings control physical SQL and pgwire access.
 
 ## Wire protocol and caching
 

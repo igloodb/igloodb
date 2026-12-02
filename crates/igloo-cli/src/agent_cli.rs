@@ -19,7 +19,7 @@ Usage:
   igloo connectors                           Connector routes and verified coverage
   igloo cdc-check [--source NAME] --publication NAME [--timeout-ms N]
                                             PostgreSQL logical replication probe
-  igloo serve                                PostgreSQL wire server with SCRAM
+  igloo serve [--ontology PATH]              PostgreSQL wire server with SCRAM
   igloo token issue <digest-file> [ttl-seconds]
                                             Issue a hashed MCP access token
   igloo crypto-demo                          Deterministic market analytics demo
@@ -28,6 +28,8 @@ query/explain JSON: {\"sql\":\"SELECT 1\",\"max_rows\":100,\"timeout_ms\":10000}
 schema JSON: {\"catalog\":\"app\",\"after\":null,\"max_tables\":50}
 
 --demo uses an in-memory sample_events(id, event, account_id) table.
+query, explain, schema, mcp, and mcp-http accept --ontology PATH.
+The demo includes Asset and OhlcvCandle ontology objects.
 Configured agent commands read IGLOO_CONFIG / igloo.toml and source environment
 variables. Native PostgreSQL and --demo need no ADBC driver; adbc_sources do.
 No model API key is required. Agent queries bypass cache.
@@ -51,12 +53,20 @@ pub async fn run(command: &str, args: Vec<String>) -> Result<(), AgentError> {
         return run_http(args).await;
     }
     let mut demo = false;
+    let mut ontology = None;
     let mut json_input = false;
     let mut sql = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--demo" if !demo => demo = true,
+            "--ontology" if ontology.is_none() => {
+                ontology = Some(
+                    args.next()
+                        .filter(|value| !value.starts_with("--"))
+                        .ok_or_else(|| invalid("--ontology requires a path."))?,
+                )
+            }
             "--json" if !json_input => json_input = true,
             "--sql" if sql.is_none() => {
                 sql = Some(
@@ -117,13 +127,16 @@ pub async fn run(command: &str, args: Vec<String>) -> Result<(), AgentError> {
         None
     };
     if command == "connectors" {
+        if ontology.is_some() {
+            return Err(invalid("--ontology is unavailable for connectors."));
+        }
         println!("{}", igloo_core::connectors::inventory());
         return Ok(());
     }
     let session = if demo || command == "capabilities" {
-        AgentSession::demo()?
+        AgentSession::demo_with_ontology_path(ontology.as_deref().map(std::path::Path::new)).await?
     } else {
-        AgentSession::configured().await?
+        AgentSession::configured_with_ontology(ontology.map(std::path::PathBuf::from)).await?
     };
     if command == "mcp" {
         return igloo_wire::mcp::serve(session).await;
@@ -131,10 +144,17 @@ pub async fn run(command: &str, args: Vec<String>) -> Result<(), AgentError> {
     let value = match command {
         "query" | "explain" => {
             session
-                .query(query.expect("validated above"), command == "explain")
+                .query(
+                    query.ok_or_else(|| invalid("Missing query request."))?,
+                    command == "explain",
+                )
                 .await?
         }
-        "schema" => session.schema(schema.expect("validated above")).await?,
+        "schema" => {
+            session
+                .schema(schema.ok_or_else(|| invalid("Missing schema request."))?)
+                .await?
+        }
         "capabilities" => session.capabilities(),
         _ => return Err(invalid("Unknown command.")),
     };
@@ -142,11 +162,13 @@ pub async fn run(command: &str, args: Vec<String>) -> Result<(), AgentError> {
     Ok(())
 }
 
+#[cfg(test)]
 const DEFAULT_HTTP_LISTEN: &str = "127.0.0.1:8000";
 
 #[derive(Debug, PartialEq, Eq)]
 struct HttpArgs {
     demo: bool,
+    ontology: Option<std::path::PathBuf>,
     listen: std::net::SocketAddr,
     behind_tls_proxy: bool,
     allowed_hosts: Vec<String>,
@@ -154,6 +176,7 @@ struct HttpArgs {
 
 fn parse_http_args(args: Vec<String>) -> Result<HttpArgs, AgentError> {
     let mut demo = false;
+    let mut ontology = None;
     let mut listen = None;
     let mut behind_tls_proxy = false;
     let mut allowed_hosts = Vec::new();
@@ -161,6 +184,14 @@ fn parse_http_args(args: Vec<String>) -> Result<HttpArgs, AgentError> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--demo" if !demo => demo = true,
+            "--ontology" if ontology.is_none() => {
+                ontology = Some(
+                    args.next()
+                        .filter(|value| !value.starts_with("--"))
+                        .ok_or_else(|| invalid("--ontology requires a path."))?
+                        .into(),
+                )
+            }
             "--listen" if listen.is_none() => {
                 let value = args
                     .next()
@@ -188,8 +219,7 @@ fn parse_http_args(args: Vec<String>) -> Result<HttpArgs, AgentError> {
             _ => return Err(invalid("Unknown or duplicate mcp-http argument.")),
         }
     }
-    let listen =
-        listen.unwrap_or_else(|| DEFAULT_HTTP_LISTEN.parse().expect("static socket address"));
+    let listen = listen.unwrap_or_else(|| std::net::SocketAddr::from(([127, 0, 0, 1], 8000)));
     igloo_wire::mcp::validate_http_bind(listen, behind_tls_proxy)?;
     if !listen.ip().is_loopback() && allowed_hosts.is_empty() {
         return Err(AgentError::new(
@@ -200,6 +230,7 @@ fn parse_http_args(args: Vec<String>) -> Result<HttpArgs, AgentError> {
     }
     Ok(HttpArgs {
         demo,
+        ontology,
         listen,
         behind_tls_proxy,
         allowed_hosts,
@@ -211,9 +242,9 @@ pub async fn run_http(args: Vec<String>) -> Result<(), AgentError> {
     // Resolve credentials before opening any configured source connections.
     let auth = igloo_wire::mcp::HttpAuth::from_environment()?;
     let session = if args.demo {
-        AgentSession::demo()?
+        AgentSession::demo_with_ontology_path(args.ontology.as_deref()).await?
     } else {
-        AgentSession::configured().await?
+        AgentSession::configured_with_ontology(args.ontology).await?
     };
     igloo_wire::mcp::serve_http(
         session,
