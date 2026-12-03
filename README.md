@@ -283,21 +283,10 @@ The single-source keys (`postgres_uri`/`postgres_schemas`, `DATABASE_URL`, `IGLO
 
 ## 🧪 Development
 
-```sh
-cargo test                                            # unit tests (no external services needed)
-cargo fmt --all -- --check                            # formatting (enforced by CI)
-cargo clippy --all-targets --all-features -- -D warnings  # lints (enforced by CI)
-```
-
-To run the full suite, use a disposable PostgreSQL database where tests may create tables and a second database. Seed the fixture before running the tests.
-
-```sh
-export IGLOO_TEST_POSTGRES_URI=postgres://postgres:postgres@localhost:5432/igloo_test
-psql "$IGLOO_TEST_POSTGRES_URI" -v ON_ERROR_STOP=1 -f scripts/seed_test_db.sql
-cargo test --locked
-```
-
-The multi-source suite (`cargo test --test multi_source`) additionally creates a second database on the same server, so the configured user needs `CREATE DATABASE`.
+See the [release verification runbook](docs/RELEASE_VERIFICATION.md) for the Rust
+toolchain and service-free checks, plus a disposable PostgreSQL 15 and ADBC
+setup that exercises the fixture-gated tests. A service-free pass does not
+provide live connector coverage.
 
 ### Filter pushdown to PostgreSQL
 
