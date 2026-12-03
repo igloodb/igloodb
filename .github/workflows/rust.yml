@@ -161,9 +161,11 @@ jobs:
         done
         exit 1
     - name: Seed integration database
-      run: psql 'postgres://postgres:postgres@localhost:5432/igloo_test' -f scripts/seed_test_db.sql
-    - name: Run integration tests
+      run: psql 'postgres://postgres:postgres@localhost:5432/igloo_test' -v ON_ERROR_STOP=1 -f scripts/seed_test_db.sql
+    - name: Run required PostgreSQL and ADBC integration tests
+      shell: bash
       run: |
+        bash scripts/ci-integration-preflight.sh
         cargo test -p igloo-core --lib integration_ --locked -- --nocapture
         cargo test --test postgres_federation --locked -- --nocapture
         cargo test --test catalog --locked -- --nocapture
