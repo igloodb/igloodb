@@ -20,6 +20,7 @@ Usage:
   igloo cdc-check [--source NAME] --publication NAME [--timeout-ms N]
                                             PostgreSQL logical replication probe
   igloo serve [--ontology PATH]              PostgreSQL wire server with SCRAM
+  igloo serve-flight                         Local Arrow Flight SQL and ingestion
   igloo token issue <digest-file> [ttl-seconds]
                                             Issue a hashed MCP access token
   igloo crypto-demo                          Deterministic market analytics demo

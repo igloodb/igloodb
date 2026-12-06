@@ -183,6 +183,31 @@ connection and enable SCRAM channel binding. Without that pair, Igloo accepts
 connections only on a loopback listener. PostgreSQL clients should use
 `sslmode=verify-full` with the CA for the server certificate. [Security model reference](https://github.com/akkio-inc/Igloo/blob/main/SECURITY.md#security-model)
 
+### Arrow Flight SQL
+
+Build with `cargo build`, then start the standalone endpoint with
+`target/debug/igloo serve-flight`. It starts without external sources at
+`127.0.0.1:50051`. The Flight endpoint accepts plaintext gRPC on loopback
+without authentication. Local clients with listener access can query its
+catalog and create or append to managed tables.
+
+Set `IGLOO_FLIGHT_SQL_ADDR` in `igloo serve` to opt into Flight SQL alongside
+authenticated pgwire. Both protocols share the same catalog. Dual protocol
+mode bypasses the pgwire result cache so reads see completed uploads.
+
+Uploads append validated Arrow streams into managed in-memory tables. Limits
+are four concurrent uploads, 64 MiB per upload, and 512 MiB of Arrow data
+across managed tables. The tables last for the lifetime of the process.
+
+```sql
+SELECT time_bucket(INTERVAL '1 minute', ts) AS bucket, AVG(price) AS mean_price
+FROM ticks
+GROUP BY bucket
+ORDER BY bucket;
+```
+
+See the [Polars ADBC client](python/README.md) for connection and usage.
+
 ### Crypto market metrics demo (`igloo crypto-demo`)
 
 A self-contained showcase of the engine on crypto market data — no Postgres or configuration needed. It synthesizes a week of deterministic hourly OHLCV candles for BTC/ETH/SOL (unless the target directory already holds Parquet data) and computes a metric suite through DataFusion: latest close, daily volume, daily VWAP, SMA(24), rolling 24h log-return volatility, and maximum drawdown:

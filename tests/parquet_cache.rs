@@ -73,7 +73,8 @@ async fn persistent_ranges_refresh_and_survive_corruption() {
     let cache = cache.unwrap();
     assert_eq!(query(&engine).await, "first");
     assert!(cache.stats().hits > 0);
-    let misses = cache.stats().misses;
+    drop(engine);
+    drop(cache);
     for entry in std::fs::read_dir(cache_dir.join("igloo-parquet-ranges-v1"))
         .unwrap()
         .flatten()
@@ -85,8 +86,13 @@ async fn persistent_ranges_refresh_and_survive_corruption() {
             std::fs::write(entry.path(), corrupt).unwrap();
         }
     }
+    // A fresh session reads from disk even when a warm query can use Parquet metadata.
+    let (engine, cache) = DataFusionEngine::from_config_with_disk_cache(&config)
+        .await
+        .unwrap();
+    let cache = cache.unwrap();
     assert_eq!(query(&engine).await, "first");
-    assert!(cache.stats().misses > misses);
+    assert!(cache.stats().misses > 0);
     write_parquet(&path, "second");
     assert_eq!(query(&engine).await, "second");
     assert!(cache.stats().disk_bytes <= 1024 * 1024);

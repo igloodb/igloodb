@@ -18,11 +18,10 @@ igloo-wire = { version = "0.1.0", path = "crates/igloo-wire" }
 igloo-cli = { version = "0.1.0", path = "crates/igloo-cli" }
 igloo-auth = { version = "0.1.0", path = "crates/igloo-auth" }
 igloo-iceberg = { version = "0.1.0", path = "crates/igloo-iceberg" }
-# Iceberg 0.11's DataFusion adapter uses DataFusion 54 and Arrow 58. ADBC
-# accepts more than one Arrow major, so keep its lockfile on Arrow 58 as well.
-arrow = "58.4.2"
-arrow-flight = { version = "58.4.2", features = ["flight-sql"] }
-datafusion = "54.2.0"
+# Keep DataFusion, Flight SQL, and the selected ADBC Arrow implementation aligned.
+arrow = "59.3.3"
+arrow-flight = { version = "59.3.3", features = ["flight-sql"] }
+datafusion = "55.3.0"
 iceberg = "0.11.0"
 iceberg-catalog-rest = "0.11.0"
 iceberg-datafusion = "0.11.0"
@@ -43,6 +42,8 @@ postgres-types = { version = "0.2.14", features = ["with-chrono-0_4"] }
 axum = "0.8.9"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 tonic = "0.14.9"
+prost = "0.14"
+tokio-stream = { version = "0.1", features = ["net"] }
 moka = "0.12.16"
 sha2 = "0.11.3"
 getrandom = "0.4.3"
@@ -58,7 +59,6 @@ toml = "1.2.3"
 thiserror = "2.0.21"
 log = "0.4.35"
 env_logger = "0.11.12"
-num_cpus = "1.17.0"
 futures = "0.3.34"
 subtle = "2.6.1"
 rmcp = { version = "3.12.0", default-features = false }
@@ -80,6 +80,9 @@ igloo-cli.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+arrow-flight.workspace = true
+futures.workspace = true
+prost.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
 tokio-postgres-rustls.workspace = true
@@ -94,5 +97,6 @@ pgwire-replication.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio-postgres.workspace = true
+tonic.workspace = true
 uuid.workspace = true
 rmcp = { workspace = true, features = ["client", "transport-streamable-http-client", "transport-streamable-http-client-reqwest"] }
