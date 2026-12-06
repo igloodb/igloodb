@@ -7,4 +7,3 @@ license.workspace = true
 
 [dependencies]
 datafusion.workspace = true
-num_cpus.workspace = true

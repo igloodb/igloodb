@@ -279,7 +279,7 @@ impl AgentSession {
 
     pub fn capabilities(&self) -> Value {
         json!({"ok": true, "contract_version": "1", "engine": "igloo", "version": env!("CARGO_PKG_VERSION"),
-            "demo": self.demo, "ontology_loaded": self.engine.ontology().is_some(), "semantic_tools": ["igloo_ontology_graph", "igloo_query_entity", "igloo_traverse"], "read_only": true, "sql_dialect": "DataFusion 54",
+            "demo": self.demo, "ontology_loaded": self.engine.ontology().is_some(), "semantic_tools": ["igloo_ontology_graph", "igloo_query_entity", "igloo_traverse"], "read_only": true, "sql_dialect": "DataFusion 55",
             "max_rows": MAX_ROWS, "default_max_rows": 100, "max_timeout_ms": MAX_TIMEOUT_MS,
             "default_timeout_ms": DEFAULT_TIMEOUT_MS, "max_response_bytes": MAX_RESPONSE_BYTES,
             "max_sql_bytes": MAX_SQL_BYTES, "cache": "bypass", "int64_encoding": "decimal_string",

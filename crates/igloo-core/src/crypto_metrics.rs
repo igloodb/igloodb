@@ -47,9 +47,8 @@ pub fn crypto_ohlcv_schema() -> SchemaRef {
 
 /// Registers the Parquet files in `dir` as the `crypto_ohlcv` table.
 pub fn register_crypto_table(ctx: &SessionContext, dir: &str) -> Result<()> {
-    let listing_options = ListingOptions::new(Arc::new(ParquetFormat::default()))
-        .with_file_extension(".parquet")
-        .with_target_partitions(num_cpus::get());
+    let listing_options =
+        ListingOptions::new(Arc::new(ParquetFormat::default())).with_file_extension(".parquet");
 
     let table_url = ListingTableUrl::parse(dir)?;
     let config = ListingTableConfig::new(table_url)

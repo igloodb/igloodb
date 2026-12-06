@@ -22,3 +22,10 @@ target/
 #.idea/
 # Claude Code local state (agent worktrees, local settings)
 .claude/
+
+# Python client build and test artifacts
+python/**/__pycache__/
+python/*.egg-info/
+python/.pytest_cache/
+python/build/
+python/dist/

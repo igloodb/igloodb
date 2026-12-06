@@ -16,9 +16,8 @@ pub fn register_legacy_parquet(
         Field::new("data", DataType::Utf8, true),
     ]));
 
-    let listing_options = ListingOptions::new(Arc::new(ParquetFormat::default()))
-        .with_file_extension(".parquet")
-        .with_target_partitions(num_cpus::get());
+    let listing_options =
+        ListingOptions::new(Arc::new(ParquetFormat::default())).with_file_extension(".parquet");
 
     let table_url = ListingTableUrl::parse(parquet_path)?;
 
