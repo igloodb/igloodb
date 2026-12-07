@@ -8,6 +8,9 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # ubuntu-26.04 (GCC 15) defaults to -std=gnu23, which removes ATOMIC_VAR_INIT
+  # still used by mimalloc-rust-sys 1.7.2 (pulled in by dbsp 0.334.3).
+  CFLAGS: -std=gnu17
 
 # Least privilege by default; jobs that need more declare it themselves.
 permissions:
