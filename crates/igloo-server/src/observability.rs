@@ -6,8 +6,8 @@ use axum::extract::State;
 use axum::http::{header, StatusCode};
 use axum::response::IntoResponse;
 use axum::{routing::get, Router};
-use igloo_core::cache_layer::Cache;
-use igloo_core::disk_cache::DiskRangeCache;
+use igloo_query::cache_layer::Cache;
+use igloo_query::disk_cache::DiskRangeCache;
 use tokio::net::TcpListener;
 
 /// Shared metrics state published after the engine and both listeners are ready.

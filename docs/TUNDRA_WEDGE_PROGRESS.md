@@ -14,6 +14,24 @@ The starting checkout is `32e1919104a7038375442158f2a83cdafb69ce69` on branch `w
 
 `tests/pushdown.rs` covers pushdown selectivity, full scans with pushdown disabled, result equivalence, predicate parameter handling, and PostgreSQL value semantics. It requires a disposable PostgreSQL fixture to exercise those checks. The checkout's local fixture was started and the `igloo_test` database returned three seeded `crypto_assets` rows.
 
+### Restoration of interrupted work (2026-12-07)
+
+The original orchestrator instance was killed during milestone 2. Its work was
+rescued over SSH via git bundle as rescue commit `a926c68` ("wip(sol):
+milestone 0-1 complete, milestone 2 in progress") on local branch
+`tundra-wedge`, based on `32e1919`. The local toolchain is rustc/cargo
+1.96.0 (Homebrew, macOS), which satisfies the 1.95 floor; the remote Cloud
+toolchain was 1.100.1. Local verification of the restored tree:
+`cargo check --workspace --locked --exclude tundra-core` passes (2m18s),
+confirming the milestone 0/1 crates are intact. `tundra-core` fails to build
+with two errors in `circuit/engine.rs` (E0107: the `Fold` turbofish is missing
+the output-function generic; E0271: the `aggregate_generic` output must satisfy
+`Val = DynData`), consistent with the circuit being mid-implementation when the
+instance died. `FinanceCircuit` remains a stub and the runnable pipeline gate
+stays open. `terra-m2-circuit` was dispatched to complete the circuit and the
+milestone 2 gate tests; the root manifest, lockfile, `pipeline.rs`, and the
+existing gate tests are off-limits to that task.
+
 ## Dispatch and review gates
 
 | Milestone | Implementation owner | Scope and acceptance | Status |

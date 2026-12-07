@@ -149,9 +149,14 @@ impl TableProvider for HotColdTableProvider {
         if snap.cold.is_empty() {
             return Ok(hot);
         }
-        state
-            .runtime_env()
-            .register_object_store(&self.base, self.store.clone());
+        let runtime_env = state.runtime_env();
+        if runtime_env
+            .object_store_registry
+            .get_store(&self.base)
+            .is_err()
+        {
+            runtime_env.register_object_store(&self.base, self.store.clone());
+        }
         let paths = snap
             .cold
             .iter()

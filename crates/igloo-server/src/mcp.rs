@@ -18,7 +18,7 @@ use serde_json::Value;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 
-use igloo_core::agent::{
+use igloo_query::agent::{
     AgentError, AgentSession, EntityQueryRequest, QueryRequest, SchemaRequest, TraverseRequest,
 };
 
@@ -84,7 +84,7 @@ impl IglooMcp {
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn igloo_connectors(&self) -> CallToolResult {
-        CallToolResult::structured(igloo_core::connectors::inventory())
+        CallToolResult::structured(igloo_query::connectors::inventory())
     }
 
     #[tool(

@@ -382,4 +382,13 @@ mod tests {
         )
         .is_err());
     }
+    #[test]
+    fn rejects_empty_topics() {
+        assert!(KafkaSource::new(ClientConfig::new(), BTreeMap::new()).is_err());
+        assert!(KafkaSource::new(
+            ClientConfig::new(),
+            BTreeMap::from([("".into(), Relation::MarketTicks)])
+        )
+        .is_err());
+    }
 }

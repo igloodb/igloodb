@@ -1,7 +1,7 @@
 //! Durable ingestion and atomic publication of finance views.
 use std::{collections::BTreeMap, num::NonZeroUsize, path::PathBuf};
 
-use arrow::datatypes::SchemaRef;
+use arrow::{datatypes::SchemaRef, record_batch::RecordBatch};
 use igloo_storage::LiveTableSet;
 
 use crate::{
@@ -62,6 +62,7 @@ pub struct TundraPipeline {
     event_watermark: i64,
     ingest_watermark: i64,
     pending: usize,
+    pending_views: Option<BTreeMap<String, Vec<RecordBatch>>>,
     failed: bool,
 }
 
@@ -72,23 +73,26 @@ impl TundraPipeline {
         tables: LiveTableSet,
     ) -> Result<Self, PipelineError> {
         let restored = checkpoint.load_latest().await?;
+        let (offsets, epoch, step, event_watermark, ingest_watermark, snapshot_id, hydration) =
+            match restored {
+                Some(c) => (
+                    c.source_partition_offsets,
+                    c.epoch,
+                    c.dbsp_snapshot_meta.step,
+                    c.dbsp_snapshot_meta.event_watermark,
+                    c.dbsp_snapshot_meta.ingest_watermark,
+                    Some(c.dbsp_snapshot_meta.snapshot_id),
+                    Some(c.window_hydration_state),
+                ),
+                None => (BTreeMap::new(), 0, 0, i64::MIN, i64::MIN, None, None),
+            };
         let mut circuit = FinanceCircuit::open(
             &config.base_ccy,
             &config.dbsp_storage_path,
-            restored
-                .as_ref()
-                .map(|c| c.dbsp_snapshot_meta.snapshot_id.as_str()),
+            snapshot_id.as_deref(),
+            hydration.as_ref(),
+            (event_watermark, ingest_watermark),
         )?;
-        let (offsets, epoch, step, event_watermark, ingest_watermark) = match restored {
-            Some(c) => (
-                c.source_partition_offsets,
-                c.epoch,
-                c.dbsp_snapshot_meta.step,
-                c.dbsp_snapshot_meta.event_watermark,
-                c.dbsp_snapshot_meta.ingest_watermark,
-            ),
-            None => (BTreeMap::new(), 0, 0, i64::MIN, i64::MIN),
-        };
         let views = circuit.advance(None, event_watermark, ingest_watermark)?;
         tables
             .publish(epoch, views)
@@ -104,6 +108,7 @@ impl TundraPipeline {
             event_watermark,
             ingest_watermark,
             pending: 0,
+            pending_views: None,
             failed: false,
         })
     }
@@ -120,6 +125,7 @@ impl TundraPipeline {
 
     pub async fn run(&mut self, source: &mut dyn Source) -> Result<RunStats, PipelineError> {
         self.ensure_live()?;
+        source.set_watermark_floor(self.event_watermark, self.ingest_watermark);
         source.seek(&self.offsets).await?;
         let mut stats = RunStats::default();
         while let Some(event) = source.next().await? {
@@ -138,6 +144,9 @@ impl TundraPipeline {
             }
             if applied && self.pending >= self.config.checkpoint_every_batches.get() {
                 self.checkpoint().await?;
+                // Source acknowledgement happens only after durable checkpointing and
+                // publication; an ack error leaves `self.failed == false` so `run`
+                // can be safely retried from the already-durable offsets.
                 source.acknowledge(&self.offsets).await?;
             }
         }
@@ -206,10 +215,6 @@ impl TundraPipeline {
         if event_watermark < self.event_watermark || ingest_watermark < self.ingest_watermark {
             return Err(PipelineError::Invalid("watermark regressed".into()));
         }
-        let epoch = self
-            .epoch
-            .checked_add(1)
-            .ok_or_else(|| PipelineError::Invalid("epoch overflow".into()))?;
         let step = self
             .step
             .checked_add(1)
@@ -226,13 +231,10 @@ impl TundraPipeline {
         let views = self
             .circuit
             .advance(batch, event_watermark, ingest_watermark)?;
-        self.tables
-            .publish(epoch, views)
-            .map_err(|e| PipelineError::Invalid(e.to_string()))?;
+        self.pending_views = Some(views);
         if let Some((partition, offset)) = next {
             self.offsets.insert(partition, offset);
         }
-        self.epoch = epoch;
         self.step = step;
         self.pending = pending;
         self.event_watermark = event_watermark;
@@ -248,11 +250,18 @@ impl TundraPipeline {
             .checked_add(1)
             .ok_or_else(|| PipelineError::Invalid("epoch overflow".into()))?;
         self.failed = true;
+        if self.pending_views.is_none() {
+            let views = self
+                .circuit
+                .advance(None, self.event_watermark, self.ingest_watermark)?;
+            self.pending_views = Some(views);
+        }
         let snapshot_id = self.circuit.snapshot()?;
+        let window_hydration_state = self.circuit.export_hydration_state()?;
         let checkpoint = Checkpoint {
             epoch,
             source_partition_offsets: self.offsets.clone(),
-            window_hydration_state: BTreeMap::new(),
+            window_hydration_state,
             dbsp_snapshot_meta: DbspSnapshotMeta {
                 snapshot_id,
                 step: self.step,
@@ -261,6 +270,13 @@ impl TundraPipeline {
             },
         };
         self.checkpoint.commit(&checkpoint).await?;
+        let views = self
+            .pending_views
+            .take()
+            .ok_or_else(|| PipelineError::Circuit("missing pending views".into()))?;
+        self.tables
+            .publish(epoch, views)
+            .map_err(|e| PipelineError::Invalid(e.to_string()))?;
         self.epoch = epoch;
         self.pending = 0;
         self.failed = false;

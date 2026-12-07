@@ -17,7 +17,7 @@ TTL, and generation-fenced fills for immutable reads. Agent queries bypass that 
 | `igloo-server` | PostgreSQL wire and MCP transports. Owns `server::serve_with_listener`, `mcp::http_router`, and the protocol responses. |
 | `igloo-adbc` | Standalone PostgreSQL ADBC demo and typed driver or Arrow errors. The preview DataFusion provider is in `igloo-query` under `adbc_source`. |
 | `igloo-storage` | Opens memory, local file, and S3 object stores. Registers the legacy `iceberg` Parquet listing with its original schema. Real Iceberg registration is tracked in the roadmap. |
-| `igloo-cli` | `run() -> igloo_core::errors::Result<()>` dispatches the binary's commands, including the JSON CLI, CDC check, server, and crypto demo. |
+| `igloo-cli` | `run() -> igloo_query::errors::Result<()>` dispatches the binary's commands, including the JSON CLI, CDC check, server, and crypto demo. |
 
 ```mermaid
 flowchart LR
@@ -34,8 +34,7 @@ flowchart LR
   core --> storage[igloo-storage]
 ```
 
-The root manifest centralizes shared versions. Iceberg 0.11 selects the
-DataFusion 54 and Arrow 58 families. The lockfile resolves DataFusion 54.2.0,
+The root manifest centralizes shared versions, pinning DataFusion 54.2.0,
 Arrow 58.4.2, and both ADBC crates at 0.25.0. CI tests Rust 1.95 and checks the
 Arrow and DataFusion majors. [Cargo.toml](../Cargo.toml)
 

@@ -251,7 +251,7 @@ fn decode(data: Bytes) -> Result<Checkpoint, CheckpointError> {
         }
         let mut batches = Vec::new();
         for _ in 0..n {
-            batches.push(decode_ipc(cur.bytes()?)?);
+            batches.extend(decode_ipc(cur.bytes()?)?);
         }
         if windows.insert(name, batches).is_some() {
             return Err(CheckpointError::Invalid("duplicate window".into()));
@@ -267,7 +267,7 @@ fn decode(data: Bytes) -> Result<Checkpoint, CheckpointError> {
         dbsp_snapshot_meta: meta,
     })
 }
-fn decode_ipc(data: Bytes) -> Result<RecordBatch, CheckpointError> {
+fn decode_ipc(data: Bytes) -> Result<Vec<RecordBatch>, CheckpointError> {
     let buffer = if (data.as_ptr() as usize).is_multiple_of(64) {
         Buffer::from(data)
     } else {
@@ -311,16 +311,14 @@ fn decode_ipc(data: Bytes) -> Result<RecordBatch, CheckpointError> {
     for block in footer.dictionaries().iter().flatten() {
         decoder.read_dictionary(block, &slice(block)?)?;
     }
-    let blocks = footer
-        .recordBatches()
-        .ok_or_else(|| CheckpointError::Invalid("missing batch".into()))?;
-    if blocks.len() != 1 {
-        return Err(CheckpointError::Invalid("invalid batch count".into()));
+    let mut decoded = Vec::new();
+    for block in footer.recordBatches().iter().flatten() {
+        let batch = decoder
+            .read_record_batch(block, &slice(block)?)?
+            .ok_or_else(|| CheckpointError::Invalid("missing batch".into()))?;
+        decoded.push(batch);
     }
-    let block = blocks.get(0);
-    decoder
-        .read_record_batch(block, &slice(block)?)?
-        .ok_or_else(|| CheckpointError::Invalid("missing batch".into()))
+    Ok(decoded)
 }
 
 #[cfg(test)]
@@ -346,9 +344,45 @@ mod tests {
         let bytes = Bytes::from(storage).slice(offset..offset + ipc.len());
         let start = bytes.as_ptr() as usize;
         let decoded = decode_ipc(bytes).unwrap();
-        let ptr = decoded.column(0).to_data().buffers()[0].as_ptr() as usize;
+        assert_eq!(decoded.len(), 1);
+        let ptr = decoded[0].column(0).to_data().buffers()[0].as_ptr() as usize;
         assert!(ptr >= start && ptr < start + ipc.len());
-        assert_eq!(decoded, batch);
+        assert_eq!(decoded[0], batch);
+    }
+    #[test]
+    fn decodes_empty_and_multi_batch_ipc() {
+        use arrow::array::{Array, Int64Array};
+        use arrow::datatypes::{DataType, Field, Schema};
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Int64,
+            false,
+        )]));
+        let mut empty_ipc = Vec::new();
+        {
+            let mut writer = FileWriter::try_new(&mut empty_ipc, &schema).unwrap();
+            writer.finish().unwrap();
+        }
+        assert!(decode_ipc(Bytes::from(empty_ipc)).unwrap().is_empty());
+
+        let b1 = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from(vec![1, 2])) as Arc<dyn Array>],
+        )
+        .unwrap();
+        let b2 = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from(vec![3, 4])) as Arc<dyn Array>],
+        )
+        .unwrap();
+        let mut multi_ipc = Vec::new();
+        {
+            let mut writer = FileWriter::try_new(&mut multi_ipc, &schema).unwrap();
+            writer.write(&b1).unwrap();
+            writer.write(&b2).unwrap();
+            writer.finish().unwrap();
+        }
+        assert_eq!(decode_ipc(Bytes::from(multi_ipc)).unwrap(), vec![b1, b2]);
     }
     #[test]
     fn rejects_corrupt_and_unknown_data() {

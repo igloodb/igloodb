@@ -8,7 +8,7 @@ license.workspace = true
 [dependencies]
 arrow.workspace = true
 igloo-storage.workspace = true
-arrow-ipc = "58.4.2"
+arrow-ipc.workspace = true
 bytes.workspace = true
 slatedb = { version = "0.18.1", default-features = false, features = ["aws"] }
 tokio.workspace = true

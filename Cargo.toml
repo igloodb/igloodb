@@ -7,27 +7,25 @@ resolver = "3"
 version = "0.1.0"
 license = "MIT"
 edition = "2021"
-# Apache Iceberg 0.11 requires Rust 1.95. The msrv CI job tests this floor.
+# Workspace MSRV floor; the msrv CI job tests this toolchain version.
 rust-version = "1.95"
 
 [workspace.dependencies]
 igloo-ontology = { version = "0.1.0", path = "crates/igloo-ontology" }
-igloo-core = { package = "igloo-query", version = "0.1.0", path = "crates/igloo-query" }
+igloo-query = { version = "0.1.0", path = "crates/igloo-query" }
 igloo-adbc = { version = "0.1.0", path = "crates/igloo-adbc" }
-igloo-wire = { package = "igloo-server", version = "0.1.0", path = "crates/igloo-server" }
+igloo-server = { version = "0.1.0", path = "crates/igloo-server" }
 igloo-cli = { version = "0.1.0", path = "crates/igloo-cli" }
 igloo-auth = { version = "0.1.0", path = "crates/igloo-auth" }
 igloo-storage = { version = "0.1.0", path = "crates/igloo-storage" }
-# Iceberg 0.11's DataFusion adapter uses DataFusion 54 and Arrow 58. ADBC
-# accepts more than one Arrow major, so keep its lockfile on Arrow 58 as well.
+# Pin Arrow 58.4.2 and DataFusion 54.2.0 together across DataFusion, dbsp,
+# arrow-ipc, and ADBC (which accepts multiple Arrow majors).
 arc-swap = "1.7"
 parquet = { version = "58.4.2", features = ["async", "object_store"] }
 arrow = "58.4.2"
+arrow-ipc = "58.4.2"
 arrow-flight = { version = "58.4.2", features = ["flight-sql"] }
 datafusion = "54.2.0"
-iceberg = "0.11.0"
-iceberg-catalog-rest = "0.11.0"
-iceberg-datafusion = "0.11.0"
 object_store = "0.13.2"
 tempfile = "3.27.0"
 url = "2.5.9"
@@ -76,8 +74,8 @@ description = "An experimental SQL federation engine for developers and AI agent
 license.workspace = true
 
 [dependencies]
-igloo-core.workspace = true
-igloo-wire.workspace = true
+igloo-query.workspace = true
+igloo-server.workspace = true
 igloo-cli.workspace = true
 tokio.workspace = true
 
