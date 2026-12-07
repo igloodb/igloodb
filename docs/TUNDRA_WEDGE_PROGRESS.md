@@ -67,6 +67,13 @@ Each milestone gate includes workspace check, test, strict all-target Clippy, an
 - DBSP 0.334.3 resolves with Arrow schema 58.4.2. The release fails in its own operators when built without its default backend feature. The circuit uses its default backend and the native dynamic aggregate API.
 - The original assignment delivered the source and fixed-point arithmetic foundations and handed off the circuit before completing it. The circuit and Arrow decoder have separate owners. The runnable pipeline gate stays open.
 
+### Runtime / workload split (2026-12-08)
+
+- Refactored `tundra-core` into a general-purpose compute runtime (`Workload`, `WorkloadFactory`, `WorkloadRecovery`, `WorkloadSnapshot`, `TundraPipeline`, `Source`, `KafkaSource`, `SlateCheckpointStore`) with zero financial domain coupling or `dbsp` dependency.
+- Extracted Wedge's financial schemas, fixed-point accounting, DBSP execution groups, and risk rollups out of `igloodb` into the external Wedge app (`~/workspace/catalyst/wedge/engine`, implementing `WorkloadFactory` / `Workload` via `FinanceWorkloadConfig` / `FinanceCircuit`).
+- Added `LiveTableSet::register_into` in `igloo-storage` and `DataFusionEngine::empty` / `register_live_tables` in `igloo-query` so IglooDB registers and serves any workload's published tables over PostgreSQL wire, Flight SQL, and MCP.
+- Verified a second workload (`ws_latency` rolling WebSocket latency by exchange) running directly on `tundra-core` without runtime modifications.
+
 ### Cross-crate integration
 
 - Preserve the existing `igloo` executable and Rust facade. Put live table storage behind a stable DataFusion `TableProvider` so PostgreSQL and Flight SQL consume the same snapshots.

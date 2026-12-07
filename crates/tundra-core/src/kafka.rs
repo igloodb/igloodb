@@ -1,6 +1,6 @@
 //! Kafka wire contract and single-owner Arrow source.
 //!
-//! Each configured topic maps to the exact [`Relation`] Arrow schema. An
+//! Each configured topic maps to a relation name and Arrow schema. An
 //! ordinary record value is a complete Arrow IPC stream containing exactly one
 //! batch. A record whose key is exactly `b"tundra.watermark"` instead carries
 //! exactly 16 bytes: event time and ingest time, in that order, as little-endian
@@ -19,10 +19,10 @@ use std::{
 use crate::{
     checkpoint::SourcePartition,
     pipeline::PipelineError,
-    schema::Relation,
     source::{FeedBatch, Source, SourceEvent},
+    workload::validate_batch_schema,
 };
-use arrow::{buffer::Buffer, record_batch::RecordBatch};
+use arrow::{buffer::Buffer, datatypes::SchemaRef, record_batch::RecordBatch};
 use arrow_ipc::reader::StreamDecoder;
 use async_trait::async_trait;
 use rdkafka::{
@@ -33,21 +33,40 @@ use rdkafka::{
 
 const PROGRESS_KEY: &[u8] = b"tundra.watermark";
 
+/// Expected relation name and Arrow schema for a Kafka topic.
+#[derive(Debug, Clone)]
+pub struct TopicSchema {
+    pub relation: String,
+    pub schema: SchemaRef,
+}
+impl TopicSchema {
+    pub fn new(relation: impl Into<String>, schema: SchemaRef) -> Self {
+        Self {
+            relation: relation.into(),
+            schema,
+        }
+    }
+}
+
 /// A Kafka consumer with explicit, exclusive checkpoint-based partition ownership.
 pub struct KafkaSource {
     consumer: Arc<StreamConsumer>,
-    topics: BTreeMap<String, Relation>,
+    topics: BTreeMap<String, TopicSchema>,
     assigned: BTreeSet<SourcePartition>,
 }
 
 impl KafkaSource {
     pub fn new(
         mut config: ClientConfig,
-        topics: BTreeMap<String, Relation>,
+        topics: BTreeMap<String, TopicSchema>,
     ) -> Result<Self, PipelineError> {
-        if topics.is_empty() || topics.keys().any(|name| name.is_empty()) {
+        if topics.is_empty()
+            || topics
+                .iter()
+                .any(|(topic, binding)| topic.is_empty() || binding.relation.is_empty())
+        {
             return Err(PipelineError::Source(
-                "Kafka topics must be nonempty".into(),
+                "Kafka topics and relation names must be nonempty".into(),
             ));
         }
         config
@@ -66,7 +85,7 @@ impl KafkaSource {
     }
 }
 
-fn decode_batch(relation: Relation, payload: &[u8]) -> Result<RecordBatch, PipelineError> {
+fn decode_batch(topic: &TopicSchema, payload: &[u8]) -> Result<RecordBatch, PipelineError> {
     let mut input = Buffer::from(payload.to_vec());
     let mut decoder = StreamDecoder::new();
     let mut batch = None;
@@ -82,12 +101,12 @@ fn decode_batch(relation: Relation, payload: &[u8]) -> Result<RecordBatch, Pipel
     decoder.finish()?;
     let batch =
         batch.ok_or_else(|| PipelineError::Source("IPC stream contains no batch".into()))?;
-    relation.validate(&batch)?;
+    validate_batch_schema(&topic.schema, &topic.relation, &batch)?;
     Ok(batch)
 }
 
 fn decode_event(
-    relation: Relation,
+    topic: &TopicSchema,
     partition: SourcePartition,
     offset: i64,
     key: Option<&[u8]>,
@@ -119,8 +138,8 @@ fn decode_event(
     Ok(SourceEvent::Batch(FeedBatch {
         partition,
         offset,
-        relation,
-        batch: decode_batch(relation, payload)?,
+        relation: topic.relation.clone(),
+        batch: decode_batch(topic, payload)?,
     }))
 }
 
@@ -217,12 +236,12 @@ impl Source for KafkaSource {
                 "received unassigned Kafka partition".into(),
             ));
         }
-        let relation = *self
+        let topic = self
             .topics
             .get(message.topic())
             .ok_or_else(|| PipelineError::Source("received unconfigured topic".into()))?;
         decode_event(
-            relation,
+            topic,
             partition,
             message.offset(),
             message.key(),
@@ -263,22 +282,42 @@ impl Source for KafkaSource {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::{market_tick_batch, MarketTick};
+    use arrow::{
+        array::{ArrayRef, Int64Array, StringArray},
+        datatypes::{DataType, Field, Schema},
+    };
     use arrow_ipc::writer::StreamWriter;
 
+    fn ticks_topic() -> TopicSchema {
+        TopicSchema::new(
+            "ticks",
+            Arc::new(Schema::new(vec![
+                Field::new("symbol", DataType::Utf8, false),
+                Field::new("ts", DataType::Int64, false),
+            ])),
+        )
+    }
+
+    fn other_topic() -> TopicSchema {
+        TopicSchema::new(
+            "other",
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Utf8, false),
+                Field::new("qty", DataType::Int64, false),
+            ])),
+        )
+    }
+
     fn stream(batches: usize) -> Vec<u8> {
-        let batch = market_tick_batch(&[MarketTick {
-            symbol: "ABC".into(),
-            bid: 100,
-            ask: 102,
-            mid: 101,
-            event_ts: 10,
-            ingest_ts: 11,
-        }])
-        .unwrap();
+        let schema = ticks_topic().schema;
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(StringArray::from(vec!["ABC"])),
+            Arc::new(Int64Array::from(vec![10])),
+        ];
+        let batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
         let mut bytes = Vec::new();
         {
-            let mut writer = StreamWriter::try_new(&mut bytes, &batch.schema()).unwrap();
+            let mut writer = StreamWriter::try_new(&mut bytes, &schema).unwrap();
             for _ in 0..batches {
                 writer.write(&batch).unwrap();
             }
@@ -295,29 +334,24 @@ mod tests {
 
     #[test]
     fn ipc_batch_and_schema_validation() {
+        let ticks = ticks_topic();
+        let other = other_topic();
         let bytes = stream(1);
-        let batch = decode_batch(Relation::MarketTicks, &bytes).unwrap();
-        assert_eq!(batch.schema(), Relation::MarketTicks.schema());
+        let batch = decode_batch(&ticks, &bytes).unwrap();
+        assert_eq!(batch.schema(), ticks.schema);
         assert_eq!(batch.num_rows(), 1);
-        assert!(decode_batch(Relation::Fills, &bytes).is_err());
-        assert!(decode_batch(Relation::MarketTicks, &stream(0)).is_err());
-        assert!(decode_batch(Relation::MarketTicks, &stream(2)).is_err());
-        assert!(decode_batch(Relation::MarketTicks, &bytes[..bytes.len() - 2]).is_err());
+        assert!(decode_batch(&other, &bytes).is_err());
+        assert!(decode_batch(&ticks, &stream(0)).is_err());
+        assert!(decode_batch(&ticks, &stream(2)).is_err());
+        assert!(decode_batch(&ticks, &bytes[..bytes.len() - 2]).is_err());
     }
     #[test]
     fn progress_and_reserved_key() {
+        let ticks = ticks_topic();
         let mut frame = Vec::new();
         frame.extend_from_slice(&(-42i64).to_le_bytes());
         frame.extend_from_slice(&123i64.to_le_bytes());
-        match decode_event(
-            Relation::MarketTicks,
-            partition(),
-            7,
-            Some(PROGRESS_KEY),
-            Some(&frame),
-        )
-        .unwrap()
-        {
+        match decode_event(&ticks, partition(), 7, Some(PROGRESS_KEY), Some(&frame)).unwrap() {
             SourceEvent::Progress {
                 partition: p,
                 offset,
@@ -330,32 +364,20 @@ mod tests {
             _ => panic!("expected progress"),
         }
         assert!(decode_event(
-            Relation::MarketTicks,
+            &ticks,
             partition(),
             7,
             Some(PROGRESS_KEY),
             Some(&frame[..15])
         )
         .is_err());
-        assert!(decode_event(
-            Relation::MarketTicks,
-            partition(),
-            7,
-            Some(PROGRESS_KEY),
-            None
-        )
-        .is_err());
-        assert!(decode_event(
-            Relation::MarketTicks,
-            partition(),
-            7,
-            Some(PROGRESS_KEY),
-            Some(&stream(1))
-        )
-        .is_err());
+        assert!(decode_event(&ticks, partition(), 7, Some(PROGRESS_KEY), None).is_err());
+        assert!(
+            decode_event(&ticks, partition(), 7, Some(PROGRESS_KEY), Some(&stream(1))).is_err()
+        );
         assert!(matches!(
             decode_event(
-                Relation::MarketTicks,
+                &ticks,
                 partition(),
                 7,
                 Some(b"tundra.watermark.extra"),
@@ -387,7 +409,12 @@ mod tests {
         assert!(KafkaSource::new(ClientConfig::new(), BTreeMap::new()).is_err());
         assert!(KafkaSource::new(
             ClientConfig::new(),
-            BTreeMap::from([("".into(), Relation::MarketTicks)])
+            BTreeMap::from([("".into(), ticks_topic())])
+        )
+        .is_err());
+        assert!(KafkaSource::new(
+            ClientConfig::new(),
+            BTreeMap::from([("ticks".into(), TopicSchema::new("", ticks_topic().schema))])
         )
         .is_err());
     }

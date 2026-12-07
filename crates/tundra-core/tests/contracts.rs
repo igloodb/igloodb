@@ -1,44 +1,57 @@
+use arrow::{
+    array::{ArrayRef, Int64Array, StringArray},
+    datatypes::{DataType, Field, Schema, SchemaRef},
+    record_batch::RecordBatch,
+};
 use slatedb::object_store::{memory::InMemory, path::Path};
 use std::{collections::BTreeMap, sync::Arc};
 use tundra_core::{
-    checkpoint::{Checkpoint, DbspSnapshotMeta, SlateCheckpointStore, SourcePartition},
-    schema::{fill_event_batch, market_tick_batch, FillEvent, MarketTick, Relation},
+    checkpoint::{Checkpoint, SlateCheckpointStore, SourcePartition, StateSnapshotMeta},
+    workload::validate_batch_schema,
 };
-#[test]
-fn schemas_and_validation() {
-    let row = MarketTick {
-        symbol: "X".into(),
-        bid: 1,
-        ask: 2,
-        mid: 1,
-        event_ts: 1,
-        ingest_ts: 2,
-    };
-    let batch = market_tick_batch(std::slice::from_ref(&row)).unwrap();
-    Relation::MarketTicks.validate(&batch).unwrap();
-    assert!(Relation::Fills.validate(&batch).is_err());
-    let mut too_big = row;
-    too_big.bid = 10_i128.pow(38);
-    assert!(market_tick_batch(&[too_big]).is_err());
-    let mut fill = FillEvent {
-        trade_id: "t".into(),
-        book_id: "b".into(),
-        symbol: "s".into(),
-        side: 1,
-        qty: 1,
-        price: 1,
-        ccy: "USD".into(),
-        event_ts: 0,
-        ingest_ts: 0,
-        weight: 1,
-    };
-    assert!(fill_event_batch(std::slice::from_ref(&fill)).is_ok());
-    fill.side = 0;
-    assert!(fill_event_batch(std::slice::from_ref(&fill)).is_err());
-    fill.side = 1;
-    fill.weight = 0;
-    assert!(fill_event_batch(&[fill]).is_err());
+
+fn sample_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("key", DataType::Utf8, false),
+        Field::new("value", DataType::Int64, false),
+    ]))
 }
+
+fn sample_batch(key: &str, value: i64) -> RecordBatch {
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(StringArray::from(vec![key])),
+        Arc::new(Int64Array::from(vec![value])),
+    ];
+    RecordBatch::try_new(sample_schema(), columns).unwrap()
+}
+
+#[test]
+fn generic_schema_and_nullability_validation() {
+    let schema = sample_schema();
+    let batch = sample_batch("x", 42);
+    validate_batch_schema(&schema, "events", &batch).unwrap();
+
+    let other_schema = Arc::new(Schema::new(vec![Field::new(
+        "only",
+        DataType::Int64,
+        false,
+    )]));
+    assert!(validate_batch_schema(&other_schema, "events", &batch).is_err());
+
+    let nullable_batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Utf8, true),
+            Field::new("value", DataType::Int64, false),
+        ])),
+        vec![
+            Arc::new(StringArray::from(vec![Some("x")])) as ArrayRef,
+            Arc::new(Int64Array::from(vec![42])) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    assert!(validate_batch_schema(&schema, "events", &nullable_batch).is_err());
+}
+
 #[tokio::test]
 async fn checkpoint_roundtrip_and_monotonicity() {
     let store = Arc::new(InMemory::new());
@@ -50,20 +63,12 @@ async fn checkpoint_roundtrip_and_monotonicity() {
         topic: "t".into(),
         partition: 0,
     };
-    let batch = market_tick_batch(&[MarketTick {
-        symbol: "X".into(),
-        bid: 1,
-        ask: 2,
-        mid: 1,
-        event_ts: 1,
-        ingest_ts: 2,
-    }])
-    .unwrap();
+    let batch = sample_batch("X", 100);
     let mut c = Checkpoint {
         epoch: 1,
         source_partition_offsets: BTreeMap::from([(p.clone(), 5)]),
-        window_hydration_state: BTreeMap::from([("quotes".into(), vec![batch.clone()])]),
-        dbsp_snapshot_meta: DbspSnapshotMeta {
+        workload_state: BTreeMap::from([("window".into(), vec![batch.clone()])]),
+        state_snapshot_meta: StateSnapshotMeta {
             snapshot_id: "s".into(),
             step: 1,
             event_watermark: 2,
@@ -73,11 +78,7 @@ async fn checkpoint_roundtrip_and_monotonicity() {
     db.commit(&c).await.unwrap();
     db.commit(&c).await.unwrap();
     assert_eq!(
-        db.load_latest()
-            .await
-            .unwrap()
-            .unwrap()
-            .window_hydration_state["quotes"][0],
+        db.load_latest().await.unwrap().unwrap().workload_state["window"][0],
         batch
     );
     c.epoch = 2;
@@ -106,24 +107,13 @@ fn file_checkpoint_survives_process_kill() {
                 epoch: 7,
                 source_partition_offsets: BTreeMap::from([(
                     SourcePartition {
-                        topic: "trades".into(),
+                        topic: "events".into(),
                         partition: 0,
                     },
                     12,
                 )]),
-                window_hydration_state: BTreeMap::from([(
-                    "quotes".into(),
-                    vec![market_tick_batch(&[MarketTick {
-                        symbol: "A".into(),
-                        bid: 123,
-                        ask: 456,
-                        mid: 234,
-                        event_ts: 10,
-                        ingest_ts: 11,
-                    }])
-                    .unwrap()],
-                )]),
-                dbsp_snapshot_meta: DbspSnapshotMeta {
+                workload_state: BTreeMap::from([("window".into(), vec![sample_batch("A", 123)])]),
+                state_snapshot_meta: StateSnapshotMeta {
                     snapshot_id: "snap".into(),
                     step: 7,
                     event_watermark: 10,
@@ -162,26 +152,18 @@ fn file_checkpoint_survives_process_kill() {
         let c = db.load_latest().await.unwrap().unwrap();
         assert_eq!(c.epoch, 7);
         assert_eq!(
-            c.dbsp_snapshot_meta,
-            DbspSnapshotMeta {
+            c.state_snapshot_meta,
+            StateSnapshotMeta {
                 snapshot_id: "snap".into(),
                 step: 7,
                 event_watermark: 10,
                 ingest_watermark: 11
             }
         );
-        let expected = market_tick_batch(&[MarketTick {
-            symbol: "A".into(),
-            bid: 123,
-            ask: 456,
-            mid: 234,
-            event_ts: 10,
-            ingest_ts: 11,
-        }])
-        .unwrap();
-        assert_eq!(c.window_hydration_state["quotes"], vec![expected]);
+        let expected = sample_batch("A", 123);
+        assert_eq!(c.workload_state["window"], vec![expected]);
         let offset = c.source_partition_offsets[&SourcePartition {
-            topic: "trades".into(),
+            topic: "events".into(),
             partition: 0,
         }];
         let replayed: Vec<_> = (0..15).filter(|i| *i >= offset).collect();

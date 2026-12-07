@@ -18,6 +18,7 @@ igloo-server = { version = "0.1.0", path = "crates/igloo-server" }
 igloo-cli = { version = "0.1.0", path = "crates/igloo-cli" }
 igloo-auth = { version = "0.1.0", path = "crates/igloo-auth" }
 igloo-storage = { version = "0.1.0", path = "crates/igloo-storage" }
+tundra-core = { version = "0.1.0", path = "crates/tundra-core" }
 # Pin Arrow 58.4.2 and DataFusion 54.2.0 together across DataFusion, dbsp,
 # arrow-ipc, and ADBC (which accepts multiple Arrow majors).
 arc-swap = "1.7"

@@ -19,7 +19,7 @@ pub struct SourcePartition {
     pub partition: i32,
 }
 #[derive(Debug, Clone, Eq, PartialEq)]
-pub struct DbspSnapshotMeta {
+pub struct StateSnapshotMeta {
     pub snapshot_id: String,
     pub step: u64,
     pub event_watermark: i64,
@@ -29,8 +29,8 @@ pub struct DbspSnapshotMeta {
 pub struct Checkpoint {
     pub epoch: u64,
     pub source_partition_offsets: BTreeMap<SourcePartition, i64>,
-    pub window_hydration_state: BTreeMap<String, Vec<RecordBatch>>,
-    pub dbsp_snapshot_meta: DbspSnapshotMeta,
+    pub workload_state: BTreeMap<String, Vec<RecordBatch>>,
+    pub state_snapshot_meta: StateSnapshotMeta,
 }
 #[derive(Debug, thiserror::Error)]
 pub enum CheckpointError {
@@ -152,13 +152,13 @@ fn encode(c: &Checkpoint) -> Result<Vec<u8>, CheckpointError> {
         out.extend_from_slice(&p.partition.to_le_bytes());
         out.extend_from_slice(&o.to_le_bytes());
     }
-    let m = &c.dbsp_snapshot_meta;
+    let m = &c.state_snapshot_meta;
     put_bytes(&mut out, m.snapshot_id.as_bytes());
     put_u64(&mut out, m.step);
     out.extend_from_slice(&m.event_watermark.to_le_bytes());
     out.extend_from_slice(&m.ingest_watermark.to_le_bytes());
-    put_u64(&mut out, c.window_hydration_state.len() as u64);
-    for (name, batches) in &c.window_hydration_state {
+    put_u64(&mut out, c.workload_state.len() as u64);
+    for (name, batches) in &c.workload_state {
         put_bytes(&mut out, name.as_bytes());
         put_u64(&mut out, batches.len() as u64);
         for batch in batches {
@@ -232,7 +232,7 @@ fn decode(data: Bytes) -> Result<Checkpoint, CheckpointError> {
             return Err(CheckpointError::Invalid("invalid offsets".into()));
         }
     }
-    let meta = DbspSnapshotMeta {
+    let meta = StateSnapshotMeta {
         snapshot_id: cur.string()?,
         step: cur.u64()?,
         event_watermark: cur.i64()?,
@@ -263,8 +263,8 @@ fn decode(data: Bytes) -> Result<Checkpoint, CheckpointError> {
     Ok(Checkpoint {
         epoch,
         source_partition_offsets: offsets,
-        window_hydration_state: windows,
-        dbsp_snapshot_meta: meta,
+        workload_state: windows,
+        state_snapshot_meta: meta,
     })
 }
 fn decode_ipc(data: Bytes) -> Result<Vec<RecordBatch>, CheckpointError> {

@@ -101,8 +101,7 @@ async fn scan_across_flush_and_filter() {
 async fn live_epochs_replace_and_validate() {
     let set = LiveTableSet::try_new(BTreeMap::from([("events".into(), schema())])).unwrap();
     let ctx = SessionContext::new();
-    ctx.register_table("events", set.table("events").unwrap())
-        .unwrap();
+    set.register_into(&ctx).unwrap();
     assert!(ids(&ctx, "select id from events").await.is_empty());
     set.publish(1, BTreeMap::from([("events".into(), vec![batch(vec![1])])]))
         .unwrap();
