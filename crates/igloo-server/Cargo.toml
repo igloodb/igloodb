@@ -1,5 +1,5 @@
 [package]
-name = "igloo-wire"
+name = "igloo-server"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

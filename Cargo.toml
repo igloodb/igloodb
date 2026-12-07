@@ -12,14 +12,16 @@ rust-version = "1.95"
 
 [workspace.dependencies]
 igloo-ontology = { version = "0.1.0", path = "crates/igloo-ontology" }
-igloo-core = { version = "0.1.0", path = "crates/igloo-core" }
+igloo-core = { package = "igloo-query", version = "0.1.0", path = "crates/igloo-query" }
 igloo-adbc = { version = "0.1.0", path = "crates/igloo-adbc" }
-igloo-wire = { version = "0.1.0", path = "crates/igloo-wire" }
+igloo-wire = { package = "igloo-server", version = "0.1.0", path = "crates/igloo-server" }
 igloo-cli = { version = "0.1.0", path = "crates/igloo-cli" }
 igloo-auth = { version = "0.1.0", path = "crates/igloo-auth" }
-igloo-iceberg = { version = "0.1.0", path = "crates/igloo-iceberg" }
+igloo-storage = { version = "0.1.0", path = "crates/igloo-storage" }
 # Iceberg 0.11's DataFusion adapter uses DataFusion 54 and Arrow 58. ADBC
 # accepts more than one Arrow major, so keep its lockfile on Arrow 58 as well.
+arc-swap = "1.7"
+parquet = { version = "58.4.2", features = ["async", "object_store"] }
 arrow = "58.4.2"
 arrow-flight = { version = "58.4.2", features = ["flight-sql"] }
 datafusion = "54.2.0"

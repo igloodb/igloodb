@@ -34,7 +34,7 @@ use crate::errors::{IglooError, Result};
 use crate::postgres_table::PostgresTable;
 
 /// Name of the Parquet-backed table in the default catalog.
-const ICEBERG_TABLE: &str = igloo_iceberg::LEGACY_TABLE;
+const ICEBERG_TABLE: &str = igloo_storage::LEGACY_TABLE;
 /// The legacy table name the demo binary and pre-F1.3 integration tests
 /// query. When a `my_pg_table` is discovered it is additionally registered
 /// under this alias for backward compatibility.
@@ -353,7 +353,7 @@ impl DataFusionEngine {
 
     /// Registers the Parquet files backing the Iceberg table as `iceberg`.
     fn register_iceberg_table(ctx: &SessionContext, parquet_path: &str) -> Result<()> {
-        igloo_iceberg::register_legacy_parquet(ctx, parquet_path)?;
+        igloo_storage::register_legacy_parquet(ctx, parquet_path)?;
         Ok(())
     }
 

@@ -166,7 +166,7 @@ jobs:
       shell: bash
       run: |
         bash scripts/ci-integration-preflight.sh
-        cargo test -p igloo-core --lib integration_ --locked -- --nocapture
+        cargo test -p igloo-query --lib integration_ --locked -- --nocapture
         cargo test --test postgres_federation --locked -- --nocapture
         cargo test --test catalog --locked -- --nocapture
         cargo test --test pushdown --locked -- --nocapture
