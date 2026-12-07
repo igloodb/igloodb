@@ -34,10 +34,9 @@ flowchart LR
   core --> storage[igloo-storage]
 ```
 
-The root manifest centralizes shared versions. Iceberg 0.11 selects the
-DataFusion 54 and Arrow 58 families. The lockfile resolves DataFusion 54.2.0,
-Arrow 58.4.2, and both ADBC crates at 0.25.0. CI tests Rust 1.95 and checks the
-Arrow and DataFusion majors. [Cargo.toml](../Cargo.toml)
+The root manifest centralizes shared versions. The lockfile resolves DataFusion
+55.3.0, Arrow and Arrow Flight 59.3.3, and both ADBC crates at 0.25.0. CI tests
+Rust 1.95 and checks the Arrow and DataFusion majors. [Cargo.toml](../Cargo.toml)
 
 ## Query path
 

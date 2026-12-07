@@ -24,7 +24,6 @@ sha2.workspace = true
 tempfile.workspace = true
 url.workspace = true
 bytes.workspace = true
-num_cpus.workspace = true
 pgwire-replication.workspace = true
 serde.workspace = true
 serde_json.workspace = true
