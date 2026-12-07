@@ -5,15 +5,15 @@ pub mod cdc_cli;
 use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::prelude::{SessionConfig, SessionContext};
 
-use igloo_core::cache_layer::Cache;
-use igloo_core::cdc_sync::CdcListener;
-use igloo_core::config::Config;
-use igloo_core::datafusion_engine::DataFusionEngine;
-use igloo_core::errors::{IglooError, Result};
-use igloo_core::{adbc_postgres, config};
-use igloo_wire::flight_sql::IglooFlightServer;
-use igloo_wire::observability::Observability;
-use igloo_wire::server::{self, PgWireSecurity};
+use igloo_query::cache_layer::Cache;
+use igloo_query::cdc_sync::CdcListener;
+use igloo_query::config::Config;
+use igloo_query::datafusion_engine::DataFusionEngine;
+use igloo_query::errors::{IglooError, Result};
+use igloo_query::{adbc_postgres, config};
+use igloo_server::flight_sql::IglooFlightServer;
+use igloo_server::observability::Observability;
+use igloo_server::server::{self, PgWireSecurity};
 use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
@@ -94,9 +94,9 @@ pub async fn run() -> Result<()> {
     if std::env::args().nth(1).as_deref() == Some("crypto-demo") {
         let dir = std::env::var("IGLOO_CRYPTO_PARQUET_PATH")
             .unwrap_or_else(|_| "./crypto_ohlcv_data".to_string());
-        return igloo_core::crypto_metrics::run_crypto_demo_with_ontology(
+        return igloo_query::crypto_metrics::run_crypto_demo_with_ontology(
             &dir,
-            igloo_core::agent::DEMO_ONTOLOGY,
+            igloo_query::agent::DEMO_ONTOLOGY,
         )
         .await;
     }
@@ -112,13 +112,13 @@ pub async fn run() -> Result<()> {
         return serve(config).await;
     }
 
-    let primary = config.primary_source().ok_or_else(|| igloo_core::errors::IglooError::Config(
+    let primary = config.primary_source().ok_or_else(|| igloo_query::errors::IglooError::Config(
         "the legacy demo needs a native PostgreSQL source; use query, schema, mcp or serve for other connectors".into()))?;
     let cdc_path = config.cdc_path.as_deref().ok_or_else(|| {
-        igloo_core::errors::IglooError::Config("the legacy demo needs cdc_path".into())
+        igloo_query::errors::IglooError::Config("the legacy demo needs cdc_path".into())
     })?;
     if config.parquet_path.is_none() {
-        return Err(igloo_core::errors::IglooError::Config(
+        return Err(igloo_query::errors::IglooError::Config(
             "the legacy demo needs parquet_path".into(),
         ));
     }

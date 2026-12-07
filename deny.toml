@@ -16,6 +16,13 @@ ignore = [
     # Revisit when the upstream graph migrates.
     # https://github.com/chronotope/chrono/issues/1768
     "RUSTSEC-2026-0543",
+    # object_store 0.13.2 (pinned by DataFusion 54.2.0) constrains quick-xml to
+    # ^0.39.0, so 0.41.0+ is not reachable until DataFusion/object_store upgrades.
+    # Only used to parse responses from configured object stores.
+    # https://github.com/tafia/quick-xml/issues/969
+    "RUSTSEC-2026-0194",
+    # https://github.com/tafia/quick-xml/issues/970
+    "RUSTSEC-2026-0195",
 ]
 
 [licenses]

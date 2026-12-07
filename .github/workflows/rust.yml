@@ -8,6 +8,9 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # ubuntu-26.04 (GCC 15) defaults to -std=gnu23, which removes ATOMIC_VAR_INIT
+  # still used by mimalloc-rust-sys 1.7.2 (pulled in by dbsp 0.334.3).
+  CFLAGS: -std=gnu17
 
 # Least privilege by default; jobs that need more declare it themselves.
 permissions:
@@ -40,8 +43,8 @@ jobs:
         cargo metadata --locked --format-version 1 | jq -e '
           [.packages[] | select(.name == "parquet" or (.name | test("^arrow($|-)"))) | .version] as $arrow
           | [.packages[] | select(.name | test("^datafusion($|-)")) | .version] as $datafusion
-          | ($arrow | length > 0) and ($arrow | all(startswith("59.")))
-            and ($datafusion | length > 0) and ($datafusion | all(startswith("55.")))
+          | ($arrow | length > 0) and ($arrow | all(startswith("58.")))
+            and ($datafusion | length > 0) and ($datafusion | all(startswith("54.")))
         '
     - name: Run Clippy
       run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
@@ -174,7 +177,7 @@ jobs:
       shell: bash
       run: |
         bash scripts/ci-integration-preflight.sh
-        cargo test -p igloo-core --lib integration_ --locked -- --nocapture
+        cargo test -p igloo-query --lib integration_ --locked -- --nocapture
         cargo test --test postgres_federation --locked -- --nocapture
         cargo test --test catalog --locked -- --nocapture
         cargo test --test pushdown --locked -- --nocapture

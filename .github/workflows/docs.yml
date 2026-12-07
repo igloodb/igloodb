@@ -10,6 +10,11 @@ on:
 permissions:
   contents: read
 
+env:
+  # ubuntu-26.04 (GCC 15) defaults to -std=gnu23, which removes ATOMIC_VAR_INIT
+  # still used by mimalloc-rust-sys 1.7.2 (pulled in by dbsp 0.334.3).
+  CFLAGS: -std=gnu17
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true

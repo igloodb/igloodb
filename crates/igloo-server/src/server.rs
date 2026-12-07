@@ -43,9 +43,9 @@ use pgwire::tokio::process_socket;
 use postgres_types::{FromSql, FromSqlOwned};
 use tokio::net::TcpListener;
 
-use igloo_core::cache_layer::{Cache, CacheLookup};
-use igloo_core::datafusion_engine::{DataFusionEngine, QueryDescription, ReadQuery};
-use igloo_core::errors::Result;
+use igloo_query::cache_layer::{Cache, CacheLookup};
+use igloo_query::datafusion_engine::{DataFusionEngine, QueryDescription, ReadQuery};
+use igloo_query::errors::Result;
 
 use crate::security::SecureStartup;
 pub use crate::security::{PgWireSecurity, TlsIdentity};
@@ -943,7 +943,7 @@ mod tests {
         BooleanArray, Date32Array, Float64Array, Int64Array, StringArray, TimestampNanosecondArray,
     };
     use datafusion::arrow::datatypes::{Field, Schema as ArrowSchema};
-    use igloo_core::cache_layer::normalize_query;
+    use igloo_query::cache_layer::normalize_query;
     use pgwire::api::results::FieldFormat;
 
     fn field_infos(batch: &RecordBatch) -> Arc<Vec<FieldInfo>> {

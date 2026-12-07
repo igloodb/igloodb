@@ -7,14 +7,14 @@ Igloo is an experimental, single-node SQL federation engine in Rust. Start with
 ## Source map
 
 - `crates/igloo-cli/src/` contains command dispatch and the JSON and CDC CLIs.
-- `crates/igloo-core/src/` contains DataFusion execution, the read-only agent
+- `crates/igloo-query/src/` contains DataFusion execution, the read-only agent
   contract, source configuration, native PostgreSQL and preview ADBC providers,
   filter pushdown, caching, and CDC. Keep candidate driver availability distinct
   from verified integrations.
-- `crates/igloo-wire/src/` contains the PostgreSQL wire server and MCP transports.
+- `crates/igloo-server/src/` contains the PostgreSQL wire server and MCP transports.
   The MCP HTTP bearer credential code is in `crates/igloo-auth/src/lib.rs`.
 - `crates/igloo-adbc/src/` contains the standalone ADBC demo.
-  `crates/igloo-iceberg/src/` contains legacy Parquet registration.
+  `crates/igloo-storage/src/` contains legacy Parquet registration and object store setup.
 - The root `src/lib.rs` preserves public imports and `src/main.rs` launches the
   binary. The integration suites live under `tests/`.
 

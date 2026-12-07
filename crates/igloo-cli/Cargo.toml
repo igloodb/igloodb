@@ -7,8 +7,8 @@ license.workspace = true
 
 [dependencies]
 igloo-auth.workspace = true
-igloo-core.workspace = true
-igloo-wire.workspace = true
+igloo-query.workspace = true
+igloo-server.workspace = true
 datafusion.workspace = true
 env_logger.workspace = true
 log.workspace = true

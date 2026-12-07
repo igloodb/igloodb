@@ -57,7 +57,7 @@ pub fn validate_password(password: &str) -> Result<(), AuthError> {
     Ok(())
 }
 
-use igloo_core::agent::AgentError;
+use igloo_query::agent::AgentError;
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;

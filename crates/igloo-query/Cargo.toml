@@ -1,5 +1,5 @@
 [package]
-name = "igloo-core"
+name = "igloo-query"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -7,7 +7,7 @@ license.workspace = true
 
 [dependencies]
 igloo-adbc.workspace = true
-igloo-iceberg.workspace = true
+igloo-storage.workspace = true
 igloo-ontology.workspace = true
 rmcp = { workspace = true, features = ["server"] }
 adbc_core.workspace = true

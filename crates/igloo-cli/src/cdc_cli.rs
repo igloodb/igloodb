@@ -9,9 +9,9 @@ use serde_json::{json, Value};
 use tokio::task::JoinHandle;
 use tokio_postgres::NoTls;
 
-use igloo_core::agent::{AgentError, MAX_TIMEOUT_MS};
-use igloo_core::config::Config;
-use igloo_core::postgres_cdc::{PgCdcConfig, PgCdcSource};
+use igloo_query::agent::{AgentError, MAX_TIMEOUT_MS};
+use igloo_query::config::Config;
+use igloo_query::postgres_cdc::{PgCdcConfig, PgCdcSource};
 
 struct ProbeArgs {
     source: Option<String>,

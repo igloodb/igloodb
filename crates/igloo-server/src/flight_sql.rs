@@ -35,7 +35,7 @@ pub struct IglooFlightServer {
 
 impl IglooFlightServer {
     pub fn new(ctx: SessionContext) -> Self {
-        igloo_core::time_series::register(&ctx);
+        igloo_query::time_series::register(&ctx);
         Self {
             ctx,
             hot_tables: Arc::default(),

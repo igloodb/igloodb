@@ -9,7 +9,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::Sink;
 use igloo_auth::{validate_password, LoginAttempt, LoginLimiter};
-use igloo_core::errors::{IglooError, Result};
+use igloo_query::errors::{IglooError, Result};
 use pgwire::api::auth::sasl::scram::{gen_salted_password, ScramAuth, SCRAM_ITERATIONS};
 use pgwire::api::auth::sasl::SASLAuthStartupHandler;
 use pgwire::api::auth::{

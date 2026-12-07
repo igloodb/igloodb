@@ -12,18 +12,18 @@ TTL, and generation-fenced fills for immutable reads. Agent queries bypass that 
 | --- | --- |
 | `igloo` | Root facade that preserves the `igloo::*` imports, the `igloo` executable, and the integration suites in `tests/`. |
 | `igloo-ontology` | Validates ontology specifications and provides taxonomy expansion, link resolution, and lineage. |
-| `igloo-core` | SQL planning and execution, configuration, catalog and providers, cache, native CDC, and the read-only agent contract. Owns `DataFusionEngine`, `AgentSession`, and `IglooError`. |
+| `igloo-query` | SQL planning and execution, configuration, catalog and providers, cache, native CDC, and the read-only agent contract. Owns `DataFusionEngine`, `AgentSession`, and `IglooError`. |
 | `igloo-auth` | Password validation, login rate limits, and hashed HTTP MCP credentials. Owns `LoginLimiter` and `HttpAuth`. |
-| `igloo-wire` | PostgreSQL wire and MCP transports. Owns `server::serve_with_listener`, `mcp::http_router`, and the protocol responses. |
-| `igloo-adbc` | Standalone PostgreSQL ADBC demo and typed driver or Arrow errors. The preview DataFusion provider is in `igloo-core::adbc_source`. |
-| `igloo-iceberg` | Registers the legacy `iceberg` Parquet listing with its original schema. Real Iceberg registration is tracked in the roadmap. |
-| `igloo-cli` | `run() -> igloo_core::errors::Result<()>` dispatches the binary's commands, including the JSON CLI, CDC check, server, and crypto demo. |
+| `igloo-server` | PostgreSQL wire and MCP transports. Owns `server::serve_with_listener`, `mcp::http_router`, and the protocol responses. |
+| `igloo-adbc` | Standalone PostgreSQL ADBC demo and typed driver or Arrow errors. The preview DataFusion provider is in `igloo-query` under `adbc_source`. |
+| `igloo-storage` | Opens memory, local file, and S3 object stores. Registers the legacy `iceberg` Parquet listing with its original schema. Real Iceberg registration is tracked in the roadmap. |
+| `igloo-cli` | `run() -> igloo_query::errors::Result<()>` dispatches the binary's commands, including the JSON CLI, CDC check, server, and crypto demo. |
 
 ```mermaid
 flowchart LR
   igloo --> cli[igloo-cli]
-  igloo --> wire[igloo-wire]
-  igloo --> core[igloo-core]
+  igloo --> wire[igloo-server]
+  igloo --> core[igloo-query]
   cli --> wire
   cli --> core
   wire --> auth[igloo-auth]
@@ -31,24 +31,24 @@ flowchart LR
   auth --> core
   core --> ontology[igloo-ontology]
   core --> adbc[igloo-adbc]
-  core --> iceberg[igloo-iceberg]
+  core --> storage[igloo-storage]
 ```
 
-The root manifest centralizes shared versions. The lockfile resolves DataFusion
-55.3.0, Arrow and Arrow Flight 59.3.3, and both ADBC crates at 0.25.0. CI tests
-Rust 1.95 and checks the Arrow and DataFusion majors. [Cargo.toml](../Cargo.toml)
+The root manifest centralizes shared versions, pinning DataFusion 54.2.0,
+Arrow 58.4.2, and both ADBC crates at 0.25.0. CI tests Rust 1.95 and checks the
+Arrow and DataFusion majors. [Cargo.toml](../Cargo.toml)
 
 ## Query path
 
 | Component | Responsibility |
 | --- | --- |
 | [CLI](../crates/igloo-cli/src/lib.rs) | Selects the pgwire service, the original join demo, or the standalone crypto metrics demo. |
-| [`config.rs`](../crates/igloo-core/src/config.rs) | Loads TOML and environment overrides, validates settings, and redacts source URIs in diagnostics. |
-| [`datafusion_engine.rs`](../crates/igloo-core/src/datafusion_engine.rs) | Starts the DataFusion session, registers providers and catalogs, and plans and executes SQL. |
-| [`catalog.rs`](../crates/igloo-core/src/catalog.rs) | Discovers PostgreSQL tables and translates supported columns into Arrow fields. |
-| [`postgres_table.rs`](../crates/igloo-core/src/postgres_table.rs) and [`pushdown.rs`](../crates/igloo-core/src/pushdown.rs) | Build remote scans, translate compatible predicates, and decode PostgreSQL rows. |
-| [pgwire server](../crates/igloo-wire/src/server.rs) | Handles simple and extended pgwire queries, describes result schemas and parameters, and encodes Arrow results. |
-| [`cache_layer.rs`](../crates/igloo-core/src/cache_layer.rs) and [`cdc_sync.rs`](../crates/igloo-core/src/cdc_sync.rs) | Reuse eligible Arrow results and invalidate entries when new change-event files arrive. |
+| [`config.rs`](../crates/igloo-query/src/config.rs) | Loads TOML and environment overrides, validates settings, and redacts source URIs in diagnostics. |
+| [`datafusion_engine.rs`](../crates/igloo-query/src/datafusion_engine.rs) | Starts the DataFusion session, registers providers and catalogs, and plans and executes SQL. |
+| [`catalog.rs`](../crates/igloo-query/src/catalog.rs) | Discovers PostgreSQL tables and translates supported columns into Arrow fields. |
+| [`postgres_table.rs`](../crates/igloo-query/src/postgres_table.rs) and [`pushdown.rs`](../crates/igloo-query/src/pushdown.rs) | Build remote scans, translate compatible predicates, and decode PostgreSQL rows. |
+| [pgwire server](../crates/igloo-server/src/server.rs) | Handles simple and extended pgwire queries, describes result schemas and parameters, and encodes Arrow results. |
+| [`cache_layer.rs`](../crates/igloo-query/src/cache_layer.rs) and [`cdc_sync.rs`](../crates/igloo-query/src/cdc_sync.rs) | Reuse eligible Arrow results and invalidate entries when new change-event files arrive. |
 
 One `tokio-postgres` connection per configured source serves catalog discovery and scans. Each source becomes a DataFusion catalog whose tables are addressable as `<source>.<schema>.<table>`. DataFusion also registers unqualified aliases in the default catalog. Source order and schema order break collisions deterministically. The default catalog reserves `iceberg` for a Parquet listing and `pg_table` for the legacy `my_pg_table` alias when that upstream table is present.
 
@@ -70,7 +70,7 @@ The CDC poller validates new local JSON event files on Tokio's blocking pool. An
 
 ## Demos and verification
 
-[`crypto_metrics.rs`](../crates/igloo-core/src/crypto_metrics.rs) produces deterministic OHLCV sample files and computes metrics using DataFusion. The original join demo reads configured PostgreSQL and Parquet data, then calls [ADBC demo](../crates/igloo-adbc/src/adbc_postgres.rs) to run a separate ADBC query with the PostgreSQL shared driver.
+[`crypto_metrics.rs`](../crates/igloo-query/src/crypto_metrics.rs) produces deterministic OHLCV sample files and computes metrics using DataFusion. The original join demo reads configured PostgreSQL and Parquet data, then calls [ADBC demo](../crates/igloo-adbc/src/adbc_postgres.rs) to run a separate ADBC query with the PostgreSQL shared driver.
 
 [`tests/`](https://github.com/igloodb/igloodb/tree/main/tests) covers catalog discovery, multiple PostgreSQL sources, federation, filter comparisons with and without pushdown, and pgwire client behavior. The [Rust workflow](https://github.com/igloodb/igloodb/blob/main/.github/workflows/rust.yml) checks the declared minimum Rust version, runs lint and documentation checks, and exercises live PostgreSQL. The [README](https://github.com/igloodb/igloodb/blob/main/README.md#-development) gives the local test commands.
 

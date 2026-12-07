@@ -1,5 +1,5 @@
 [package]
-name = "igloo-wire"
+name = "igloo-server"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,7 +11,7 @@ arrow-flight.workspace = true
 getrandom.workspace = true
 ring.workspace = true
 rustls.workspace = true
-igloo-core.workspace = true
+igloo-query.workspace = true
 igloo-auth.workspace = true
 async-trait.workspace = true
 axum.workspace = true

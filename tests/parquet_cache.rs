@@ -6,7 +6,7 @@ use datafusion::arrow::{
     record_batch::RecordBatch,
 };
 use datafusion::parquet::arrow::ArrowWriter;
-use igloo_core::{
+use igloo_query::{
     config::{Config, ParquetCacheConfig},
     datafusion_engine::DataFusionEngine,
 };
@@ -100,7 +100,7 @@ async fn persistent_ranges_refresh_and_survive_corruption() {
 
 #[tokio::test]
 async fn conditional_ranges_and_small_budget() {
-    use igloo_core::disk_cache::DiskRangeCache;
+    use igloo_query::disk_cache::DiskRangeCache;
     use object_store::{path::Path, GetOptions, ObjectStore, ObjectStoreExt};
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("data");

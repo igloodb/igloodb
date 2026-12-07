@@ -1,0 +1,26 @@
+[package]
+name = "tundra-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+arrow.workspace = true
+igloo-storage.workspace = true
+arrow-ipc.workspace = true
+bytes.workspace = true
+slatedb = { version = "0.18.1", default-features = false, features = ["aws"] }
+tokio.workspace = true
+thiserror.workspace = true
+url.workspace = true
+async-trait.workspace = true
+dbsp = "=0.334.3"
+rdkafka = { version = "0.40", optional = true }
+
+[dev-dependencies]
+datafusion.workspace = true
+tempfile.workspace = true
+
+[features]
+kafka = ["dep:rdkafka"]
