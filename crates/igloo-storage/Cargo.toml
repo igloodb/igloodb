@@ -12,7 +12,6 @@ async-trait.workspace = true
 tokio.workspace = true
 uuid.workspace = true
 datafusion.workspace = true
-num_cpus.workspace = true
 object_store = { workspace = true, features = ["aws"] }
 url.workspace = true
 

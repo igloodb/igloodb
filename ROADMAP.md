@@ -137,8 +137,10 @@ speedup promises in this roadmap.
 
 ### F1.2 Arrow Flight SQL endpoint
 
-An outbound Flight SQL driver and an inbound Flight SQL server are different
-features. An inbound endpoint remains planned.
+The loopback Flight SQL server streams Arrow results and accepts bulk uploads
+into managed MemTables. The Polars ADBC client exercises both paths. In dual
+protocol mode, Flight SQL and authenticated pgwire share a catalog, and pgwire
+bypasses its result cache so it sees uploads.
 
 - [ ] An ADBC/Flight SQL client receives Arrow results matching pgwire for the same
   query, including errors, NULLs and parameter behavior.

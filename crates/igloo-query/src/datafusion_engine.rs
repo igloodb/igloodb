@@ -348,7 +348,9 @@ impl DataFusionEngine {
                 runtime.register_object_store(&url, cache);
             }
         }
-        Ok(SessionContext::new_with_config_rt(config, runtime))
+        let ctx = SessionContext::new_with_config_rt(config, runtime);
+        crate::time_series::register(&ctx);
+        Ok(ctx)
     }
 
     /// Registers the Parquet files backing the Iceberg table as `iceberg`.

@@ -78,6 +78,26 @@ pub async fn serve_with_security(
     listener: TcpListener,
     security: PgWireSecurity,
 ) -> Result<()> {
+    serve_bound(engine, cache, listener, security, true).await
+}
+
+/// Serve authenticated pgwire with fresh reads while Flight uploads change the catalog.
+pub async fn serve_live_catalog(
+    engine: Arc<DataFusionEngine>,
+    cache: Arc<Cache>,
+    listener: TcpListener,
+    security: PgWireSecurity,
+) -> Result<()> {
+    serve_bound(engine, cache, listener, security, false).await
+}
+
+async fn serve_bound(
+    engine: Arc<DataFusionEngine>,
+    cache: Arc<Cache>,
+    listener: TcpListener,
+    security: PgWireSecurity,
+    cache_queries: bool,
+) -> Result<()> {
     let address = listener.local_addr()?;
     security.validate_listener(address)?;
     let tls = security.tls_acceptor();
@@ -95,6 +115,7 @@ pub async fn serve_with_security(
             handler: Arc::new(IglooQueryHandler {
                 engine: engine.clone(),
                 cache: cache.clone(),
+                cache_queries,
                 startup: Arc::new(startup),
             }),
         };
@@ -110,6 +131,7 @@ pub async fn serve_with_security(
 struct IglooQueryHandler {
     engine: Arc<DataFusionEngine>,
     cache: Arc<Cache>,
+    cache_queries: bool,
     startup: Arc<SecureStartup>,
 }
 
@@ -130,7 +152,10 @@ impl IglooQueryHandler {
         params: Vec<ScalarValue>,
         format: &Format,
     ) -> PgWireResult<Response> {
-        let miss = match query.cache_key.filter(|_| params.is_empty()) {
+        let miss = match query
+            .cache_key
+            .filter(|_| self.cache_queries && params.is_empty())
+        {
             Some(key) => match self.cache.lookup(key) {
                 CacheLookup::Hit(batches) => {
                     log::debug!("pgwire cache hit");

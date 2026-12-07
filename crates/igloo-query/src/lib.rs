@@ -14,3 +14,4 @@ mod ontology_rewrite;
 pub mod postgres_cdc;
 pub mod postgres_table;
 pub mod pushdown;
+pub mod time_series;

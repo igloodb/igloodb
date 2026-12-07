@@ -55,6 +55,14 @@ jobs:
       run: cargo build --verbose --locked
     - name: Run tests
       run: cargo test --workspace --verbose --locked
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+    - name: Test the Python Flight SQL client
+      run: |
+        test -x target/debug/igloo
+        python -m pip install './python[test]'
+        python -m pytest -q python/tests
 
   msrv:
     # Iceberg 0.11 raised the floor to Rust 1.95. Cargo metadata reads the

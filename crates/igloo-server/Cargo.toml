@@ -6,6 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+arrow.workspace = true
+arrow-flight.workspace = true
 getrandom.workspace = true
 ring.workspace = true
 rustls.workspace = true
@@ -21,6 +23,10 @@ pgwire.workspace = true
 postgres-types.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+prost.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
+uuid.workspace = true
 rmcp = { workspace = true, features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
 
 [dev-dependencies]

@@ -3,6 +3,7 @@
 pub mod agent_cli;
 pub mod cdc_cli;
 use datafusion::arrow::util::pretty::pretty_format_batches;
+use datafusion::prelude::{SessionConfig, SessionContext};
 
 use igloo_query::cache_layer::Cache;
 use igloo_query::cdc_sync::CdcListener;
@@ -10,10 +11,16 @@ use igloo_query::config::Config;
 use igloo_query::datafusion_engine::DataFusionEngine;
 use igloo_query::errors::{IglooError, Result};
 use igloo_query::{adbc_postgres, config};
+use igloo_server::flight_sql::IglooFlightServer;
 use igloo_server::observability::Observability;
 use igloo_server::server::{self, PgWireSecurity};
 use std::io::Write;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
+use tokio::net::TcpListener;
+
+const DEFAULT_FLIGHT_ADDR: SocketAddr =
+    SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 50051));
 
 pub async fn run() -> Result<()> {
     // Logs go to stderr. Defaults to `info` but respects RUST_LOG if set.
@@ -31,6 +38,12 @@ pub async fn run() -> Result<()> {
         }
         if command == "token" {
             return issue_token(&args[1..]);
+        }
+        if command == "serve-flight" && args.len() == 1 {
+            let ctx =
+                SessionContext::new_with_config(SessionConfig::new().with_information_schema(true));
+            let addr = configured_flight_addr()?.unwrap_or(DEFAULT_FLIGHT_ADDR);
+            return serve_flight(ctx, addr).await;
         }
         if matches!(
             command.as_str(),
@@ -176,6 +189,7 @@ fn issue_token(args: &[String]) -> Result<()> {
 /// Runs the pgwire server until killed, with the query cache kept fresh
 /// by a background CDC polling task.
 async fn serve(config: config::Config) -> Result<()> {
+    let flight_addr = configured_flight_addr()?;
     let listen_addr = match config.require_listen_addr() {
         Ok(addr) => addr.to_string(),
         Err(e) => {
@@ -210,10 +224,51 @@ async fn serve(config: config::Config) -> Result<()> {
         });
 
         observability.mark_ready(cache.clone(), disk_cache);
-        server::serve_with_security(Arc::new(engine), cache, listener, security).await
+        match flight_addr {
+            Some(addr) => {
+                let flight_context = engine.ctx.clone();
+                tokio::try_join!(
+                    server::serve_live_catalog(Arc::new(engine), cache, listener, security),
+                    serve_flight(flight_context, addr)
+                )?;
+                Ok(())
+            }
+            None => server::serve_with_security(Arc::new(engine), cache, listener, security).await,
+        }
     };
     tokio::try_join!(http, pgwire)?;
     Ok(())
+}
+
+fn configured_flight_addr() -> Result<Option<SocketAddr>> {
+    let addr = match std::env::var("IGLOO_FLIGHT_SQL_ADDR") {
+        Ok(addr) => addr,
+        Err(std::env::VarError::NotPresent) => return Ok(None),
+        Err(error) => {
+            return Err(IglooError::Config(format!(
+                "invalid IGLOO_FLIGHT_SQL_ADDR: {error}"
+            )));
+        }
+    };
+    let addr: SocketAddr = addr.parse().map_err(|error| {
+        IglooError::Config(format!("invalid IGLOO_FLIGHT_SQL_ADDR {addr:?}: {error}"))
+    })?;
+    if !addr.ip().to_canonical().is_loopback() {
+        return Err(IglooError::Config(
+            "Flight SQL requires a loopback address".into(),
+        ));
+    }
+    Ok(Some(addr))
+}
+
+async fn serve_flight(ctx: SessionContext, addr: SocketAddr) -> Result<()> {
+    let listener = TcpListener::bind(addr).await?;
+    let address = listener.local_addr()?;
+    log::info!("Igloo Flight SQL server listening on {address}");
+    IglooFlightServer::new(ctx)
+        .serve_with_listener(listener)
+        .await
+        .map_err(|error| std::io::Error::other(error).into())
 }
 
 /// Stop the background poller even if the serve future is cancelled.
