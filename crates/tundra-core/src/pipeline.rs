@@ -1,14 +1,13 @@
-//! Durable ingestion and atomic publication of finance views.
-use std::{collections::BTreeMap, num::NonZeroUsize, path::PathBuf};
+//! Durable ingestion and atomic publication for stateful streaming workloads.
+use std::{collections::BTreeMap, num::NonZeroUsize};
 
-use arrow::{datatypes::SchemaRef, record_batch::RecordBatch};
+use arrow::record_batch::RecordBatch;
 use igloo_storage::LiveTableSet;
 
 use crate::{
-    checkpoint::{Checkpoint, DbspSnapshotMeta, SlateCheckpointStore, SourcePartition},
-    circuit::FinanceCircuit,
-    schema::Relation,
+    checkpoint::{Checkpoint, SlateCheckpointStore, SourcePartition, StateSnapshotMeta},
     source::{Source, SourceEvent},
+    workload::{Workload, WorkloadFactory, WorkloadRecovery},
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -21,27 +20,21 @@ pub enum PipelineError {
     Source(String),
     #[error("invalid input: {0}")]
     Invalid(String),
-    #[error("finance: {0}")]
-    Finance(#[from] crate::finance::FinanceError),
-    #[error("circuit: {0}")]
-    Circuit(String),
+    #[error("workload: {0}")]
+    Workload(String),
 }
 
+#[derive(Debug, Clone, Copy)]
 pub struct PipelineConfig {
-    pub base_ccy: String,
     pub checkpoint_every_batches: NonZeroUsize,
-    pub dbsp_storage_path: PathBuf,
 }
 
-pub fn view_schemas() -> BTreeMap<String, SchemaRef> {
-    [
-        Relation::LivePositions,
-        Relation::BookPnlRollup,
-        Relation::LimitBreaches,
-    ]
-    .into_iter()
-    .map(|r| (r.name().to_owned(), r.schema()))
-    .collect()
+impl PipelineConfig {
+    pub fn new(checkpoint_every_batches: NonZeroUsize) -> Self {
+        Self {
+            checkpoint_every_batches,
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -51,11 +44,11 @@ pub struct RunStats {
     pub duplicate_batches: u64,
 }
 
-pub struct TundraPipeline {
+pub struct TundraPipeline<W: Workload> {
     config: PipelineConfig,
     checkpoint: SlateCheckpointStore,
     tables: LiveTableSet,
-    circuit: FinanceCircuit,
+    workload: W,
     offsets: BTreeMap<SourcePartition, i64>,
     epoch: u64,
     step: u64,
@@ -66,34 +59,47 @@ pub struct TundraPipeline {
     failed: bool,
 }
 
-impl TundraPipeline {
-    pub async fn open(
+impl<W: Workload> TundraPipeline<W> {
+    /// Opens a pipeline using an existing [`LiveTableSet`] (for example one
+    /// already registered with IglooDB for SQL/Flight/MCP serving).
+    pub async fn open<F: WorkloadFactory<Workload = W>>(
         config: PipelineConfig,
         checkpoint: SlateCheckpointStore,
+        factory: &F,
         tables: LiveTableSet,
     ) -> Result<Self, PipelineError> {
         let restored = checkpoint.load_latest().await?;
-        let (offsets, epoch, step, event_watermark, ingest_watermark, snapshot_id, hydration) =
+        let (offsets, epoch, step, event_watermark, ingest_watermark, snapshot_id, state) =
             match restored {
                 Some(c) => (
                     c.source_partition_offsets,
                     c.epoch,
-                    c.dbsp_snapshot_meta.step,
-                    c.dbsp_snapshot_meta.event_watermark,
-                    c.dbsp_snapshot_meta.ingest_watermark,
-                    Some(c.dbsp_snapshot_meta.snapshot_id),
-                    Some(c.window_hydration_state),
+                    c.state_snapshot_meta.step,
+                    c.state_snapshot_meta.event_watermark,
+                    c.state_snapshot_meta.ingest_watermark,
+                    Some(c.state_snapshot_meta.snapshot_id),
+                    Some(c.workload_state),
                 ),
                 None => (BTreeMap::new(), 0, 0, i64::MIN, i64::MIN, None, None),
             };
-        let mut circuit = FinanceCircuit::open(
-            &config.base_ccy,
-            &config.dbsp_storage_path,
-            snapshot_id.as_deref(),
-            hydration.as_ref(),
-            (event_watermark, ingest_watermark),
-        )?;
-        let views = circuit.advance(None, event_watermark, ingest_watermark)?;
+        let recovery = snapshot_id
+            .as_deref()
+            .zip(state.as_ref())
+            .map(|(snapshot_id, state)| WorkloadRecovery {
+                snapshot_id,
+                state,
+                epoch,
+                step,
+                event_watermark,
+                ingest_watermark,
+            });
+        let mut workload = factory.open(recovery)?;
+        if workload.output_schemas() != tables.schemas() {
+            return Err(PipelineError::Invalid(
+                "live table schemas do not match workload output schemas".into(),
+            ));
+        }
+        let views = workload.advance(None, event_watermark, ingest_watermark)?;
         tables
             .publish(epoch, views)
             .map_err(|e| PipelineError::Invalid(e.to_string()))?;
@@ -101,7 +107,7 @@ impl TundraPipeline {
             config,
             checkpoint,
             tables,
-            circuit,
+            workload,
             offsets,
             epoch,
             step,
@@ -113,9 +119,37 @@ impl TundraPipeline {
         })
     }
 
+    /// Opens a pipeline and allocates a fresh [`LiveTableSet`] from the
+    /// workload's declared output schemas.
+    pub async fn open_tables<F: WorkloadFactory<Workload = W>>(
+        config: PipelineConfig,
+        checkpoint: SlateCheckpointStore,
+        factory: &F,
+    ) -> Result<Self, PipelineError> {
+        let tables = LiveTableSet::try_new(factory.output_schemas())
+            .map_err(|e| PipelineError::Invalid(e.to_string()))?;
+        Self::open(config, checkpoint, factory, tables).await
+    }
+
+    pub fn tables(&self) -> &LiveTableSet {
+        &self.tables
+    }
+
+    pub fn workload(&self) -> &W {
+        &self.workload
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn watermarks(&self) -> (i64, i64) {
+        (self.event_watermark, self.ingest_watermark)
+    }
+
     fn ensure_live(&self) -> Result<(), PipelineError> {
         if self.failed {
-            Err(PipelineError::Circuit(
+            Err(PipelineError::Workload(
                 "pipeline is stopped after a failed mutation; reopen from checkpoint".into(),
             ))
         } else {
@@ -208,7 +242,7 @@ impl TundraPipeline {
                 ..
             } => (*event_ts, *ingest_ts),
             SourceEvent::Batch(b) => {
-                b.relation.validate(&b.batch)?;
+                self.workload.validate_input(&b.relation, &b.batch)?;
                 (self.event_watermark, self.ingest_watermark)
             }
         };
@@ -229,7 +263,7 @@ impl TundraPipeline {
         };
         self.failed = true;
         let views = self
-            .circuit
+            .workload
             .advance(batch, event_watermark, ingest_watermark)?;
         self.pending_views = Some(views);
         if let Some((partition, offset)) = next {
@@ -252,18 +286,17 @@ impl TundraPipeline {
         self.failed = true;
         if self.pending_views.is_none() {
             let views = self
-                .circuit
+                .workload
                 .advance(None, self.event_watermark, self.ingest_watermark)?;
             self.pending_views = Some(views);
         }
-        let snapshot_id = self.circuit.snapshot()?;
-        let window_hydration_state = self.circuit.export_hydration_state()?;
+        let snapshot = self.workload.snapshot()?;
         let checkpoint = Checkpoint {
             epoch,
             source_partition_offsets: self.offsets.clone(),
-            window_hydration_state,
-            dbsp_snapshot_meta: DbspSnapshotMeta {
-                snapshot_id,
+            workload_state: snapshot.state,
+            state_snapshot_meta: StateSnapshotMeta {
+                snapshot_id: snapshot.snapshot_id,
                 step: self.step,
                 event_watermark: self.event_watermark,
                 ingest_watermark: self.ingest_watermark,
@@ -273,7 +306,7 @@ impl TundraPipeline {
         let views = self
             .pending_views
             .take()
-            .ok_or_else(|| PipelineError::Circuit("missing pending views".into()))?;
+            .ok_or_else(|| PipelineError::Workload("missing pending views".into()))?;
         self.tables
             .publish(epoch, views)
             .map_err(|e| PipelineError::Invalid(e.to_string()))?;

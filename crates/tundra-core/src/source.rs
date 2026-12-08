@@ -6,14 +6,29 @@ use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
 use tokio::sync::mpsc::Receiver;
 
-use crate::{checkpoint::SourcePartition, pipeline::PipelineError, schema::Relation};
+use crate::{checkpoint::SourcePartition, pipeline::PipelineError};
 
 #[derive(Debug, Clone)]
 pub struct FeedBatch {
     pub partition: SourcePartition,
     pub offset: i64,
-    pub relation: Relation,
+    pub relation: String,
     pub batch: RecordBatch,
+}
+impl FeedBatch {
+    pub fn new(
+        partition: SourcePartition,
+        offset: i64,
+        relation: impl Into<String>,
+        batch: RecordBatch,
+    ) -> Self {
+        Self {
+            partition,
+            offset,
+            relation: relation.into(),
+            batch,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

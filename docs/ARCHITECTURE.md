@@ -16,7 +16,8 @@ TTL, and generation-fenced fills for immutable reads. Agent queries bypass that 
 | `igloo-auth` | Password validation, login rate limits, and hashed HTTP MCP credentials. Owns `LoginLimiter` and `HttpAuth`. |
 | `igloo-server` | PostgreSQL wire and MCP transports. Owns `server::serve_with_listener`, `mcp::http_router`, and the protocol responses. |
 | `igloo-adbc` | Standalone PostgreSQL ADBC demo and typed driver or Arrow errors. The preview DataFusion provider is in `igloo-query` under `adbc_source`. |
-| `igloo-storage` | Opens memory, local file, and S3 object stores. Registers the legacy `iceberg` Parquet listing with its original schema. Real Iceberg registration is tracked in the roadmap. |
+| `igloo-storage` | Opens memory, local file, and S3 object stores, and provides `HotColdTableProvider` and `LiveTableSet` (`register_into`) for epoch-atomic Arrow snapshots. |
+| `tundra-core` | General-purpose streaming compute runtime (`TundraPipeline`, `Workload`, `WorkloadFactory`, `Source`, `KafkaSource`, `SlateCheckpointStore`). Runs stateful workloads, manages watermarks and checkpoints, recovers source offsets, and publishes Arrow batches. |
 | `igloo-cli` | `run() -> igloo_query::errors::Result<()>` dispatches the binary's commands, including the JSON CLI, CDC check, server, and crypto demo. |
 
 ```mermaid
@@ -32,6 +33,7 @@ flowchart LR
   core --> ontology[igloo-ontology]
   core --> adbc[igloo-adbc]
   core --> storage[igloo-storage]
+  tundra[tundra-core] --> storage
 ```
 
 The root manifest centralizes shared versions, pinning DataFusion 54.2.0,

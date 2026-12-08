@@ -328,6 +328,19 @@ impl DataFusionEngine {
         Ok(Self { ctx })
     }
 
+    /// Creates an empty engine configured with `information_schema` and time-series UDFs.
+    pub fn empty() -> Result<Self> {
+        Ok(Self {
+            ctx: Self::new_context()?,
+        })
+    }
+
+    /// Registers every live table in `tables` into this engine's `SessionContext`.
+    pub fn register_live_tables(&self, tables: &igloo_storage::LiveTableSet) -> Result<()> {
+        tables.register_into(&self.ctx)?;
+        Ok(())
+    }
+
     fn new_context() -> Result<SessionContext> {
         Self::new_context_with_cache(None)
     }

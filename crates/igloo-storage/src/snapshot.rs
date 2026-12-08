@@ -206,6 +206,18 @@ impl LiveTableSet {
             update: Arc::new(Mutex::new(())),
         })
     }
+    pub fn schemas(&self) -> &BTreeMap<String, SchemaRef> {
+        &self.schemas
+    }
+    pub fn register_into(&self, ctx: &datafusion::prelude::SessionContext) -> Result<()> {
+        for name in self.schemas.keys() {
+            let table = self
+                .table(name)
+                .ok_or_else(|| error(format!("missing live table `{name}`")))?;
+            ctx.register_table(name.as_str(), table)?;
+        }
+        Ok(())
+    }
     pub fn table(&self, name: &str) -> Option<Arc<dyn TableProvider>> {
         self.schemas.get(name).map(|schema| {
             Arc::new(LiveTable {

@@ -15,7 +15,6 @@ tokio.workspace = true
 thiserror.workspace = true
 url.workspace = true
 async-trait.workspace = true
-dbsp = "=0.334.3"
 rdkafka = { version = "0.40", optional = true }
 
 [dev-dependencies]
