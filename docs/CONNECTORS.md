@@ -47,17 +47,18 @@ flowchart LR
 
 All working routes register DataFusion table providers, so joins, agent query
 policy, schema discovery and result encoding share one execution path. Native
-PostgreSQL keeps its tested pushdown implementation. Generic ADBC conservatively
-leaves filters and joins in DataFusion rather than guessing database-specific
-SQL semantics. ADBC projection is translated into quoted SELECT column names.
+PostgreSQL keeps its tested pushdown implementation. The ADBC provider translates
+projections and column `IS NULL` / `IS NOT NULL` predicates into quoted SQL.
+DataFusion rechecks pushed predicates and evaluates the remaining filters and joins.
 
 ## Coverage and acceptance levels
 
 | Route | Implementation in this preview | Verification |
 | --- | --- | --- |
 | Native PostgreSQL | Existing catalogs, introspection and selective pushdown | PostgreSQL integration suites |
-| ADBC SQLite | Generic C-ABI adapter, metadata discovery and Arrow streaming | SQLite ADBC 1.7.0 on Linux x86_64 |
-| ADBC PostgreSQL | Same generic adapter | PostgreSQL ADBC 1.7.0 against PostgreSQL 15; joined to the native connector |
+| ADBC SQLite | Generic C-ABI adapter, metadata discovery and Arrow streaming | SQLite ADBC 1.13.0 on Linux x86_64 |
+| ADBC PostgreSQL | Same generic adapter | PostgreSQL ADBC 1.13.0 against PostgreSQL 15, joined to the native connector |
+| ADBC DuckDB | Same generic adapter, with a read-only database connection | DuckDB ADBC 2.0.1 on Linux x86_64, local table discovery and a NULL-filtered scan |
 | Named local Parquet | Inferred schemas, multiple named tables and joins | Custom customer/order schema joined to SQLite |
 | Other compatible ADBC drivers | Adapter route exists; installation/configuration required | Database-specific compatibility unverified |
 | Iceberg catalogs | Planned | Snapshot selection, manifests and delete files not implemented |
@@ -66,7 +67,7 @@ SQL semantics. ADBC projection is translated into quoted SELECT column names.
 | MongoDB and other document/key-value/graph systems | Planned native adapter or correctly read replicated table | No direct MongoDB connector currently implemented |
 
 Candidate ADBC validation targets include MySQL, SQL Server, Oracle, Snowflake,
-BigQuery, DuckDB, Databricks, ClickHouse, Redshift, Trino, Presto, Cassandra,
+BigQuery, Databricks, ClickHouse, Redshift, Trino, Presto, Cassandra,
 Teradata, SingleStore and Flight SQL services. This is a validation queue, not
 a claim that Igloo has tested these drivers, their authentication modes or types.
 
@@ -83,22 +84,29 @@ sources and discovers their actual tables.
 
 ## Configure a compatible ADBC source
 
-Install a trusted ADBC driver outside Igloo. The current Rust manager loads an
-absolute shared-library path using the ADBC 1.1.0 C ABI. It does not automatically
-resolve dbc driver manifests. dbc can manage installation; use the driver's setup
-instructions to locate its library. Native libraries execute trusted code and
-must be configured by the application operator, not chosen from model input.
+Install a trusted native driver with `dbc` and configure its installed name in
+Igloo. `make setup-adbc` installs dbc and the SQLite, PostgreSQL, and DuckDB
+fixtures used by CI. The driver manager also accepts an absolute path to a
+trusted shared library implementing ADBC 1.1. Configure drivers as the application
+operator.
+
+Container images can include a selected driver set at build time. Set the
+space-separated `IGLOO_ADBC_DRIVERS` build argument, for example
+`docker build --build-arg IGLOO_ADBC_DRIVERS="postgresql sqlite" .`.
+The default image has an empty driver set. Named drivers can be pinned with
+`name=version`.
 
 ```toml
 [[adbc_sources]]
 name = "warehouse"
-driver = "/absolute/path/to/the/adbc_driver.so"
+driver = "postgresql"
 # Or supply IGLOO_SOURCE_WAREHOUSE_DRIVER in the process environment.
 # Supply IGLOO_SOURCE_WAREHOUSE_URI when this driver uses a URI.
 catalog = "analytics"                  # remote database/catalog, if applicable
 schemas = ["public"]                   # optional exact allowlist
 tables = ["customers", "orders"]      # optional exact table-name allowlist
 dialect = "ansi"                       # ansi, mysql, or mssql identifier quoting
+timeout_seconds = 30                    # 1–3600 seconds per discovery or scan
 
 [adbc_sources.options_env]
 username = "WAREHOUSE_USER"            # environment variable names, not values
@@ -112,10 +120,30 @@ ADBC options and authentication are driver-specific. Pass database-level options
 through `options` / `options_env`, and connection-level options through
 `connection_options` / `connection_options_env`. Environment bindings override
 literal options. Option values and URIs are redacted from configuration Debug;
-driver errors expose operation and standardized status without vendor messages
-that might echo credentials. The adapter does not override TLS defaults or claim
-to enforce source read-only privileges. Use restricted roles and driver-supported
-TLS and statement-timeout configuration.
+driver errors expose the operation and standardized status. Each session uses
+read-only mode through the driver's ADBC option or the PostgreSQL, SQLite, or
+DuckDB read-only settings. Drivers that cannot establish read-only mode fail
+the connection. Configure source TLS and grant the source identity only the
+privileges it needs.
+
+### Encrypt stored settings
+
+Supply a random 32-byte key as 64 hexadecimal digits through the process
+environment variable `IGLOO_ADBC_SECRET_KEY`. Keep that key in the deployment's
+secret store. With it set, pass plaintext on standard input to create a value
+that can be stored in TOML.
+
+```sh
+read -rs WAREHOUSE_PASSWORD
+printf '%s' "$WAREHOUSE_PASSWORD" | igloo secret encrypt warehouse options password
+unset WAREHOUSE_PASSWORD
+```
+
+Save the resulting `igloo-aead:v1:…` value as `password` in
+`[adbc_sources.options]` for source `warehouse`, and supply the same key when
+running Igloo. Use group `connection_options` for connection options or group
+and field `uri` for the source URI. An encrypted value is bound to its source
+name, group, and field. Re-encrypt values when moving them or changing keys.
 
 One Igloo source represents one remote catalog/database. Metadata uses ADBC
 `GetObjects` and `GetTableSchema`; drivers must implement these operations and
@@ -126,30 +154,25 @@ startup. Views are excluded; base tables are registered canonically as
 `warehouse.<schema>.<table>`, with `public` used locally for an absent/empty
 remote schema. No unqualified ADBC aliases are added.
 
-The `dialect` setting controls identifier quoting only. User queries still use
-DataFusion SQL. No generic remote filter/aggregate/limit pushdown or whole-query
-passthrough is advertised. Each scan opens its own connection and statement,
-then streams Arrow batches through a queue bounded to two batches. Metadata and
-driver calls run on blocking workers. The driver library remains loaded for the
-process lifetime so Arrow buffer-release callbacks remain valid.
+The `dialect` setting controls identifier quoting. User queries use DataFusion
+SQL. Each scan opens a read-only connection and streams Arrow batches through
+a queue bounded to two batches. Each source has four blocking scan slots. Set
+`IGLOO_SOURCE_<NAME>_TIMEOUT_SECONDS` to override the source timeout for discovery
+and scans, including time spent waiting for a slot. The driver remains loaded
+for the lifetime of the process so Arrow buffer-release callbacks remain valid.
 
-Queue and response limits do not bound a driver's batch size, remote execution,
-intermediate memory or startup time. Dropping a result stops consumption when the
-worker can observe it; it cannot interrupt a blocked C call. Use source timeouts.
-No source pooling, coordinated snapshots, driver sandbox or automatic schema
-refresh is promised. A changed result schema fails instead of silently retyping.
+The queue bounds buffered batches. Each driver's batch size and remote work
+depend on the driver and source settings. A native call that is already blocked
+can continue after Igloo ends the scan and holds its slot until it returns.
+Igloo reports a changed result schema as an error.
 
 ## Reproducible SQLite example
 
-The integration tests use the Python wheel only as a convenient distributor of
-the native library; Python is not needed by the Rust adapter at query time.
-On Linux, from the engine checkout:
+Install the driver and create the database from the engine checkout.
 
 ```sh
-python3 -m venv .drivers
-.drivers/bin/pip install adbc-driver-sqlite==1.7.0
-export IGLOO_SOURCE_LOCAL_DB_DRIVER="$(.drivers/bin/python -c 'import adbc_driver_sqlite,pathlib; print(pathlib.Path(adbc_driver_sqlite.__file__).parent / "libadbc_driver_sqlite.so")')"
-.drivers/bin/python - <<'PY'
+make setup-adbc
+python3 - <<'PY'
 import sqlite3
 with sqlite3.connect('demo.sqlite') as connection:
     connection.execute('CREATE TABLE customers (id INTEGER, name TEXT)')
@@ -162,6 +185,7 @@ Save `igloo.toml` with the actual absolute path to `demo.sqlite`:
 ```toml
 [[adbc_sources]]
 name = "local_db"
+driver = "sqlite"
 uri = "/absolute/path/to/demo.sqlite"
 tables = ["customers"]
 ```

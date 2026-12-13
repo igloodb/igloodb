@@ -1,4 +1,5 @@
 pub mod adbc_postgres;
+pub mod adbc_secrets;
 pub mod adbc_source;
 pub mod agent;
 pub mod cache_layer;

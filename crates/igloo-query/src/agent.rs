@@ -216,10 +216,10 @@ impl AgentSession {
                 // These adapter errors have already removed driver/vendor text
                 // that could include credentials. Keep their source and stage.
                 AgentError::new("connection_error", error.to_string(),
-                    "Check igloo connectors, the trusted driver library, and exact catalog/schema/table filters.")
+                    "Check igloo connectors, the dbc driver installation, and exact catalog/schema/table filters.")
             } else {
                 AgentError::new("connection_error", "Could not initialize the configured sources.",
-                    "Check configured source paths and credentials. ADBC sources require the configured trusted driver library; native PostgreSQL does not.")
+                    "Check configured source paths and credentials. Install the configured ADBC driver with dbc when using an ADBC source.")
             }
         })?;
         Ok(Self::new(engine, false))

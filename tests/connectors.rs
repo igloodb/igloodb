@@ -36,8 +36,7 @@ fn sqlite_config(driver: &str, database: &std::path::Path, extra: &str) -> Strin
 }
 
 fn create_sqlite(driver: &str, database: &std::path::Path) {
-    let mut driver =
-        ManagedDriver::load_dynamic_from_filename(driver, None, AdbcVersion::V110).unwrap();
+    let mut driver = fixture_driver(driver);
     let db = driver
         .new_database_with_opts([(OptionDatabase::Uri, database.to_str().unwrap().into())])
         .unwrap();
@@ -52,6 +51,21 @@ fn create_sqlite(driver: &str, database: &std::path::Path) {
     ] {
         statement.set_sql_query(sql).unwrap();
         statement.execute_update().unwrap();
+    }
+}
+
+fn fixture_driver(driver: &str) -> ManagedDriver {
+    if std::path::Path::new(driver).is_absolute() {
+        ManagedDriver::load_dynamic_from_filename(driver, None, AdbcVersion::V110).unwrap()
+    } else {
+        ManagedDriver::load_from_name(
+            driver,
+            None,
+            AdbcVersion::V110,
+            adbc_core::LOAD_FLAG_DEFAULT & !adbc_core::LOAD_FLAG_ALLOW_RELATIVE_PATHS,
+            None,
+        )
+        .unwrap()
     }
 }
 
@@ -143,6 +157,61 @@ fn identifiers_and_inventory_do_not_overstate_coverage() {
         .contains("unverified"));
 }
 
+#[test]
+fn encrypted_settings_round_trip_through_the_cli_and_config() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let key = "2a".repeat(32);
+    let secret = "a private connector setting";
+    let mut child = Command::new(env!("CARGO_BIN_EXE_igloo"))
+        .args(["secret", "encrypt", "warehouse", "options", "password"])
+        .env("IGLOO_ADBC_SECRET_KEY", &key)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(secret.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let ciphertext = String::from_utf8(output.stdout).unwrap();
+    assert!(ciphertext.starts_with("igloo-aead:v1:"));
+    assert!(!ciphertext.contains(secret));
+
+    let raw = format!(
+        "[[adbc_sources]]\nname='warehouse'\ndriver='postgresql'\n[adbc_sources.options]\npassword={}",
+        json!(ciphertext.trim())
+    );
+    let key_env = |variable: &str| (variable == "IGLOO_ADBC_SECRET_KEY").then(|| key.clone());
+    let config = Config::from_toml(&raw, key_env).unwrap();
+    assert_eq!(config.adbc_sources[0].options["password"].expose(), secret);
+    assert!(!format!("{config:?}").contains(secret));
+    assert!(Config::from_toml(&raw, |_| None).is_err());
+    assert!(Config::from_toml(&raw.replace("name='warehouse'", "name='other'"), key_env).is_err());
+}
+
+#[test]
+fn adbc_source_timeout_is_bounded_and_accepts_an_environment_override() {
+    let raw = "[[adbc_sources]]\nname='warehouse'\ndriver='postgresql'\ntimeout_seconds=15";
+    let config = Config::from_toml(raw, |_| None).unwrap();
+    assert_eq!(config.adbc_sources[0].timeout_seconds, 15);
+    let overridden = Config::from_toml(raw, |key| {
+        (key == "IGLOO_SOURCE_WAREHOUSE_TIMEOUT_SECONDS").then(|| "3".to_owned())
+    })
+    .unwrap();
+    assert_eq!(overridden.adbc_sources[0].timeout_seconds, 3);
+    assert!(Config::from_toml(&raw.replace("=15", "=0"), |_| None).is_err());
+    assert!(Config::from_toml(&raw.replace("=15", "=3601"), |_| None).is_err());
+    assert!(
+        Config::from_toml(&raw.replace("'postgresql'", "'./postgresql.so'"), |_| None).is_err()
+    );
+}
+
 #[tokio::test]
 async fn sqlite_metadata_projection_nulls_filters_count_and_hostile_identifiers() {
     let Some(driver) = sqlite_driver() else {
@@ -194,6 +263,17 @@ async fn sqlite_metadata_projection_nulls_filters_count_and_hostile_identifiers(
         .await
         .unwrap();
     assert_eq!(filtered["rows"][0]["name"], "Sam");
+    let null = session
+        .query(
+            query(
+                "SELECT id FROM local_db.public.customers WHERE name IS NULL",
+                10,
+            ),
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(null["rows"], json!([{"id":"2"}]));
     let hostile = session
         .query(
             query("SELECT \"select\" FROM local_db.public.\"odd\"\"table\"", 1),
@@ -213,6 +293,44 @@ async fn sqlite_metadata_projection_nulls_filters_count_and_hostile_identifiers(
     assert_eq!(explain["executed"], false);
     drop(session);
     std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
+async fn duckdb_named_driver_discovers_and_streams_a_read_only_database() {
+    let Ok(driver) = std::env::var("IGLOO_TEST_ADBC_DUCKDB_DRIVER") else {
+        eprintln!("skipping DuckDB ADBC test: set IGLOO_TEST_ADBC_DUCKDB_DRIVER");
+        return;
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("fixture.duckdb");
+    let uri = path.to_str().unwrap();
+    {
+        let mut fixture = fixture_driver(&driver);
+        let database = fixture
+            .new_database_with_opts([(OptionDatabase::Uri, uri.into())])
+            .unwrap();
+        let mut connection = database.new_connection().unwrap();
+        let mut stmt = connection.new_statement().unwrap();
+        stmt.set_sql_query("CREATE TABLE items AS SELECT 42::BIGINT AS id, NULL::VARCHAR AS label")
+            .unwrap();
+        stmt.execute_update().unwrap();
+    }
+    let config = Config::from_toml(
+        &format!("[[adbc_sources]]\nname='duck'\ndriver={}\nuri={}\ncatalog='fixture'\nschemas=['main']\ntables=['items']", json!(driver), json!(uri)),
+        |_| None,
+    ).unwrap();
+    let session = AgentSession::new(DataFusionEngine::from_config(&config).await.unwrap(), false);
+    let result = session
+        .query(
+            query(
+                "SELECT id, label FROM duck.main.items WHERE label IS NULL",
+                10,
+            ),
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["rows"], json!([{"id":"42", "label":null}]));
 }
 
 #[tokio::test]
@@ -308,6 +426,25 @@ async fn missing_driver_and_missing_tables_fail_without_leaking_options() {
         .to_string();
     assert!(error.contains("driver loading"));
     assert!(!error.contains("never-print-me"));
+    let named = Config::from_toml(
+        "[[adbc_sources]]\nname='broken'\ndriver='igloo-intentionally-missing-driver'",
+        |_| None,
+    )
+    .unwrap();
+    let error = DataFusionEngine::from_config(&named)
+        .await
+        .err()
+        .expect("named driver must fail");
+    assert!(matches!(
+        error,
+        igloo::errors::IglooError::Connector {
+            operation: "driver loading",
+            ..
+        }
+    ));
+    assert!(error
+        .to_string()
+        .contains("dbc install igloo-intentionally-missing-driver"));
     let Some(driver) = sqlite_driver() else {
         return;
     };

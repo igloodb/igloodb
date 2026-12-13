@@ -135,8 +135,8 @@ For configured MCP, remove `--demo` and supply `IGLOO_CONFIG` with the absolute
 TOML path, plus `IGLOO_SOURCE_APP_URI`, in the client's process environment or
 supported secret mechanism. Keep credential values out of prompts and committed
 configuration. The binary reads environment variables directly; it does not load
-`.env` automatically. Native PostgreSQL needs no ADBC driver; `adbc_sources`
-requires a trusted installed driver. A listen address is not needed in agent mode.
+`.env` automatically. For `adbc_sources`, set the trusted driver name installed
+by `dbc`, such as `sqlite`. Agent mode runs without a network listener.
 
 For databases beyond native PostgreSQL, see the [connector guide](CONNECTORS.md).
 It covers generic ADBC sources, exact schema/table allowlists, driver-specific

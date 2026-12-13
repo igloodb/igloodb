@@ -221,8 +221,9 @@ to broader source coverage through external replication systems such as OLake.
 
 - [x] Native PostgreSQL supports a conservative filter subset with residual
   evaluation, quoting/escaping tests and pushed-versus-local differential tests.
-- [x] **Preview:** generic ADBC translates quoted projections and leaves filters,
-  joins and limits to DataFusion rather than assuming portable SQL semantics.
+- [x] **Preview:** generic ADBC translates quoted projections and column NULL
+  checks. DataFusion rechecks pushed predicates and runs the remaining filters,
+  joins, and limits.
 - [ ] Extend predicates/aggregates only with database-specific type, collation,
   NULL and limit-composition tests; unsupported operations stay local.
 - [ ] Show pushed operations and source row/byte counts in explain/telemetry;
@@ -230,8 +231,9 @@ to broader source coverage through external replication systems such as OLake.
 
 ### F3.2 Streaming execution and memory safety
 
-- [x] **Preview:** ADBC scans stream Arrow batches through a two-batch queue on
-  blocking workers; dropping the receiver stops subsequent batch consumption.
+- [x] **Preview:** ADBC scans stream Arrow batches through a two-batch queue and
+  four worker slots per source. A configurable deadline covers discovery and
+  query scans.
 - [ ] Stream native PostgreSQL and client output with end-to-end backpressure.
 - [ ] Enforce per-query/global memory budgets and concurrency limits, including
   driver batches, joins, sorting and serialization; test resource-exhausted errors.
@@ -249,18 +251,21 @@ sources where appropriate. ADBC itself is not a CDC protocol.
 
 - [x] **Preview:** generic C-ABI driver loading, GetObjects/GetTableSchema discovery,
   exact catalog/schema/table filters, secret-safe errors and Arrow result streams.
-- [x] **Preview:** SQLite/PostgreSQL ADBC 1.7.0 tests on Linux x86_64, native-to-ADBC
-  PostgreSQL joins and SQLite-to-inferred-Parquet joins.
-- [ ] Certify MySQL, SQL Server and DuckDB as initial additional targets; use real
-  services/drivers and include a cross-source join for each.
+- [x] **Preview:** named SQLite and PostgreSQL ADBC 1.13.0 fixtures cover
+  SQLite-to-Parquet and PostgreSQL-to-native joins. DuckDB ADBC 2.0.1 covers
+  local table discovery and read-only scans.
+- [ ] Test MySQL and SQL Server with real drivers and add cross-source join
+  coverage for those drivers and DuckDB.
 - [ ] Expand to Snowflake, BigQuery, Redshift and Databricks, then Oracle,
   ClickHouse, Trino/Presto, Flight SQL and other suitable drivers as test accounts
   and distributions permit. None of these are certified by the current preview.
 - [ ] Publish driver/server/platform/authentication matrices covering decimals,
   wide integers, timestamps, binary/nested values, NULLs, identifiers, empty
   results, metadata, schema drift, failures and concurrent reads.
-- [ ] Add bounded connection pools and a practical driver installation/discovery
-  path; do not claim dbc manifest resolution before it exists.
+- [x] Install and resolve named drivers through dbc in development, CI and
+  optionally in the Docker build. Open ADBC sessions in read-only mode and
+  support field-bound encryption for connector settings.
+- [ ] Add connection pooling.
 - [ ] Add native adapters or tested bridges for sources without suitable ADBC
   drivers, including JDBC/ODBC-only systems and document databases such as MongoDB.
   DB2/document/key-value/graph coverage requires explicit validation or a correctly

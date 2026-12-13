@@ -3,9 +3,11 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
+use igloo_adbc::provider::IdentifierDialect as ProviderDialect;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::adbc_secrets;
 use crate::config::Secret;
 use crate::errors::{IglooError, Result};
 
@@ -20,17 +22,22 @@ pub enum IdentifierDialect {
 
 impl IdentifierDialect {
     pub fn quote(self, name: &str) -> Result<String> {
-        if name.contains('\0') {
-            return Err(IglooError::Config(
-                "SQL identifiers must not contain NUL".into(),
-            ));
-        }
-        Ok(match self {
-            Self::Ansi => format!("\"{}\"", name.replace('"', "\"\"")),
-            Self::Mysql => format!("`{}`", name.replace('`', "``")),
-            Self::Mssql => format!("[{}]", name.replace(']', "]]")),
-        })
+        self.provider_dialect()
+            .quote(name)
+            .ok_or_else(|| IglooError::Config("SQL identifiers must not contain NUL".into()))
     }
+
+    pub(crate) fn provider_dialect(self) -> ProviderDialect {
+        match self {
+            Self::Ansi => ProviderDialect::Ansi,
+            Self::Mysql => ProviderDialect::Mysql,
+            Self::Mssql => ProviderDialect::Mssql,
+        }
+    }
+}
+
+const fn default_adbc_timeout() -> u64 {
+    30
 }
 
 /// A trusted administrator-supplied ADBC C-ABI driver, one remote database per
@@ -56,6 +63,8 @@ pub struct AdbcSource {
     pub connection_options: BTreeMap<String, Secret>,
     #[serde(default)]
     pub connection_options_env: BTreeMap<String, String>,
+    #[serde(default = "default_adbc_timeout")]
+    pub timeout_seconds: u64,
 }
 
 impl AdbcSource {
@@ -67,6 +76,17 @@ impl AdbcSource {
         }
         if let Some(uri) = env(&format!("{prefix}_URI")) {
             self.uri = Some(Secret::new(uri));
+        }
+        if let Some(timeout) = env(&format!("{prefix}_TIMEOUT_SECONDS")) {
+            self.timeout_seconds = timeout
+                .parse()
+                .map_err(|_| config_error(&self.name, "ADBC timeout_seconds must be an integer"))?;
+        }
+        if !(1..=3600).contains(&self.timeout_seconds) {
+            return Err(config_error(
+                &self.name,
+                "ADBC timeout_seconds must be between 1 and 3600",
+            ));
         }
         for (values, bindings) in [
             (&mut self.options, &self.options_env),
@@ -88,8 +108,20 @@ impl AdbcSource {
                 values.insert(key.clone(), Secret::new(value));
             }
         }
-        if !Path::new(&self.driver).is_absolute() || self.driver.contains('\0') {
-            return Err(config_error(&self.name, "driver must be an absolute path to a trusted ADBC shared library (or set IGLOO_SOURCE_<NAME>_DRIVER)"));
+        let absolute_library = Path::new(&self.driver).is_absolute() && !self.driver.contains('\0');
+        let installed_name = self
+            .driver
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_lowercase)
+            && self.driver.bytes().all(|byte| {
+                byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
+            });
+        if !(absolute_library || installed_name) {
+            return Err(config_error(
+                &self.name,
+                "driver must be a dbc driver name or an absolute path to a trusted ADBC library",
+            ));
         }
         if self
             .entrypoint
@@ -127,8 +159,47 @@ impl AdbcSource {
                 "use uri or IGLOO_SOURCE_<NAME>_URI rather than an options.uri entry",
             ));
         }
+        if self
+            .connection_options
+            .contains_key("adbc.connection.readonly")
+        {
+            return Err(config_error(
+                &self.name,
+                "Igloo controls the ADBC read-only setting",
+            ));
+        }
+        if let Some(uri) = &mut self.uri {
+            resolve_secret(&self.name, "uri", "uri", uri, env)?;
+        }
+        for (group, values) in [
+            ("options", &mut self.options),
+            ("connection_options", &mut self.connection_options),
+        ] {
+            for (field, value) in values {
+                resolve_secret(&self.name, group, field, value, env)?;
+            }
+        }
         Ok(())
     }
+}
+
+fn resolve_secret(
+    source: &str,
+    group: &str,
+    field: &str,
+    value: &mut Secret,
+    env: &impl Fn(&str) -> Option<String>,
+) -> Result<()> {
+    if value.expose().starts_with(adbc_secrets::ENVELOPE_PREFIX) {
+        let key = env(adbc_secrets::KEY_ENV).ok_or_else(|| {
+            config_error(
+                source,
+                "set IGLOO_ADBC_SECRET_KEY to read encrypted ADBC settings",
+            )
+        })?;
+        *value = adbc_secrets::decrypt(&Secret::new(key), source, group, field, value)?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -181,12 +252,12 @@ pub fn inventory() -> Value {
     json!({"ok":true,"coverage_policy":"Only tested integrations are called verified; installing a driver is not certification.",
         "routes":[
             {"id":"postgres","status":"tested","configuration":"sources","mode":"live_query","discovery":true,"cdc":false},
-            {"id":"adbc","status":"experimental","configuration":"adbc_sources","mode":"live_query","discovery":"ADBC GetObjects + GetTableSchema","tested_drivers":["postgresql 1.7.0","sqlite 1.7.0"],"cdc":false},
+            {"id":"adbc","status":"experimental","configuration":"adbc_sources","mode":"live_query","discovery":"ADBC GetObjects + GetTableSchema","tested_drivers":["postgresql 1.13.0","sqlite 1.13.0","duckdb 2.0.1"],"cdc":false},
             {"id":"parquet","status":"tested","configuration":"parquet_sources","mode":"snapshot_query","schema":"inferred","cdc":false},
             {"id":"iceberg","status":"planned","mode":"snapshot_query","requires":["catalog","snapshots","delete files","schema evolution"]},
             {"id":"cdc_replication","status":"planned","requires":["source connector","checkpointing","deletes","schema changes","recovery"]}
         ],
-        "adbc_candidates":{"compatibility":"unverified in Igloo; requires a compatible installed driver and per-database validation","databases":["MySQL","SQL Server","Oracle","Snowflake","BigQuery","DuckDB","Databricks","ClickHouse","Redshift","Trino","Presto","Cassandra","Teradata","SingleStore","Flight SQL services"]},
+        "adbc_candidates":{"compatibility":"unverified in Igloo; requires a compatible installed driver and per-database validation","databases":["MySQL","SQL Server","Oracle","Snowflake","BigQuery","Databricks","ClickHouse","Redshift","Trino","Presto","Cassandra","Teradata","SingleStore","Flight SQL services"]},
         "other_database_routes":{"MongoDB":"planned native adapter or replication into a correctly read lakehouse table","databases_without_adbc":"planned JDBC/ODBC bridge, native adapter or replication"},
         "limitations":["ADBC is not a CDC protocol","Drivers are trusted native code","Remote driver options, TLS and privileges are deployment-specific","No cross-source snapshot consistency","A Parquet directory is not an Iceberg table"]})
 }

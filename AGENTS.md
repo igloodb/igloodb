@@ -8,12 +8,12 @@ Igloo is an experimental, single-node SQL federation engine in Rust. Start with
 
 - `crates/igloo-cli/src/` contains command dispatch and the JSON and CDC CLIs.
 - `crates/igloo-query/src/` contains DataFusion execution, the read-only agent
-  contract, source configuration, native PostgreSQL and preview ADBC providers,
-  filter pushdown, caching, and CDC. Keep candidate driver availability distinct
+  contract, source configuration, the native PostgreSQL provider, filter
+  pushdown, caching, and CDC. Keep candidate driver availability distinct
   from verified integrations.
 - `crates/igloo-server/src/` contains the PostgreSQL wire server and MCP transports.
   The MCP HTTP bearer credential code is in `crates/igloo-auth/src/lib.rs`.
-- `crates/igloo-adbc/src/` contains the standalone ADBC demo.
+- `crates/igloo-adbc/src/` contains the generic ADBC provider and standalone demo.
   `crates/igloo-storage/src/` contains legacy Parquet registration and object store setup.
 - The root `src/lib.rs` preserves public imports and `src/main.rs` launches the
   binary. The integration suites live under `tests/`.
@@ -40,7 +40,9 @@ Database integration tests use `IGLOO_TEST_POSTGRES_URI` and create/drop test
 objects; use only a disposable development database. Tests can skip without it,
 so report whether database tests actually ran. The broad connector preview
 normalized the old format-string diagnostics; strict Clippy should now pass.
-Enable both ADBC driver paths to run the connector integration tests rather than skipping them.
+Run `make setup-adbc` and set `IGLOO_TEST_ADBC_SQLITE_DRIVER=sqlite`,
+`IGLOO_TEST_ADBC_POSTGRES_DRIVER=postgresql`, and `IGLOO_TEST_ADBC_DUCKDB_DRIVER=duckdb`
+to exercise all three named drivers.
 
 In this managed workspace, source `/workspace/.cloud/env.sh` to activate the
 installed toolchain and local test fixture settings if that file exists. Do not
