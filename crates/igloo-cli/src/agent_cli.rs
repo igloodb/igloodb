@@ -23,6 +23,8 @@ Usage:
   igloo serve-flight                         Local Arrow Flight SQL and ingestion
   igloo token issue <digest-file> [ttl-seconds]
                                             Issue a hashed MCP access token
+  igloo secret encrypt <source> <group> <field>
+                                            Encrypt an ADBC setting read from stdin
   igloo crypto-demo                          Deterministic market analytics demo
 
 query/explain JSON: {\"sql\":\"SELECT 1\",\"max_rows\":100,\"timeout_ms\":10000}

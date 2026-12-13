@@ -55,7 +55,7 @@ for the positioning, competitive landscape, and prioritized next steps.
 
 **Broad database connectivity:** the [connector guide](docs/CONNECTORS.md) explains
 the native, ADBC and Parquet routes, configuration, and the database validation
-matrix. PostgreSQL and SQLite ADBC 1.7.0 have live integration coverage; other
+matrix. PostgreSQL, SQLite, and DuckDB have live ADBC integration coverage. Other
 compatible drivers are candidates awaiting database-specific validation. Run
 `igloo connectors` or call `igloo_connectors` for machine-readable coverage.
 The goal is broad support across databases, warehouses and lakehouses, with

@@ -178,8 +178,14 @@ and distributed execution are outside this program.
 
 ## Current execution state
 
-The first source-preview increment reconciles the existing agent preview, adds
-authenticated HTTP MCP, protects cache admission and byte budgets, and implements
-the native CDC library/operator probe. Strict query-cache integration and IVM
-are **not implemented**. The upstream compression advisory conflict remains a
-release blocker; HTTP/CDC prototypes must not be presented as production-ready.
+The workspace now includes authenticated HTTP MCP, Flight SQL, byte-weighted
+and generation-fenced result caching, named ADBC drivers, and the native
+PostgreSQL CDC library and operator probe. WP-2.2 verified live SQLite,
+PostgreSQL, and DuckDB ADBC fixtures and passed the dependency audit. See the
+[implementation status](IMPLEMENTATION_STATUS.md) for the test record.
+
+The next engine packet, WP-3.1, prototypes correct Iceberg reads and
+table-scoped cache invalidation. Connector certification and lakehouse
+release qualification remain separate acceptance gates. Strict PostgreSQL
+query-cache integration and incremental view maintenance still require the
+correctness and adoption evidence above. [Roadmap next steps](../ROADMAP.md#next-steps)

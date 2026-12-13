@@ -7,14 +7,14 @@ use datafusion::prelude::{SessionConfig, SessionContext};
 
 use igloo_query::cache_layer::Cache;
 use igloo_query::cdc_sync::CdcListener;
-use igloo_query::config::Config;
+use igloo_query::config::{Config, Secret};
 use igloo_query::datafusion_engine::DataFusionEngine;
 use igloo_query::errors::{IglooError, Result};
-use igloo_query::{adbc_postgres, config};
+use igloo_query::{adbc_postgres, adbc_secrets, config};
 use igloo_server::flight_sql::IglooFlightServer;
 use igloo_server::observability::Observability;
 use igloo_server::server::{self, PgWireSecurity};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use tokio::net::TcpListener;
@@ -38,6 +38,9 @@ pub async fn run() -> Result<()> {
         }
         if command == "token" {
             return issue_token(&args[1..]);
+        }
+        if command == "secret" {
+            return encrypt_adbc_secret(&args[1..]);
         }
         if command == "serve-flight" && args.len() == 1 {
             let ctx =
@@ -162,6 +165,31 @@ pub async fn run() -> Result<()> {
     log::info!("CDC sync completed.");
 
     log::info!("Igloo application finished successfully.");
+    Ok(())
+}
+
+fn encrypt_adbc_secret(args: &[String]) -> Result<()> {
+    let [action, source, group, field] = args else {
+        return Err(IglooError::Config(
+            "usage: igloo secret encrypt <source> <uri|options|connection_options> <field>".into(),
+        ));
+    };
+    if action != "encrypt" {
+        return Err(IglooError::Config("expected igloo secret encrypt".into()));
+    }
+    let key = std::env::var(adbc_secrets::KEY_ENV)
+        .map(Secret::new)
+        .map_err(|_| {
+            IglooError::Config("set IGLOO_ADBC_SECRET_KEY to encrypt ADBC settings".into())
+        })?;
+    let mut cleartext = String::new();
+    std::io::stdin()
+        .lock()
+        .take((adbc_secrets::MAX_SECRET_BYTES + 1) as u64)
+        .read_to_string(&mut cleartext)
+        .map_err(|_| IglooError::Config("could not read a UTF-8 secret from stdin".into()))?;
+    let ciphertext = adbc_secrets::encrypt(&key, source, group, field, &Secret::new(cleartext))?;
+    writeln!(std::io::stdout().lock(), "{ciphertext}")?;
     Ok(())
 }
 

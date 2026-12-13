@@ -1,6 +1,6 @@
 # Igloo roadmap
 
-Updated **28 October 2026**. Igloo is an experimental, single-node SQL federation
+Updated **13 December 2026**. Igloo is an experimental, single-node SQL federation
 engine built with Rust, DataFusion and Arrow. The goal is to query data across
 databases, warehouses and lakehouses through familiar SQL clients and simple
 interfaces for developers and their AI agents.
@@ -19,72 +19,43 @@ the expansion direction after the initial PostgreSQL workflow is validated.
 
 ## Current status
 
-This roadmap distinguishes the code on `main` from unreleased work:
+Igloo remains an experimental source release. The mainline baseline includes
+[Flight SQL and time-series ingestion](https://github.com/igloodb/igloodb/pull/39)
+and [Tundra's workload integration](https://github.com/igloodb/igloodb/pull/41).
+The WP-2.2 update adds the generic ADBC provider and driver setup described
+below. See the [implementation status](docs/IMPLEMENTATION_STATUS.md) for
+verification and remaining work.
 
-- **Main:** the Phase 0 baseline is
-  [`cf9a492`](https://github.com/igloodb/igloodb/commit/cf9a492fe08ae2cf1272d3c68dbde9458c4f06fd).
-- **Preview:** the Phase 0 feature branch incorporates the draft
-  [PR #32](https://github.com/igloodb/igloodb/pull/32) at
-  [`64ef817`](https://github.com/igloodb/igloodb/commit/64ef817a630dd8941794831d5d4f0b702f317c89).
-  The `main` and preview columns describe those two source revisions.
-- **Planned:** unchecked work below. A checked item is labeled **Preview** when
-  its implementation is not on `main`.
-
-| Area | On main | Additional work in the preview |
+| Area | Implemented | Open work |
 | --- | --- | --- |
-| SQL service | `igloo serve`, PostgreSQL simple/extended protocol, typed prepared statements and concurrent connections | Native stdio MCP and noninteractive JSON commands |
-| Catalogs | Multiple PostgreSQL sources, startup introspection, qualified names and collision-safe aliases | Generic ADBC metadata discovery and named local Parquet tables with inferred schemas |
-| Database coverage | Native PostgreSQL with integration suites | SQLite/PostgreSQL ADBC 1.7.0 on Linux x86_64; PostgreSQL 15; cross-connector and Parquet joins |
-| Query execution | DataFusion federation and conservative PostgreSQL filter pushdown | ADBC projection and streamed Arrow batches; filters and joins stay in DataFusion |
-| Cache | Thread-safe Arrow batches, canonicalized SQL keys, entry and byte limits, TTL and counters | Agent queries bypass the result cache |
-| Change events | Local JSON-file polling, event deduplication and whole-cache invalidation | No transaction-log CDC or OLake integration |
-| Configuration | Validated TOML plus environment overrides and secret redaction | PostgreSQL optional when ADBC or named Parquet sources are configured; driver options can reference environment variables |
-| Quality gates | Unit/live PostgreSQL/pgwire suites, MSRV, coverage, Clippy and dependency auditing configured in CI | 175 tests passed with both ADBC drivers enabled; strict Clippy cleanup and agent/connector integration suites |
-| Iceberg | A legacy table named `iceberg` reads local Parquet with a fixed schema | Named Parquet removes the fixed-schema restriction for that route; real Iceberg semantics remain unimplemented |
+| SQL and agents | SCRAM pgwire, loopback Flight SQL with Arrow streaming and managed-table uploads, JSON CLI, and authenticated HTTP MCP | End-to-end protocol parity, broader execution limits, and independent permission domains |
+| ADBC federation | Named dbc drivers, read-only sessions, encrypted source settings, per-source deadlines, and conservative NULL predicate pushdown | More certified driver and type combinations, pooling, and driver-specific cancellation |
+| Freshness | Arrow-weighted result cache, generation-fenced invalidation, optional persistent Parquet range cache, and a native PostgreSQL CDC probe | Connect committed CDC barriers to query-cache admission and invalidate only affected entries |
+| Lakehouse | Named Parquet tables with inferred schemas and a legacy fixed-schema registration | Apache Iceberg catalogs, snapshot reads, delete files, and schema evolution |
+| Streaming analytics | Tundra workload tables can be registered with the shared execution engine | Measure query and ingest behavior under sustained load |
 
-The feature branch uses SCRAM-SHA-256 and requires TLS for non-loopback pgwire
-listeners. There is no shared transaction or snapshot across independent
-sources. ADBC streaming does not bound driver batch sizes or interrupt blocked
-native calls. These remain engineering work, not production guarantees.
+WP-2.2 passed 289 local workspace tests with disposable PostgreSQL 15 and
+named SQLite and PostgreSQL ADBC 1.13.0 and DuckDB ADBC 2.0.1 fixtures. The
+tests cover discovery, cross-source joins, read-only session enforcement,
+encrypted settings, and timeout and backpressure behavior. A native call
+that is already blocked can keep its worker slot until it returns.
 
-Preview references: [agent contract](https://github.com/igloodb/igloodb/blob/b5a210d54a2e78a9a8c9497e2476061aad771d36/docs/AGENTS.md),
-[connector strategy and evidence](https://github.com/igloodb/igloodb/blob/b5a210d54a2e78a9a8c9497e2476061aad771d36/docs/CONNECTORS.md),
-and [market analysis](https://github.com/igloodb/igloodb/blob/b5a210d54a2e78a9a8c9497e2476061aad771d36/docs/MARKET_ANALYSIS.md).
+## Next steps
 
-### Current implementation increment (unreleased source preview)
-
-- Authenticated Streamable HTTP MCP shares the existing agent kernel; local
-  stdio remains available. Shared clients use one trusted-team source scope.
-  TLS termination is an operator-provided reverse proxy, not built-in TLS.
-- Moka limits the result cache to a configurable Arrow-weighted byte budget of
-  64 MiB by default. Generation-fenced fills prevent a query from repopulating
-  the cache after invalidation.
-- Optional local Parquet range caching survives restarts and checks source file
-  versions before reuse. The HTTP observability listener exposes health,
-  readiness, and Prometheus cache counters.
-- Native PostgreSQL `pgoutput` consumption and committed-marker tracking are
-  available as library building blocks and `igloo cdc-check` diagnostics.
-  They are not connected to query caching or incremental materializations.
-- Agent requests still bypass cache. Strict federated cache validation,
-  query-scoped native snapshots, publication/schema/privilege validation and
-  incremental maintenance are unfinished.
-- The Phase 0 lockfile includes the Zstandard fixes. Cargo Deny lists a
-  targeted exception for Chrono's informational maintenance advisory.
-
-## Immediate priorities
-
-| Order | Deliverable | Evidence needed to finish |
-| --- | --- | --- |
-| 1 | Make the preview ready to merge and release | Audit the dependency graph, pass the required checks on Rust 1.95 and publish reproducible setup instructions |
-| 2 | Integrate native CDC with strict per-source cache validation | Committed read barriers, publication/dependency coverage, query snapshots, race-safe admission and fallback through lag/disconnect/restart |
-| 3 | Improve agent setup, shared access and execution limits | Tested clients, authenticated HTTP MCP, stable JSON errors, source timeouts/cancellation and observable budgets |
-| 4 | Add incremental maintenance beside invalidation | COUNT/SUM first; supported grouped aggregates and inner joins compared with full recomputation through mutations and recovery |
-| 5 | Expand certified source coverage | Real driver/server/auth/type/failure tests; later correct Iceberg reads and OLake interoperability |
-
-Database certification, agent usability and the Iceberg reader can progress
-independently once the release foundation is sound. The workspace keeps one
-binary for these deliverables. There are no committed dates or unmeasured
-speedup promises in this roadmap.
+1. **Prototype Iceberg reads (WP-3.1).** Resolve a compatible Iceberg, Arrow and
+   DataFusion dependency set. Implement REST catalog discovery against a local
+   fixture and verify snapshot selection, positional deletes, schema evolution,
+   and time travel against known results.
+2. **Invalidate by table and snapshot.** Attach table and snapshot identifiers
+   to cache dependencies. Verify that a commit invalidates affected results
+   and that unrelated results stay warm. Cover concurrent fills and repeated
+   events.
+3. **Finish strict PostgreSQL freshness.** Connect the existing committed CDC
+   barriers to query-scoped snapshots and cache admission. Test lag, rollback,
+   disconnect, and recovery.
+4. **Broaden ADBC certification.** Add DuckDB cross-source joins and live tests
+   for MySQL and SQL Server. Record supported types and failure behavior before
+   widening the tested driver matrix.
 
 ## Phase 0 — Foundation
 
@@ -221,8 +192,9 @@ to broader source coverage through external replication systems such as OLake.
 
 - [x] Native PostgreSQL supports a conservative filter subset with residual
   evaluation, quoting/escaping tests and pushed-versus-local differential tests.
-- [x] **Preview:** generic ADBC translates quoted projections and leaves filters,
-  joins and limits to DataFusion rather than assuming portable SQL semantics.
+- [x] **Preview:** generic ADBC translates quoted projections and column NULL
+  checks. DataFusion rechecks pushed predicates and runs the remaining filters,
+  joins, and limits.
 - [ ] Extend predicates/aggregates only with database-specific type, collation,
   NULL and limit-composition tests; unsupported operations stay local.
 - [ ] Show pushed operations and source row/byte counts in explain/telemetry;
@@ -230,8 +202,9 @@ to broader source coverage through external replication systems such as OLake.
 
 ### F3.2 Streaming execution and memory safety
 
-- [x] **Preview:** ADBC scans stream Arrow batches through a two-batch queue on
-  blocking workers; dropping the receiver stops subsequent batch consumption.
+- [x] **Preview:** ADBC scans stream Arrow batches through a two-batch queue and
+  four worker slots per source. A configurable deadline covers discovery and
+  query scans.
 - [ ] Stream native PostgreSQL and client output with end-to-end backpressure.
 - [ ] Enforce per-query/global memory budgets and concurrency limits, including
   driver batches, joins, sorting and serialization; test resource-exhausted errors.
@@ -249,18 +222,21 @@ sources where appropriate. ADBC itself is not a CDC protocol.
 
 - [x] **Preview:** generic C-ABI driver loading, GetObjects/GetTableSchema discovery,
   exact catalog/schema/table filters, secret-safe errors and Arrow result streams.
-- [x] **Preview:** SQLite/PostgreSQL ADBC 1.7.0 tests on Linux x86_64, native-to-ADBC
-  PostgreSQL joins and SQLite-to-inferred-Parquet joins.
-- [ ] Certify MySQL, SQL Server and DuckDB as initial additional targets; use real
-  services/drivers and include a cross-source join for each.
+- [x] **Preview:** named SQLite and PostgreSQL ADBC 1.13.0 fixtures cover
+  SQLite-to-Parquet and PostgreSQL-to-native joins. DuckDB ADBC 2.0.1 covers
+  local table discovery and read-only scans.
+- [ ] Test MySQL and SQL Server with real drivers and add cross-source join
+  coverage for those drivers and DuckDB.
 - [ ] Expand to Snowflake, BigQuery, Redshift and Databricks, then Oracle,
   ClickHouse, Trino/Presto, Flight SQL and other suitable drivers as test accounts
   and distributions permit. None of these are certified by the current preview.
 - [ ] Publish driver/server/platform/authentication matrices covering decimals,
   wide integers, timestamps, binary/nested values, NULLs, identifiers, empty
   results, metadata, schema drift, failures and concurrent reads.
-- [ ] Add bounded connection pools and a practical driver installation/discovery
-  path; do not claim dbc manifest resolution before it exists.
+- [x] Install and resolve named drivers through dbc in development, CI and
+  optionally in the Docker build. Open ADBC sessions in read-only mode and
+  support field-bound encryption for connector settings.
+- [ ] Add connection pooling.
 - [ ] Add native adapters or tested bridges for sources without suitable ADBC
   drivers, including JDBC/ODBC-only systems and document databases such as MongoDB.
   DB2/document/key-value/graph coverage requires explicit validation or a correctly
@@ -340,8 +316,8 @@ execution and lakehouse writes remain separate future projects.
 
 ## Delivery sequence and completion criteria
 
-1. **Release foundation:** resolve dependency failures and review/merge the tested
-   preview. Publish repeatable configuration, driver setup and demo instructions.
+1. **Release foundation:** maintain repeatable configuration, driver setup and
+   demo instructions alongside the workspace CI and dependency gates.
 2. **Broader live access:** ship driver certification in small, independently
    testable increments. Keep the agent contract stable as coverage grows.
 3. **Correct lakehouse access:** implement the Iceberg reader and prove external
