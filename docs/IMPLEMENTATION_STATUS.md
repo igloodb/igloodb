@@ -1,13 +1,45 @@
-# First implementation increment
+# Implementation status
+
+## WP-2.2 ADBC federation
+
+
+Updated **13 December 2026**. WP-2.2 moves generic federation into the
+`igloo-adbc` crate. One Igloo source can discover tables through a named dbc
+driver and stream Arrow batches into DataFusion over read-only sessions. The
+provider limits each source to four worker slots and a two-batch queue,
+applies a configurable deadline, and pushes down column NULL checks that
+DataFusion rechecks. Connection settings can be encrypted with field-bound
+ChaCha20-Poly1305. See the [connector guide](CONNECTORS.md).
+
+All **289 local workspace tests** passed with disposable PostgreSQL 15,
+logical WAL, and the named SQLite 1.13.0, PostgreSQL 1.13.0, and DuckDB 2.0.1
+ADBC fixtures. Formatting, strict workspace Clippy, and Cargo Deny also
+passed. The Serde pin moved to 1.0.230 after 1.0.229 was yanked. The Docker
+driver stages were exercised with both an empty and a selected driver set.
+
+### Next implementation work
+
+- Resolve the dependency set for **WP-3.1**, then implement Iceberg REST
+  catalog discovery and snapshot-aware reads with positional deletes and
+  schema evolution.
+- Verify table- and snapshot-scoped cache invalidation, including concurrent
+  fills and retention of unrelated results.
+- Wire the existing PostgreSQL CDC barriers into strict cache admission and
+  expand the ADBC driver verification matrix. Drivers blocked inside native
+  calls can hold a worker slot after the local deadline.
+
+See the [roadmap](../ROADMAP.md#next-steps) and the
+[delivery plan](PROJECT_PLAN.md) for acceptance criteria.
+
+## Historical record for PR #32
 
 Verified 28 October 2026 on Rust 1.88.0 / Linux x86_64. The local working branch
 was fast-forwarded to agent preview commit `567b2c1` before these additions.
 This is an unreleased source preview, not the complete production program.
-The changes are published through [draft PR #32](https://github.com/igloodb/igloodb/pull/32);
-publication of source does not clear the release gate below.
+The [draft PR #32](https://github.com/igloodb/igloodb/pull/32) records that preview and its original release gates.
 Implementation and review used four Luna subagents with root integration.
 
-## Implemented
+### Implemented
 
 - `mcp-http`: authenticated Streamable HTTP MCP sharing the existing read-only
   agent kernel. Supports environment or rotating secret-file tokens, Host/Origin
@@ -25,7 +57,7 @@ Implementation and review used four Luna subagents with root integration.
   dependency, and CI coverage for logical replication and the wire-level race.
 - Agreed project plan, refreshed market research, current roadmap and operator docs.
 
-## Verification
+### Verification
 
 The complete suite passed **198 tests**: 160 library tests and 38 integration
 tests. PostgreSQL and both ADBC driver paths were enabled, not skipped. Fixtures:
@@ -50,7 +82,7 @@ CLI JSON output and credential redaction. The wire race blocks upstream table
 scans, invalidates during execution and verifies rejected late fills for simple
 and zero-parameter extended queries, followed by successful fresh fills.
 
-## Dependency audit at PR #32
+### Dependency audit at PR #32
 
 `cargo deny --color never --all-features check` passes licenses, bans and sources,
 but fails on these existing compression dependencies:
@@ -68,17 +100,3 @@ with the crates.io backports in zstd 0.13.6, zstd-safe 7.4.2, and zstd-sys
 2.2.0. The updated lockfile uses Rust 1.95. The audit records a separate
 informational maintenance exception for Chrono, which Arrow and DataFusion
 still require.
-
-## Next implementation work
-
-The native CDC foundation is **not connected to query-cache validation**. Agent
-queries still bypass cache; pgwire retains its existing TTL/file-event freshness.
-Incremental materializations are not implemented. Follow the dependency-ordered
-[project plan](PROJECT_PLAN.md) to add publication/source/schema/privilege validation,
-query-scoped source snapshots, strict per-source federated cache barriers and
-admission, then incremental operators and operational hardening.
-
-The CDC probe's control connection uses `NoTls`, matching the current native
-adapter. Encrypted control connections, production source certification,
-independent permission domains and complete source cancellation are unfinished.
-No production-readiness or comparative performance claims follow from these tests.
