@@ -3,3 +3,6 @@ Dockerfile
 .dockerignore
 .git
 .gitignore
+.env
+igloo.toml
+crypto_ohlcv_data

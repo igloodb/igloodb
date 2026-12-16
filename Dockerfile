@@ -1,18 +1,25 @@
 # Use specific Rust version with build dependencies
-FROM rust:1.87 AS builder
+FROM rust:1.95-bookworm AS builder
 
 WORKDIR /app
 
-# Build dependencies first so they are cached independently of source changes.
 COPY Cargo.toml Cargo.lock ./
-RUN mkdir src \
-    && echo "fn main() {}" > src/main.rs \
-    && cargo build --release \
-    && rm -rf src target/release/igloo target/release/deps/igloo-*
-
-# Now copy the real source code and build the actual binary.
 COPY src ./src
-RUN cargo build --release
+COPY crates ./crates
+RUN cargo build --release --locked
+
+FROM debian:bookworm-slim AS adbc-drivers
+# Space-separated dbc registry names or name=version pins.
+ARG IGLOO_ADBC_DRIVERS=""
+SHELL ["/bin/bash", "-e", "-c"]
+COPY scripts/install-adbc-drivers.sh /tmp/install-adbc-drivers.sh
+RUN read -r -a drivers <<< "$IGLOO_ADBC_DRIVERS"; \
+    mkdir -p /etc/adbc/drivers; \
+    if (( ${#drivers[@]} )); then \
+        apt-get update; \
+        apt-get install -y --no-install-recommends ca-certificates curl; \
+        DBC_BIN_DIR=/tmp/dbc-bin DBC_INSTALL_LEVEL=system bash /tmp/install-adbc-drivers.sh "${drivers[@]}"; \
+    fi
 
 # Create minimal runtime image
 FROM debian:bookworm-slim
@@ -22,6 +29,8 @@ WORKDIR /app
 
 # Only copy what's needed
 COPY --from=builder /app/target/release/igloo /app/igloo
+# dbc manifests reference their shared libraries by absolute path.
+COPY --from=adbc-drivers /etc/adbc/drivers /etc/adbc/drivers
 COPY dummy_iceberg_cdc ./dummy_iceberg_cdc
 
-CMD ["/app/igloo"]
+CMD ["/app/igloo", "serve"]
