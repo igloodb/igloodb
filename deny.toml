@@ -11,11 +11,18 @@ all-features = true
 # the exposure and a link to the tracking issue.
 yanked = "deny"
 ignore = [
-    # paste is an unmaintained proc-macro (RUSTSEC-2024-0436), pulled in
-    # transitively by arrow 53 / datafusion 44. Compile-time only, no
-    # runtime exposure. Goes away with the next arrow/datafusion major
-    # upgrade (roadmap F0.2 dependency-currency policy).
-    "RUSTSEC-2024-0436",
+    # Informational maintenance notice. Arrow and DataFusion require Chrono
+    # for temporal values, and the notice identifies no runtime vulnerability.
+    # Revisit when the upstream graph migrates.
+    # https://github.com/chronotope/chrono/issues/1768
+    "RUSTSEC-2026-0543",
+    # object_store 0.13.2 (pinned by DataFusion 54.2.0) constrains quick-xml to
+    # ^0.39.0, so 0.41.0+ is not reachable until DataFusion/object_store upgrades.
+    # Only used to parse responses from configured object stores.
+    # https://github.com/tafia/quick-xml/issues/969
+    "RUSTSEC-2026-0194",
+    # https://github.com/tafia/quick-xml/issues/970
+    "RUSTSEC-2026-0195",
 ]
 
 [licenses]
@@ -33,6 +40,8 @@ allow = [
     "CC0-1.0",
     "Unicode-3.0",
     "OpenSSL",
+    # Mozilla CA trust-root data used by webpki-roots for native CDC TLS.
+    "CDLA-Permissive-2.0",
 ]
 
 # ring bundles code under MIT/ISC/OpenSSL; spell it out for cargo-deny.
@@ -40,6 +49,17 @@ allow = [
 crate = "ring"
 expression = "MIT AND ISC AND OpenSSL"
 license-files = [{ path = "LICENSE", hash = 0xbd0eed23 }]
+
+[[licenses.exceptions]]
+# DataFusion's bzip2 codec uses this permissively licensed implementation.
+crate = "libbz2-rs-sys"
+allow = ["bzip2-1.0.6"]
+
+[[licenses.exceptions]]
+# pgwire's SCRAM channel binding parses X.509 certificates with this
+# MPL-licensed dependency. MPL applies to the covered dependency files.
+crate = "x509-certificate"
+allow = ["MPL-2.0"]
 
 [bans]
 # Duplicate major versions bloat builds; keep visible but non-fatal.

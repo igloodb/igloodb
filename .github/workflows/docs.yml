@@ -3,10 +3,17 @@ name: Docs
 on:
   push:
     branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
   workflow_dispatch:
 
 permissions:
   contents: read
+
+env:
+  # ubuntu-26.04 (GCC 15) defaults to -std=gnu23, which removes ATOMIC_VAR_INIT
+  # still used by mimalloc-rust-sys 1.7.2 (pulled in by dbsp 0.334.3).
+  CFLAGS: -std=gnu17
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -14,6 +21,7 @@ concurrency:
 
 jobs:
   build:
+    name: Build docs
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -24,7 +32,11 @@ jobs:
       - name: Cache cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
       - name: Build rustdoc
-        run: cargo doc --no-deps
+        run: cargo doc --workspace --no-deps --locked
+      - name: Install Pandoc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pandoc
       - name: Assemble site
         run: |
           mkdir -p _site
@@ -53,11 +65,13 @@ jobs:
           HTML
           touch _site/.nojekyll
       - name: Upload Pages artifact
+        if: github.event_name != 'pull_request' && github.event.repository.has_pages
         uses: actions/upload-pages-artifact@v5
         with:
           path: _site
 
   deploy:
+    if: github.event_name != 'pull_request' && github.event.repository.has_pages
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10

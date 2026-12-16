@@ -1,0 +1,42 @@
+# Example for the in-memory crypto demo tables. Adapt table paths to configured sources.
+[objects.Asset]
+table = "datafusion.public.crypto_assets"
+primary_key = "symbol"
+[objects.Asset.properties.symbol]
+column = "symbol"
+concept = "AssetSymbol"
+sensitivity = "public"
+[objects.Asset.properties.name]
+column = "name"
+[objects.OhlcvCandle]
+table = "datafusion.public.crypto_ohlcv"
+primary_key = ["symbol", "timestamp"]
+[objects.OhlcvCandle.properties.symbol]
+column = "asset"
+[objects.OhlcvCandle.properties.timestamp]
+column = "ts"
+[objects.OhlcvCandle.properties.close]
+column = "close"
+unit = "USD"
+[objects.OhlcvCandle.properties.close_twice]
+expr = "close * 2"
+unit = "USD"
+[objects.OhlcvCandle.properties.volume]
+column = "volume"
+[links.candles]
+from = "Asset"
+to = "OhlcvCandle"
+join_keys = [{ from = "symbol", to = "symbol" }]
+cardinality = "one_to_many"
+[metrics.avg_close]
+object = "OhlcvCandle"
+expr = "avg(close)"
+description = "Average closing price"
+[metrics.total_volume]
+object = "OhlcvCandle"
+expr = "sum(volume)"
+[taxonomies.crypto.nodes.Layer1]
+members = ["BTC"]
+[taxonomies.crypto.nodes.SmartContractPlatform]
+parent = "Layer1"
+members = ["ETH", "SOL"]

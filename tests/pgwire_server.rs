@@ -18,8 +18,22 @@ use tokio_postgres::{NoTls, SimpleQueryMessage};
 
 use igloo::cache_layer::Cache;
 use igloo::cdc_sync::CdcListener;
+use igloo::config::PostgresSource;
 use igloo::datafusion_engine::DataFusionEngine;
-use igloo::server::serve_with_listener;
+use igloo::server::serve_with_security;
+
+#[path = "support/pgwire.rs"]
+mod pgwire_support;
+
+/// The single PostgreSQL source these tests federate over: every base table
+/// in the `public` schema of the test database.
+fn pg_sources(uri: &str) -> Vec<PostgresSource> {
+    vec![PostgresSource::new(
+        "postgres",
+        uri,
+        vec!["public".to_string()],
+    )]
+}
 
 fn write_parquet_fixture(dir: &std::path::Path) {
     let schema = Arc::new(ArrowSchema::new(vec![
@@ -77,7 +91,7 @@ async fn pgwire_client_queries_and_survives_errors() {
         .unwrap();
 
     let engine = Arc::new(
-        DataFusionEngine::new(dir.to_str().unwrap(), &uri, &["public".to_string()])
+        DataFusionEngine::new(dir.to_str().unwrap(), &pg_sources(&uri))
             .await
             .expect("engine init failed"),
     );
@@ -86,14 +100,17 @@ async fn pgwire_client_queries_and_survives_errors() {
     let cache = Arc::new(Cache::new(64, Duration::from_secs(300)));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(serve_with_listener(engine, cache, listener));
+    let server = tokio::spawn(serve_with_security(
+        engine,
+        cache,
+        listener,
+        pgwire_support::security(),
+    ));
 
-    let (client, connection) = tokio_postgres::connect(
-        &format!("host={} port={} user=igloo", addr.ip(), addr.port()),
-        NoTls,
-    )
-    .await
-    .expect("client failed to connect to igloo pgwire server");
+    let (client, connection) =
+        tokio_postgres::connect(&pgwire_support::connection_string(addr), NoTls)
+            .await
+            .expect("client failed to connect to igloo pgwire server");
     let client_conn = tokio::spawn(connection);
 
     // 1. A valid query over the parquet-backed table returns correct rows.
@@ -107,6 +124,16 @@ async fn pgwire_client_queries_and_survives_errors() {
     assert_eq!(rows[0].get(1), Some("world"));
     assert_eq!(rows[1].get(0), Some("42"));
     assert_eq!(rows[1].get(1), Some("hello"));
+
+    let empty = client
+        .simple_query("SELECT user_id, data FROM iceberg WHERE false")
+        .await
+        .unwrap();
+    assert!(matches!(
+        empty.as_slice(),
+        [SimpleQueryMessage::RowDescription(columns), SimpleQueryMessage::CommandComplete(0)]
+            if columns.iter().map(|column| column.name()).eq(["user_id", "data"])
+    ));
 
     // 2. An invalid query returns an error...
     let err = client
@@ -163,7 +190,7 @@ async fn cdc_event_refreshes_cached_pgwire_results() {
         .unwrap();
 
     let engine = Arc::new(
-        DataFusionEngine::new(parquet_dir.to_str().unwrap(), &uri, &["public".to_string()])
+        DataFusionEngine::new(parquet_dir.to_str().unwrap(), &pg_sources(&uri))
             .await
             .unwrap(),
     );
@@ -173,14 +200,17 @@ async fn cdc_event_refreshes_cached_pgwire_results() {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(serve_with_listener(engine, cache.clone(), listener));
+    let server = tokio::spawn(serve_with_security(
+        engine,
+        cache.clone(),
+        listener,
+        pgwire_support::security(),
+    ));
 
-    let (client, connection) = tokio_postgres::connect(
-        &format!("host={} port={} user=igloo", addr.ip(), addr.port()),
-        NoTls,
-    )
-    .await
-    .unwrap();
+    let (client, connection) =
+        tokio_postgres::connect(&pgwire_support::connection_string(addr), NoTls)
+            .await
+            .unwrap();
     let client_conn = tokio::spawn(connection);
 
     let query = format!("SELECT extra_info FROM {table} WHERE user_id = 42");
@@ -251,29 +281,39 @@ async fn extended_protocol_prepared_statements_and_parameters() {
     setup
         .batch_execute(&format!(
             "DROP TABLE IF EXISTS {table};
-             CREATE TABLE {table} (user_id BIGINT NOT NULL, extra_info TEXT);
+             CREATE TABLE {table} (
+               user_id BIGINT NOT NULL,
+               extra_info TEXT,
+               payload BYTEA,
+               recorded_at TIMESTAMPTZ
+             );
              INSERT INTO {table} (user_id, extra_info) VALUES
-               (42, 'vip'), (7, 'lucky'), (100, NULL);"
+               (42, 'vip'), (7, 'lucky'), (100, NULL);
+             UPDATE {table} SET payload = decode('00ff', 'hex'),
+               recorded_at = '2024-01-15 10:00:00+00' WHERE user_id = 42;"
         ))
         .await
         .unwrap();
 
     let engine = Arc::new(
-        DataFusionEngine::new(parquet_dir.to_str().unwrap(), &uri, &["public".to_string()])
+        DataFusionEngine::new(parquet_dir.to_str().unwrap(), &pg_sources(&uri))
             .await
             .unwrap(),
     );
     let cache = Arc::new(Cache::new(64, Duration::from_secs(300)));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(serve_with_listener(engine, cache.clone(), listener));
+    let server = tokio::spawn(serve_with_security(
+        engine,
+        cache.clone(),
+        listener,
+        pgwire_support::security(),
+    ));
 
-    let (client, connection) = tokio_postgres::connect(
-        &format!("host={} port={} user=igloo", addr.ip(), addr.port()),
-        NoTls,
-    )
-    .await
-    .unwrap();
+    let (client, connection) =
+        tokio_postgres::connect(&pgwire_support::connection_string(addr), NoTls)
+            .await
+            .unwrap();
     let client_conn = tokio::spawn(connection);
 
     // 1. Unnamed statement, untyped binary i64 parameter: the server must
@@ -318,6 +358,33 @@ async fn extended_protocol_prepared_statements_and_parameters() {
     let infos: Vec<Option<&str>> = rows.iter().map(|r| r.get(0)).collect();
     assert!(infos.contains(&Some("vip")), "got {infos:?}");
     assert!(infos.contains(&None), "NULL column decodes; got {infos:?}");
+
+    let typed_int4 = client
+        .prepare_typed(
+            &format!("SELECT user_id FROM {table} WHERE user_id = $1"),
+            &[tokio_postgres::types::Type::INT4],
+        )
+        .await
+        .unwrap();
+    let rows = client.query(&typed_int4, &[&42i32]).await.unwrap();
+    assert_eq!(rows[0].get::<_, i64>(0), 42);
+
+    let timestamp = chrono::DateTime::parse_from_rfc3339("2024-01-15T10:00:00Z")
+        .unwrap()
+        .to_utc();
+    let rows = client
+        .query(
+            &format!("SELECT payload, recorded_at FROM {table} WHERE recorded_at = $1"),
+            &[&timestamp],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get::<_, Vec<u8>>(0), [0, 255]);
+    assert_eq!(
+        rows[0].get::<_, chrono::DateTime<chrono::Utc>>(1),
+        timestamp
+    );
 
     // 4. Zero-parameter statements share the cache with the simple path.
     let shared: &str = &format!("SELECT COUNT(*) FROM {table}");
@@ -387,29 +454,34 @@ async fn concurrent_load_50_connections_mixed_queries() {
         .unwrap();
 
     let engine = Arc::new(
-        DataFusionEngine::new(parquet_dir.to_str().unwrap(), &uri, &["public".to_string()])
+        DataFusionEngine::new(parquet_dir.to_str().unwrap(), &pg_sources(&uri))
             .await
             .unwrap(),
     );
     let cache = Arc::new(Cache::new(256, Duration::from_secs(300)));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(serve_with_listener(engine, cache.clone(), listener));
-    let addr = format!("host={} port={}", addr.ip(), addr.port());
+    let server = tokio::spawn(serve_with_security(
+        engine,
+        cache.clone(),
+        listener,
+        pgwire_support::security(),
+    ));
+    let addr = pgwire_support::connection_string(addr);
 
     const CONNECTIONS: usize = 50;
     let barrier = Arc::new(tokio::sync::Barrier::new(CONNECTIONS));
     let mut handles = Vec::with_capacity(CONNECTIONS);
     for conn_idx in 0..CONNECTIONS {
-        let addr = addr.clone();
         let barrier = barrier.clone();
         let table = table.clone();
+        // Establish sessions first so the query-load test can start all 50
+        // at once after the authentication exchange.
+        let (client, connection) = tokio_postgres::connect(&addr, NoTls)
+            .await
+            .expect("connect to igloo");
+        let conn_task = tokio::spawn(connection);
         handles.push(tokio::spawn(async move {
-            let (client, connection) = tokio_postgres::connect(&addr, NoTls)
-                .await
-                .expect("connect to igloo");
-            let conn_task = tokio::spawn(connection);
-
             // Fire every connection at once so the server sees real overlap.
             barrier.wait().await;
 
