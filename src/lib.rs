@@ -1,16 +1,9 @@
-// src/lib.rs
-//! Igloo: a SQL query engine with a caching layer, built on DataFusion,
-//! Arrow and ADBC. This library crate exposes the building blocks; the
-//! `igloo` binary in `main.rs` wires them together.
+//! Public compatibility facade for the Igloo engine and interfaces.
 
-pub mod adbc_postgres;
-pub mod cache_layer;
-pub mod catalog;
-pub mod cdc_sync;
-pub mod config;
-pub mod crypto_metrics;
-pub mod datafusion_engine;
-pub mod errors;
-pub mod postgres_table;
-pub mod pushdown;
-pub mod server;
+pub use igloo_cli::{agent_cli, cdc_cli};
+pub use igloo_query::{
+    adbc_postgres, adbc_source, agent, cache_layer, catalog, cdc_sync, config, connectors,
+    crypto_metrics, datafusion_engine, disk_cache, errors, postgres_cdc, postgres_table, pushdown,
+    time_series,
+};
+pub use igloo_server::{flight_sql, mcp, observability, server};

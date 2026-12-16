@@ -29,8 +29,19 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::parquet::arrow::ArrowWriter;
 use tokio_postgres::{Client, NoTls};
 
+use igloo::config::PostgresSource;
 use igloo::datafusion_engine::DataFusionEngine;
 use igloo::postgres_table::PostgresTable;
+
+/// The single PostgreSQL source these tests federate over: every base table
+/// in the `public` schema of the test database.
+fn pg_sources(uri: &str) -> Vec<PostgresSource> {
+    vec![PostgresSource::new(
+        "postgres",
+        uri,
+        vec!["public".to_string()],
+    )]
+}
 
 /// Tests here mutate shared catalog state; serialize them within this binary.
 static DB_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
@@ -118,11 +129,10 @@ async fn seed(client: &Client) {
         let note = if i % 10 == 0 {
             "NULL".to_string()
         } else {
-            format!("'note-{}'", i)
+            format!("'note-{i}'")
         };
         values.push(format!(
-            "({}, {}, {}::double precision, {}, {})",
-            i, category, i, active, note
+            "({i}, {category}, {i}::double precision, {active}, {note})"
         ));
     }
     let sql = format!(
@@ -183,7 +193,7 @@ async fn selective_query_reduces_rows_fetched_from_postgres() {
     seed(&client).await;
 
     let dir = temp_parquet_dir("reduce");
-    let engine = DataFusionEngine::new(dir.to_str().unwrap(), &uri, &["public".to_string()])
+    let engine = DataFusionEngine::new(dir.to_str().unwrap(), &pg_sources(&uri))
         .await
         .expect("engine init failed");
 
@@ -199,14 +209,9 @@ async fn selective_query_reduces_rows_fetched_from_postgres() {
     let fetched = provider_rows_fetched(&engine, "pushdown_items").await;
     assert!(
         fetched < 50,
-        "expected << {} rows fetched with pushdown, got {}",
-        ROW_COUNT,
-        fetched
+        "expected << {ROW_COUNT} rows fetched with pushdown, got {fetched}"
     );
-    eprintln!(
-        "rows_fetched with pushdown for `id > 995`: {} (table has {})",
-        fetched, ROW_COUNT
-    );
+    eprintln!("rows_fetched with pushdown for `id > 995`: {fetched} (table has {ROW_COUNT})");
 
     client
         .batch_execute("DROP TABLE IF EXISTS pushdown_items;")
@@ -228,14 +233,10 @@ async fn without_pushdown_fetches_the_whole_table() {
     seed(&client).await;
 
     let dir = temp_parquet_dir("nopush");
-    let engine = DataFusionEngine::new_with_pushdown(
-        dir.to_str().unwrap(),
-        &uri,
-        &["public".to_string()],
-        false,
-    )
-    .await
-    .expect("engine init failed");
+    let engine =
+        DataFusionEngine::new_with_pushdown(dir.to_str().unwrap(), &pg_sources(&uri), false)
+            .await
+            .expect("engine init failed");
 
     let batches = engine
         .query("SELECT id, category FROM pushdown_items WHERE id > 995")
@@ -272,17 +273,13 @@ async fn pushed_and_unpushed_results_are_identical() {
 
     let dir_on = temp_parquet_dir("diff_on");
     let dir_off = temp_parquet_dir("diff_off");
-    let engine_on = DataFusionEngine::new(dir_on.to_str().unwrap(), &uri, &["public".to_string()])
+    let engine_on = DataFusionEngine::new(dir_on.to_str().unwrap(), &pg_sources(&uri))
         .await
         .expect("engine (pushdown on) init failed");
-    let engine_off = DataFusionEngine::new_with_pushdown(
-        dir_off.to_str().unwrap(),
-        &uri,
-        &["public".to_string()],
-        false,
-    )
-    .await
-    .expect("engine (pushdown off) init failed");
+    let engine_off =
+        DataFusionEngine::new_with_pushdown(dir_off.to_str().unwrap(), &pg_sources(&uri), false)
+            .await
+            .expect("engine (pushdown off) init failed");
 
     let queries = [
         // pushable comparisons
@@ -348,7 +345,7 @@ async fn hostile_predicate_value_is_neutralized() {
     seed(&client).await;
 
     let dir = temp_parquet_dir("hostile");
-    let engine = DataFusionEngine::new(dir.to_str().unwrap(), &uri, &["public".to_string()])
+    let engine = DataFusionEngine::new(dir.to_str().unwrap(), &pg_sources(&uri))
         .await
         .expect("engine init failed");
 
@@ -392,8 +389,103 @@ async fn provider_rows_fetched(engine: &DataFusionEngine, name: &str) -> u64 {
         .await
         .expect("provider registered");
     provider
-        .as_any()
         .downcast_ref::<PostgresTable>()
         .expect("provider is a PostgresTable")
         .rows_fetched()
+}
+
+#[tokio::test]
+async fn pushdown_respects_postgres_value_semantics() {
+    use datafusion::prelude::SessionContext;
+    use igloo::catalog::PG_TYPE_META_KEY;
+
+    let Ok(uri) = std::env::var("IGLOO_TEST_POSTGRES_URI") else {
+        eprintln!("skipping pushdown test: IGLOO_TEST_POSTGRES_URI is not set");
+        return;
+    };
+    let client = Arc::new(connect(&uri).await);
+    // Both DataFusion contexts share this client, so they see the same
+    // session settings and temporary table.
+    client
+        .batch_execute(
+            "SET standard_conforming_strings = off;
+             CREATE TEMP TABLE pushdown_value_types (
+                 id bigint PRIMARY KEY, label text, code character(3),
+                 payload json, key uuid, score double precision
+             );
+             INSERT INTO pushdown_value_types VALUES (
+                 1, NULL, 'a', '{\"x\": 1}', '7b386754-91a4-4be4-9cf9-d50d6389f78b', NULL
+             ), (2, 'other', 'b', NULL, NULL, 0.0), (3, NULL, NULL, NULL, NULL, NULL);",
+        )
+        .await
+        .unwrap();
+    client
+        .execute(
+            "UPDATE pushdown_value_types SET label = $1, score = $2 WHERE id = 1",
+            &[&r"north\trail", &-0.0f64],
+        )
+        .await
+        .unwrap();
+    let negative_nan = f64::from_bits(0xfff8_0000_0000_0000);
+    client
+        .execute(
+            "UPDATE pushdown_value_types SET score = $1 WHERE id = 3",
+            &[&negative_nan],
+        )
+        .await
+        .unwrap();
+
+    let text = |name, pg_type: &str| {
+        Field::new(name, DataType::Utf8, true)
+            .with_metadata([(PG_TYPE_META_KEY.into(), pg_type.into())].into())
+    };
+    let schema = ArrowSchema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        text("label", "text"),
+        text("code", "bpchar"),
+        text("payload", "json"),
+        text("key", "uuid"),
+        Field::new("score", DataType::Float64, true),
+    ]);
+    let provider = Arc::new(PostgresTable::from_client(
+        client,
+        "pg_temp",
+        "pushdown_value_types",
+        Arc::new(schema),
+    ));
+    let off_provider = Arc::new(provider.as_ref().clone().with_filter_pushdown(false));
+    let on = SessionContext::new();
+    let off = SessionContext::new();
+    on.register_table("items", provider.clone()).unwrap();
+    off.register_table("items", off_provider).unwrap();
+
+    let escaped = on
+        .sql(r"SELECT id FROM items WHERE label = 'north\trail'")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(normalize(&escaped), ["1"]);
+    assert_eq!(provider.rows_fetched(), 1);
+
+    for predicate in [
+        "code <> 'a'",
+        "payload = '{\"x\":1}'",
+        "key IN ('not-a-uuid', '7b386754-91a4-4be4-9cf9-d50d6389f78b')",
+        "score <> 0.0",
+        "score NOT IN (0.0, 2.0)",
+        "score < 1.0",
+    ] {
+        let sql = format!("SELECT id FROM items WHERE {predicate}");
+        let actual = on
+            .sql(&sql)
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap_or_else(|error| panic!("{predicate}: {error}"));
+        let expected = off.sql(&sql).await.unwrap().collect().await.unwrap();
+        assert_eq!(normalize(&actual), normalize(&expected), "{predicate}");
+    }
 }
