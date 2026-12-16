@@ -156,7 +156,10 @@ impl IglooQueryHandler {
             .cache_key
             .filter(|_| self.cache_queries && params.is_empty())
         {
-            Some(key) => match self.cache.lookup(key) {
+            Some(key) => match self
+                .cache
+                .lookup_with_dependencies(key, query.cache_dependencies)
+            {
                 CacheLookup::Hit(batches) => {
                     log::debug!("pgwire cache hit");
                     return batches_to_response_in_format(batches, format);

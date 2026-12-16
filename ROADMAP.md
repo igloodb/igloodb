@@ -1,6 +1,6 @@
 # Igloo roadmap
 
-Updated **13 December 2026**. Igloo is an experimental, single-node SQL federation
+Updated **16 December 2026**. Igloo is an experimental, single-node SQL federation
 engine built with Rust, DataFusion and Arrow. The goal is to query data across
 databases, warehouses and lakehouses through familiar SQL clients and simple
 interfaces for developers and their AI agents.
@@ -30,8 +30,8 @@ verification and remaining work.
 | --- | --- | --- |
 | SQL and agents | SCRAM pgwire, loopback Flight SQL with Arrow streaming and managed-table uploads, JSON CLI, and authenticated HTTP MCP | End-to-end protocol parity, broader execution limits, and independent permission domains |
 | ADBC federation | Named dbc drivers, read-only sessions, encrypted source settings, per-source deadlines, and conservative NULL predicate pushdown | More certified driver and type combinations, pooling, and driver-specific cancellation |
-| Freshness | Arrow-weighted result cache, generation-fenced invalidation, optional persistent Parquet range cache, and a native PostgreSQL CDC probe | Connect committed CDC barriers to query-cache admission and invalidate only affected entries |
-| Lakehouse | Named Parquet tables with inferred schemas and a legacy fixed-schema registration | Apache Iceberg catalogs, snapshot reads, delete files, and schema evolution |
+| Freshness | Arrow-weighted result cache, local table- and snapshot-scoped commit markers, optional persistent Parquet range cache, and a native PostgreSQL CDC probe | Connect committed PostgreSQL CDC barriers to query-cache admission |
+| Lakehouse | Named Parquet tables and an Iceberg REST preview with startup-pinned snapshots on local storage | Remote object-store qualification, automatic snapshot refresh, and OLake interoperability |
 | Streaming analytics | Tundra workload tables can be registered with the shared execution engine | Measure query and ingest behavior under sustained load |
 
 WP-2.2 passed 289 local workspace tests with disposable PostgreSQL 15 and
@@ -42,20 +42,15 @@ that is already blocked can keep its worker slot until it returns.
 
 ## Next steps
 
-1. **Prototype Iceberg reads (WP-3.1).** Resolve a compatible Iceberg, Arrow and
-   DataFusion dependency set. Implement REST catalog discovery against a local
-   fixture and verify snapshot selection, positional deletes, schema evolution,
-   and time travel against known results.
-2. **Invalidate by table and snapshot.** Attach table and snapshot identifiers
-   to cache dependencies. Verify that a commit invalidates affected results
-   and that unrelated results stay warm. Cover concurrent fills and repeated
-   events.
-3. **Finish strict PostgreSQL freshness.** Connect the existing committed CDC
+1. **Finish strict PostgreSQL freshness.** Connect the existing committed CDC
    barriers to query-scoped snapshots and cache admission. Test lag, rollback,
    disconnect, and recovery.
-4. **Broaden ADBC certification.** Add DuckDB cross-source joins and live tests
+2. **Broaden ADBC certification.** Add DuckDB cross-source joins and live tests
    for MySQL and SQL Server. Record supported types and failure behavior before
    widening the tested driver matrix.
+3. **Qualify Iceberg storage and refresh.** Exercise a supported object store,
+   compare equality deletes and partition pruning with a reference reader, then
+   wire catalog snapshot changes into refresh and cache admission.
 
 ## Phase 0 — Foundation
 
@@ -155,8 +150,9 @@ Local JSON change files are a simulation/input mechanism, not transaction-log CD
 
 - [x] Poll local events, deduplicate observed files and clear the whole cache on new
   events; end-to-end integration coverage exists for that behavior.
-- [ ] Extract dependencies from joins, subqueries, CTEs and views; invalidate only
-  affected entries using fully qualified source/table identities.
+- [x] In the preview, scoped commit markers evict cached results by registered table
+  and optional snapshot. Query plans capture dependencies through joins, CTEs,
+  and subqueries. Queries with plans hidden behind views bypass the cache.
 - [ ] Define and test strict, bounded-staleness and TTL-only policies, including
   source lag/disconnect behavior and the absence of a common source snapshot.
 - [ ] Return source watermarks/snapshot IDs where available; avoid a single
@@ -178,6 +174,8 @@ to broader source coverage through external replication systems such as OLake.
 
 - [ ] Read a table through a supported Iceberg catalog and object store, starting
   with a documented REST-catalog setup and credentials supplied securely.
+- [x] At startup the preview loads the current or an explicit historical snapshot
+  for each allowlisted table from a trusted local REST catalog.
 - [ ] Match a reference reader at a fixed snapshot through appends, overwrites,
   position/equality deletes and column evolution; test partition pruning.
 - [ ] Pin a snapshot throughout a query and support explicit historical reads.

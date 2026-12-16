@@ -77,6 +77,7 @@ async fn race_simple_query(
     lock_holder: &Client,
     cache: &Cache,
     table: &str,
+    event_dir: &std::path::Path,
 ) -> Result<(), String> {
     let query = format!("SELECT id FROM {table} WHERE id = 41");
     lock_holder
@@ -91,7 +92,12 @@ async fn race_simple_query(
     let query_task = tokio::spawn(async move { query_client.simple_query(&query_sql).await });
     let result = async {
         wait_for_blocked_scan(observer, table).await?;
-        cache.clear();
+        std::fs::write(
+            event_dir.join("commit.json"),
+            format!(r#"{{"version":1,"type":"table_commit","table":"cache_race.public.{table}","commit_id":"race-1"}}"#),
+        ).map_err(|error| error.to_string())?;
+        let listener = igloo::cdc_sync::CdcListener::new(event_dir.to_str().ok_or("invalid event directory")?);
+        if listener.sync(cache) != 1 { return Err("commit event was not processed".to_string()); }
         lock_holder
             .batch_execute("COMMIT")
             .await
@@ -229,7 +235,17 @@ async fn pgwire_inflight_scans_cannot_refill_cache_after_clear() {
     let client = Arc::new(client);
     let client_task = tokio::spawn(client_connection);
 
-    let simple_result = race_simple_query(client.clone(), &observer, &setup, &cache, &table).await;
+    let event_dir = parquet_dir.join("events");
+    std::fs::create_dir_all(&event_dir).expect("create event directory");
+    let simple_result = race_simple_query(
+        client.clone(),
+        &observer,
+        &setup,
+        &cache,
+        &table,
+        &event_dir,
+    )
+    .await;
     let mut result = simple_result;
     if result.is_ok() {
         cache.clear();
@@ -248,4 +264,79 @@ async fn pgwire_inflight_scans_cannot_refill_cache_after_clear() {
 
     assert!(result.is_ok(), "cache invalidation race failed: {result:?}");
     cleanup.expect("drop unique cache-race table");
+}
+
+#[tokio::test]
+async fn pgwire_table_commit_invalidates_postgres_aliases_only() {
+    let Ok(uri) = std::env::var("IGLOO_TEST_POSTGRES_URI") else {
+        eprintln!("skipping cache invalidation test: IGLOO_TEST_POSTGRES_URI is not set");
+        return;
+    };
+    let suffix = Uuid::new_v4().simple().to_string();
+    let table = format!("igloo_cache_a_{suffix}");
+    let other = format!("igloo_cache_b_{suffix}");
+    let dir = std::env::temp_dir().join(format!("igloo_cache_scoped_{suffix}"));
+    let events = dir.join("events");
+    let parquet = dir.join("parquet");
+    std::fs::create_dir_all(&events).unwrap();
+    std::fs::create_dir_all(&parquet).unwrap();
+    let setup = connect(&uri).await;
+    setup.batch_execute(&format!(
+        "CREATE TABLE {table} (id BIGINT); CREATE TABLE {other} (id BIGINT); INSERT INTO {table} VALUES (1); INSERT INTO {other} VALUES (10);"
+    )).await.unwrap();
+    let source = PostgresSource::new("cache_scoped", uri, vec!["public".into()])
+        .with_tables(vec![table.clone(), other.clone()]);
+    let engine = Arc::new(
+        DataFusionEngine::new(parquet.to_str().unwrap(), &[source])
+            .await
+            .unwrap(),
+    );
+    let cache = Arc::new(Cache::new(16, Duration::from_secs(300)));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(serve_with_security(
+        engine,
+        cache.clone(),
+        listener,
+        pgwire_support::security(),
+    ));
+    let (client, connection) =
+        tokio_postgres::connect(&pgwire_support::connection_string(addr), NoTls)
+            .await
+            .unwrap();
+    let client_task = tokio::spawn(connection);
+    let bare = format!("SELECT id FROM {table}");
+    let qualified = format!("SELECT id FROM cache_scoped.public.{table}");
+    let cte = format!("WITH source AS (SELECT id FROM {table}) SELECT id FROM source");
+    let unrelated = format!("SELECT id FROM {other}");
+    for sql in [&bare, &qualified, &cte, &unrelated] {
+        let value = simple_value(&client.simple_query(sql).await.unwrap()).unwrap();
+        assert_eq!(value, if sql == &unrelated { 10 } else { 1 });
+    }
+    setup
+        .batch_execute(&format!(
+            "UPDATE {table} SET id = 2; UPDATE {other} SET id = 20;"
+        ))
+        .await
+        .unwrap();
+    std::fs::write(events.join("commit.json"), format!(r#"{{"version":1,"type":"table_commit","table":"cache_scoped.public.{table}","commit_id":"commit-1"}}"#)).unwrap();
+    let cdc = igloo::cdc_sync::CdcListener::new(events.to_str().unwrap());
+    assert_eq!(cdc.sync(&cache), 1);
+    for sql in [&bare, &qualified, &cte] {
+        assert_eq!(
+            simple_value(&client.simple_query(sql).await.unwrap()).unwrap(),
+            2
+        );
+    }
+    assert_eq!(
+        simple_value(&client.simple_query(&unrelated).await.unwrap()).unwrap(),
+        10
+    );
+    server.abort();
+    client_task.abort();
+    setup
+        .batch_execute(&format!("DROP TABLE {table}; DROP TABLE {other};"))
+        .await
+        .unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
 }

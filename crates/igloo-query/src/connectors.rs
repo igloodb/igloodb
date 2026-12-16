@@ -254,7 +254,7 @@ pub fn inventory() -> Value {
             {"id":"postgres","status":"tested","configuration":"sources","mode":"live_query","discovery":true,"cdc":false},
             {"id":"adbc","status":"experimental","configuration":"adbc_sources","mode":"live_query","discovery":"ADBC GetObjects + GetTableSchema","tested_drivers":["postgresql 1.13.0","sqlite 1.13.0","duckdb 2.0.1"],"cdc":false},
             {"id":"parquet","status":"tested","configuration":"parquet_sources","mode":"snapshot_query","schema":"inferred","cdc":false},
-            {"id":"iceberg","status":"planned","mode":"snapshot_query","requires":["catalog","snapshots","delete files","schema evolution"]},
+            {"id":"iceberg","status":"experimental","configuration":"iceberg_sources","mode":"snapshot_query","catalog":"REST","refresh":"restart","cdc":false},
             {"id":"cdc_replication","status":"planned","requires":["source connector","checkpointing","deletes","schema changes","recovery"]}
         ],
         "adbc_candidates":{"compatibility":"unverified in Igloo; requires a compatible installed driver and per-database validation","databases":["MySQL","SQL Server","Oracle","Snowflake","BigQuery","Databricks","ClickHouse","Redshift","Trino","Presto","Cassandra","Teradata","SingleStore","Flight SQL services"]},

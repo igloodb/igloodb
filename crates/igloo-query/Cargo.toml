@@ -15,6 +15,10 @@ arrow.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 datafusion.workspace = true
+iceberg.workspace = true
+iceberg-catalog-rest.workspace = true
+iceberg-datafusion.workspace = true
+reqwest = { version = "0.12", default-features = false }
 futures.workspace = true
 getrandom.workspace = true
 log.workspace = true

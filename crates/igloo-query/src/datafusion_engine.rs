@@ -28,9 +28,11 @@ use std::sync::Arc;
 
 use tokio_postgres::{Client, NoTls};
 
+use crate::cache_layer::TableDependency;
 use crate::catalog::{self, SourceTables, TableSchema};
 use crate::config::{validate_source_names, Config, PostgresSource};
 use crate::errors::{IglooError, Result};
+use crate::iceberg_source::IcebergSnapshotTable;
 use crate::postgres_table::PostgresTable;
 
 /// Name of the Parquet-backed table in the default catalog.
@@ -49,6 +51,7 @@ pub struct DataFusionEngine {
 pub struct ReadQuery {
     pub plan: LogicalPlan,
     pub cache_key: Option<String>,
+    pub cache_dependencies: Option<std::collections::HashSet<TableDependency>>,
 }
 
 impl DataFusionEngine {
@@ -293,6 +296,7 @@ impl DataFusionEngine {
             catalog.register_schema("public", schema)?;
             ctx.register_catalog(source.name.clone(), catalog);
         }
+        crate::iceberg_source::register(&ctx, &config.iceberg_sources).await?;
         let engine = Self { ctx };
         if let Some(path) = &config.ontology_path {
             engine.install_ontology_file(path).await?;
@@ -427,7 +431,8 @@ impl DataFusionEngine {
                 .ok_or_else(|| IglooError::Config("missing registered source client".into()))?;
             let catalog_provider = Arc::new(MemoryCatalogProvider::new());
             for table in &source.tables {
-                let provider = Self::table_provider(client.clone(), table, filter_pushdown);
+                let provider =
+                    Self::table_provider(client.clone(), table, filter_pushdown, &source.source);
                 Self::schema_provider(&catalog_provider, &table.schema)?
                     .register_table(table.name.clone(), provider.clone())?;
                 if !legacy_registered && table.name == LEGACY_SOURCE_TABLE {
@@ -499,11 +504,13 @@ impl DataFusionEngine {
         client: Arc<Client>,
         table: &TableSchema,
         filter_pushdown: bool,
+        source: &str,
     ) -> Arc<dyn TableProvider> {
         let arrow_schema = Arc::new(ArrowSchema::new(table.fields.clone()));
         Arc::new(
             PostgresTable::from_client(client, &table.schema, &table.name, arrow_schema)
-                .with_filter_pushdown(filter_pushdown),
+                .with_filter_pushdown(filter_pushdown)
+                .with_cache_identity(format!("{}.{}.{}", source, table.schema, table.name)),
         )
     }
 
@@ -592,7 +599,68 @@ impl DataFusionEngine {
             Some(key) if is_cacheable_plan(&plan)? => Some(key),
             _ => None,
         };
-        Ok(ReadQuery { plan, cache_key })
+        let mut dependencies = std::collections::HashSet::new();
+        let mut dependencies_known = true;
+        plan.apply_with_subqueries(|node| {
+            if let LogicalPlan::TableScan(scan) = node {
+                let mut snapshot_id = None;
+                if let Ok(provider) = datafusion::datasource::source_as_provider(&scan.source) {
+                    snapshot_id = provider
+                        .as_ref()
+                        .downcast_ref::<IcebergSnapshotTable>()
+                        .and_then(IcebergSnapshotTable::snapshot_id);
+                    if let Some(postgres) = provider
+                        .as_ref()
+                        .downcast_ref::<crate::postgres_table::PostgresTable>()
+                    {
+                        if let Some(identity) = postgres.cache_identity() {
+                            if identity.split('.').count() == 3
+                                && identity.split('.').all(|part| {
+                                    !part.is_empty()
+                                        && part
+                                            .chars()
+                                            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                                })
+                            {
+                                dependencies.insert(TableDependency {
+                                    table: identity.to_owned(),
+                                    snapshot_id: None,
+                                });
+                            } else {
+                                dependencies_known = false;
+                            }
+                        } else {
+                            dependencies_known = false;
+                        }
+                        return Ok(TreeNodeRecursion::Continue);
+                    }
+                }
+                let resolved = scan.table_name.clone().resolve(
+                    &state.config_options().catalog.default_catalog,
+                    &state.config_options().catalog.default_schema,
+                );
+                let safe = [&resolved.catalog, &resolved.schema, &resolved.table]
+                    .iter()
+                    .all(|part| {
+                        !part.is_empty()
+                            && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    });
+                if safe {
+                    dependencies.insert(TableDependency {
+                        table: resolved.to_string(),
+                        snapshot_id,
+                    });
+                } else {
+                    dependencies_known = false;
+                }
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        Ok(ReadQuery {
+            plan,
+            cache_key,
+            cache_dependencies: dependencies_known.then_some(dependencies),
+        })
     }
 
     pub fn describe_plan(plan: &LogicalPlan) -> Result<QueryDescription> {

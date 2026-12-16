@@ -36,12 +36,12 @@ flowchart LR
     SQL["Databases / warehouses"] --> NATIVE["Native adapters"]
     SQL --> ADBC["Compatible ADBC drivers"]
     OTHER["Sources requiring replication"] -.-> INGEST["Replication / CDC integration: planned"]
-    INGEST -.-> ICEBERG["Iceberg catalogs: planned"]
+    INGEST -.-> ICEBERG["Iceberg REST catalog preview"]
     EXPORT["Consistent exported Parquet snapshots"] --> FILES["Named Parquet sources"]
     NATIVE --> DF["DataFusion + Arrow"]
     ADBC --> DF
     FILES --> DF
-    ICEBERG -.-> DF
+    ICEBERG --> DF
     DF --> AGENTS["MCP / JSON / PostgreSQL clients"]
 ```
 
@@ -61,7 +61,7 @@ DataFusion rechecks pushed predicates and evaluates the remaining filters and jo
 | ADBC DuckDB | Same generic adapter, with a read-only database connection | DuckDB ADBC 2.0.1 on Linux x86_64, local table discovery and a NULL-filtered scan |
 | Named local Parquet | Inferred schemas, multiple named tables and joins | Custom customer/order schema joined to SQLite |
 | Other compatible ADBC drivers | Adapter route exists; installation/configuration required | Database-specific compatibility unverified |
-| Iceberg catalogs | Planned | Snapshot selection, manifests and delete files not implemented |
+| Iceberg REST | Explicit table allowlist and startup-pinned snapshots on local storage | Local REST fixture; remote object stores require qualification |
 | OLake/CDC integration | Planned | No log replication, checkpointing or automatic source freshness |
 | JDBC/ODBC-only systems | Planned bridge route | No JDBC/ODBC bridge currently implemented |
 | MongoDB and other document/key-value/graph systems | Planned native adapter or correctly read replicated table | No direct MongoDB connector currently implemented |
@@ -233,6 +233,41 @@ requires a real Iceberg reader/catalog integration or a deliberately exported
 consistent Parquet snapshot. S3/object-store access is not added by this local
 file connector.
 
+## Iceberg REST preview
+
+Configure a trusted loopback REST catalog whose table metadata, manifests, and
+Parquet files are accessible on the machine running Igloo. List every table Igloo
+should expose. Each entry selects the catalog's current snapshot at startup or
+pins a historical snapshot by ID.
+
+```toml
+[[iceberg_sources]]
+name = "lake"
+uri = "http://127.0.0.1:8181"
+allow_local_storage = true
+
+[[iceberg_sources.tables]]
+namespace = "analytics"
+name = "orders"
+# snapshot_id = 123456789
+```
+
+Set `IGLOO_ICEBERG_LAKE_TOKEN` in the process environment if the catalog requires
+a bearer token. Its REST configuration can override the endpoint and its table
+metadata controls which local paths Igloo reads.
+
+```sql
+SELECT * FROM lake.analytics.orders;
+```
+
+Use separate source names to query different snapshots of the same table side by
+side. Restart Igloo to pick up a new current snapshot or schema. For a nested
+Iceberg namespace such as `sales.analytics`, quote the SQL schema as a single
+identifier, for example `lake."sales.analytics".orders`. The preview reads
+Iceberg tables through their manifests and exposes them through the same SQL and
+agent discovery interfaces as other sources. Remote object stores and automated
+catalog refresh are future work.
+
 ## Certification and the next implementation sequence
 
 Every database needs a recorded driver/server/version/platform/authentication
@@ -243,8 +278,8 @@ filters/joins compared with direct SQL; budget/cancellation behavior; schema dri
 and repeated/concurrent reads. Unsupported features must remain explicit.
 
 1. Certify priority ADBC drivers using real test services or development accounts.
-2. Add Iceberg REST/catalog reads with snapshot and delete-file correctness, then
-   validate interoperability with externally replicated OLake tables.
+2. Qualify Iceberg remote storage and validate interoperability with externally
+   replicated OLake tables.
 3. Track source/snapshot freshness and connect invalidation to real change events.
 4. Add bridges or native adapters for systems not covered by suitable ADBC drivers.
 5. Expand cancellation, source resource budgets, pooling, telemetry and operations.
