@@ -98,6 +98,7 @@ fn pushed_limit(limit: Option<usize>, filters: &[Expr]) -> Option<usize> {
 #[derive(Debug, Clone)]
 pub struct PostgresTable {
     client: Arc<Client>,
+    cache_identity: Option<String>,
     schema_name: String,
     table_name: String,
     schema: SchemaRef,
@@ -159,12 +160,22 @@ impl PostgresTable {
     ) -> Self {
         Self {
             client,
+            cache_identity: None,
             schema_name: schema_name.to_string(),
             table_name: table_name.to_string(),
             schema,
             filter_pushdown: true,
             rows_fetched: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub(crate) fn with_cache_identity(mut self, identity: String) -> Self {
+        self.cache_identity = Some(identity);
+        self
+    }
+
+    pub(crate) fn cache_identity(&self) -> Option<&str> {
+        self.cache_identity.as_deref()
     }
 
     /// Enable or disable filter pushdown on this provider (default enabled).

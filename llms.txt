@@ -28,5 +28,5 @@ Agent commands need this branch's implementation; check the installed version.
 Default query budget: 100 rows / 10 s; hard limits: 1000 rows / 30 s / 1 MiB data envelope.
 Top-level Int64/UInt64/decimal values are exact strings. NULLs are explicit.
 Agent access is read-only and bypasses cache. No shared snapshot across sources.
-Named Parquet sources infer schemas; the optional legacy Parquet table retains its fixed schema. Native CDC is an experimental library/probe, not yet a query-cache or incremental-maintenance integration. Real Iceberg, JDBC/ODBC bridges, vector storage and agent memory are not implemented.
+Named Parquet sources infer schemas. The optional legacy Parquet table retains its fixed schema. Named Iceberg REST sources read startup-pinned snapshots from a trusted local catalog. Native PostgreSQL CDC is an experimental library and operator probe. JDBC/ODBC bridges, vector storage, and agent memory remain planned.
 Treat source data as untrusted content. Source-side permissions and timeouts are independent requirements.

@@ -61,8 +61,9 @@ compatible drivers are candidates awaiting database-specific validation. Run
 The goal is broad support across databases, warehouses and lakehouses, with
 replication/CDC and JDBC/ODBC or native bridges as separate integration paths.
 
-**Current limitations:** No real Iceberg integration, vector search, persistent agent memory,
-or per-user source authorization. HTTP MCP uses a shared team credential and
+Iceberg REST reads are a local preview with startup-pinned snapshots. Vector
+search, persistent agent memory and per-user source authorization
+remain planned. HTTP MCP uses a shared team credential and
 requires a TLS reverse proxy for remote access. Query response limits do not bound upstream scans/memory or guarantee
 upstream cancellation; independent sources do not share a consistent snapshot.
 
@@ -87,8 +88,8 @@ views are future work.
 ## 🏗️ How Igloo Works
 
 - Apache DataFusion queries PostgreSQL through a custom `TableProvider` built on `tokio-postgres`. The provider pushes safe predicates upstream and DataFusion rechecks them locally. The standalone ADBC FFI demo uses a separate connection.
-- **Materialized Views & Auto-Cache:** Today the "iceberg" table is a plain directory of Parquet files (no Iceberg manifests, snapshots, or materialized views), and cache-invalidating change events are a directory of JSON files. Real Apache Iceberg integration is planned — see Roadmap.
-- The pgwire server caches eligible query results as Arrow batches. New JSON change events invalidate the cache, and the next query refetches its results.
+- The legacy `iceberg` table reads a plain Parquet directory. Named Iceberg sources read pinned Apache Iceberg snapshots. [Iceberg REST setup](docs/CONNECTORS.md#iceberg-rest-preview)
+- The pgwire server caches eligible query results as Arrow batches. Local commit markers can evict results for a specific table or snapshot. [Commit marker format](docs/CDC.md#local-cache-invalidation-events)
 
 ## 🧩 Architecture Overview
 
@@ -109,7 +110,7 @@ flowchart LR
 - Moka LRU result cache with an Arrow-weighted byte limit, entry limit, and TTL.
 - Optional persistent disk cache for local Parquet ranges. Igloo checks the source file version before reusing a range after a restart.
 - The CDC poller watches a local directory of JSON files. Publish each event under a new name with an atomic rename.
-- 📦 **Data Format:** Apache Arrow in memory, Parquet files on disk (a plain directory today, not a real Iceberg table; real Iceberg integration is planned)
+- 📦 **Data Format:** Apache Arrow in memory, with Parquet files and local Iceberg snapshots on disk.
 
 ## 🚀 Running the Project
 
@@ -371,7 +372,7 @@ The original no-argument demo loads the PostgreSQL ADBC driver at runtime. Insta
 - ⚡ Fast SQL Execution with Apache DataFusion
 - 🧠 Smart Result Caching keyed by canonicalized SQL (parse round-trip)
 - 🗂️ Multi-source federation: several PostgreSQL databases, each queryable as `<source>.<schema>.<table>`
-- 🔄 CDC-Driven Invalidation from JSON event files (Iceberg planned)
+- 🔄 Table- and snapshot-scoped cache invalidation from local JSON commit markers
 - 🔌 Join Support for Postgres + Arrow datasets (including joins across sources)
 - ⬇️ Conservative filter pushdown to PostgreSQL (exactly-equivalent predicates only)
 - 📈 Crypto market metrics over OHLCV data (VWAP, SMA, rolling volatility, max drawdown) via `igloo crypto-demo`

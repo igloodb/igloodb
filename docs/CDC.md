@@ -7,6 +7,26 @@ pgwire or agent query caching CDC-consistent. Agent queries continue to bypass
 the cache; incremental materializations and coordinated source read snapshots
 remain planned.
 
+## Local cache invalidation events
+
+Set `cdc_path` to a local directory watched by `igloo serve`. Publish each marker
+by atomically renaming a complete JSON file into the directory. Version 1 markers
+identify the committed table with its canonical `source.schema.table` name.
+For PostgreSQL, use the named source even when clients query a default-catalog
+alias. Each component of a marker's table name uses ASCII letters, digits, or
+underscores. Other event formats trigger a full cache clear.
+
+```json
+{"version":1,"type":"table_commit","table":"app.public.orders","commit_id":"order-import-42"}
+```
+
+An Iceberg publisher can include `"previous_snapshot_id":"123456789"` to scope
+eviction to that pinned snapshot. Omitting the field evicts dependencies on any
+snapshot of the table. The optional `commit_id` should be unique per table and is
+deduplicated within a bounded in-memory window. A marker expires affected cache
+entries and fences older fills. Loading a new Iceberg snapshot still requires
+restarting the server.
+
 ## Prerequisites
 
 - PostgreSQL 15 or newer with `wal_level=logical` and available replication slots.

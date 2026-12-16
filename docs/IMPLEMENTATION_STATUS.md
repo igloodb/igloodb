@@ -1,5 +1,26 @@
 # Implementation status
 
+## WP-3.1 Iceberg reads and scoped invalidation preview
+
+Igloo registers allowlisted tables from a trusted local Iceberg REST catalog.
+The reader uses Iceberg 0.11, Arrow 58.4.2 and DataFusion 54.2.0 on Rust 1.95.
+It pins the current or configured historical snapshot at startup. The local REST
+fixture covers a position delete and an added nullable column across two
+snapshots. [Connector setup](CONNECTORS.md#iceberg-rest-preview)
+
+The pgwire cache records physical PostgreSQL table identities across aliases and
+Iceberg snapshot IDs. Versioned local commit markers can evict results for a
+named table or a previous snapshot and fence affected concurrent fills. The
+same marker leaves unrelated cache entries warm. [Commit marker format](CDC.md#local-cache-invalidation-events)
+
+Verification on Rust 1.95 covered **296 workspace tests** in batches, including
+the local Iceberg REST fixture and live PostgreSQL 15.20 with logical WAL. The
+named SQLite and PostgreSQL ADBC 1.13.0 and DuckDB ADBC 2.0.1 fixtures ran. Strict
+workspace Clippy, formatting and Cargo Deny passed.
+
+Automatic catalog refresh, remote storage qualification, equality deletes, OLake
+interoperability and strict PostgreSQL query-cache freshness remain open.
+
 ## WP-2.2 ADBC federation
 
 
@@ -16,17 +37,6 @@ logical WAL, and the named SQLite 1.13.0, PostgreSQL 1.13.0, and DuckDB 2.0.1
 ADBC fixtures. Formatting, strict workspace Clippy, and Cargo Deny also
 passed. The Serde pin moved to 1.0.230 after 1.0.229 was yanked. The Docker
 driver stages were exercised with both an empty and a selected driver set.
-
-### Next implementation work
-
-- Resolve the dependency set for **WP-3.1**, then implement Iceberg REST
-  catalog discovery and snapshot-aware reads with positional deletes and
-  schema evolution.
-- Verify table- and snapshot-scoped cache invalidation, including concurrent
-  fills and retention of unrelated results.
-- Wire the existing PostgreSQL CDC barriers into strict cache admission and
-  expand the ADBC driver verification matrix. Drivers blocked inside native
-  calls can hold a worker slot after the local deadline.
 
 See the [roadmap](../ROADMAP.md#next-steps) and the
 [delivery plan](PROJECT_PLAN.md) for acceptance criteria.

@@ -62,6 +62,8 @@ struct FileConfig {
     adbc_sources: Vec<AdbcSource>,
     #[serde(default)]
     parquet_sources: Vec<ParquetSource>,
+    #[serde(default)]
+    iceberg_sources: Vec<IcebergSource>,
     listen_addr: Option<String>,
     observability_addr: Option<String>,
     parquet_cache_dir: Option<String>,
@@ -82,6 +84,77 @@ struct FileSource {
     uri: Option<String>,
     schemas: Option<Vec<String>>,
     tables: Option<Vec<String>>,
+}
+
+/// A trusted REST catalog and its explicitly allowed tables.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IcebergSource {
+    pub name: String,
+    pub uri: String,
+    pub warehouse: Option<String>,
+    /// Trust this catalog to provide local file paths.
+    #[serde(default)]
+    pub allow_local_storage: bool,
+    pub tables: Vec<IcebergTable>,
+    #[serde(skip)]
+    pub token: Option<Secret>,
+}
+
+impl IcebergSource {
+    /// Validates the trusted local catalog and its explicit table allowlist.
+    pub fn validate(&self) -> Result<()> {
+        validate_source_name(&self.name)?;
+        if !self.allow_local_storage {
+            return Err(IglooError::Config(
+                "Iceberg local storage requires allow_local_storage = true".into(),
+            ));
+        }
+        if self.tables.is_empty()
+            || self
+                .tables
+                .iter()
+                .any(|t| t.name.is_empty() || t.namespace.split('.').any(str::is_empty))
+        {
+            return Err(IglooError::Config(
+                "Iceberg sources require a nonempty table allowlist".into(),
+            ));
+        }
+        let uri = url::Url::parse(&self.uri)
+            .map_err(|_| IglooError::Config("invalid Iceberg catalog URI".into()))?;
+        if !matches!(uri.scheme(), "http" | "https")
+            || !matches!(
+                uri.host_str(),
+                Some("localhost" | "127.0.0.1" | "::1" | "[::1]")
+            )
+            || !uri.username().is_empty()
+            || uri.password().is_some()
+            || uri.query().is_some()
+            || uri.fragment().is_some()
+        {
+            return Err(IglooError::Config(
+                "Iceberg REST catalog must use a loopback URI".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for IcebergSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IcebergSource")
+            .field("name", &self.name)
+            .field("tables", &self.tables)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IcebergTable {
+    pub namespace: String,
+    pub name: String,
+    pub snapshot_id: Option<i64>,
 }
 
 /// Default cache capacity when not configured.
@@ -165,6 +238,7 @@ pub struct Config {
     pub adbc_sources: Vec<AdbcSource>,
     /// Named local Parquet snapshots with inferred Arrow schemas.
     pub parquet_sources: Vec<ParquetSource>,
+    pub iceberg_sources: Vec<IcebergSource>,
     /// Address for the pgwire server (`igloo serve`). Optional because the
     /// demo mode doesn't need it; serve mode fails fast when it is absent.
     pub listen_addr: Option<String>,
@@ -227,6 +301,7 @@ impl Config {
             sources: file_sources,
             mut adbc_sources,
             parquet_sources,
+            mut iceberg_sources,
             listen_addr: file_listen_addr,
             observability_addr: file_observability_addr,
             parquet_cache_dir: file_parquet_cache_dir,
@@ -239,7 +314,15 @@ impl Config {
 
         let parquet_path = env("IGLOO_PARQUET_PATH").or(file_parquet_path);
         let cdc_path = env("IGLOO_CDC_PATH").or(file_cdc_path);
-        let has_other_sources = !adbc_sources.is_empty() || !parquet_sources.is_empty();
+        let has_other_sources =
+            !adbc_sources.is_empty() || !parquet_sources.is_empty() || !iceberg_sources.is_empty();
+        for source in &mut iceberg_sources {
+            source.token = env(&format!(
+                "IGLOO_ICEBERG_{}_TOKEN",
+                source.name.to_ascii_uppercase()
+            ))
+            .map(Secret::new);
+        }
         // An explicit non-Postgres source configuration must not accidentally
         // connect to an ambient DATABASE_URL belonging to another application.
         let postgres_sources = if has_other_sources
@@ -306,6 +389,7 @@ impl Config {
             postgres_sources,
             adbc_sources,
             parquet_sources,
+            iceberg_sources,
             listen_addr,
             observability_addr,
             parquet_cache,
@@ -359,12 +443,20 @@ impl Config {
                     .iter()
                     .map(|source| source.name.as_str()),
             )
+            .chain(
+                self.iceberg_sources
+                    .iter()
+                    .map(|source| source.name.as_str()),
+            )
         {
             if !names.insert(name) {
                 return Err(IglooError::Config(format!(
                     "duplicate source name {name:?}: names must be unique across connector types"
                 )));
             }
+        }
+        for source in &self.iceberg_sources {
+            source.validate()?;
         }
         for source in &self.parquet_sources {
             source.validate()?;
@@ -407,10 +499,11 @@ impl Config {
         if self.postgres_sources.is_empty()
             && self.adbc_sources.is_empty()
             && self.parquet_sources.is_empty()
+            && self.iceberg_sources.is_empty()
         {
             return Err(IglooError::Config(
                 "at least one source must be configured \
-                 (native PostgreSQL, adbc_sources, or parquet_sources)"
+                 (native PostgreSQL, adbc_sources, parquet_sources, or iceberg_sources)"
                     .into(),
             ));
         }
@@ -694,6 +787,7 @@ mod tests {
             sources: None,
             adbc_sources: Vec::new(),
             parquet_sources: Vec::new(),
+            iceberg_sources: Vec::new(),
             listen_addr: None,
             observability_addr: None,
             parquet_cache_dir: None,
@@ -1267,6 +1361,37 @@ mod tests {
             };
             assert!(error.contains("igloo.toml"));
             assert!(!error.contains("password"), "{error}");
+        }
+    }
+    #[test]
+    fn iceberg_requires_opt_in_and_valid_loopback_uri() {
+        let base = r#"
+            [[iceberg_sources]]
+            name = "lake"
+            uri = "http://127.0.0.1:8181"
+            [[iceberg_sources.tables]]
+            namespace = "analytics"
+            name = "events"
+        "#;
+        let error = super::Config::from_toml(base, |_| None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("allow_local_storage"));
+        let opted_in = base.replace(
+            "name = \"lake\"",
+            "name = \"lake\"\nallow_local_storage = true",
+        );
+        assert!(super::Config::from_toml(&opted_in, |_| None).is_ok());
+        for uri in [
+            "http://example.com",
+            "file:///tmp/catalog",
+            "http://user:password@localhost",
+        ] {
+            let raw = opted_in.replace("http://127.0.0.1:8181", uri);
+            let error = super::Config::from_toml(&raw, |_| None)
+                .unwrap_err()
+                .to_string();
+            assert!(!error.contains("password"));
         }
     }
 }

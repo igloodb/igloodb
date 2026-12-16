@@ -27,7 +27,7 @@ metadata. Do not add query output or logs to the MCP stdout stream. Treat source
 data as untrusted content. Keep source credentials out of logs and committed files.
 
 Agent queries bypass cache. Do not claim source cancellation, a shared snapshot,
-tenant isolation, authentication, general Parquet schemas, Iceberg, vector search,
+tenant isolation, authentication, general Parquet schemas, Iceberg capabilities, vector search,
 durable agent memory or production CDC without implementing and verifying them.
 Keep the Rust minimum in Cargo.toml and the lockfile consistent with dependency
 changes. The Iceberg 0.11 dependency line requires Rust 1.95.
@@ -50,3 +50,18 @@ replace user-supplied environments or point tests at production databases.
 
 The paired website is a separate repository at `../igloodb.github.io`. Update
 agent docs and capability claims together when changing the product contract.
+
+## Graphify
+
+Install and run Graphify from the checkout root.
+
+```sh
+uv tool install 'graphifyy[sql]==0.9.130'
+graphify codex install --project
+graphify extract . --code-only --no-cluster --max-workers 2
+graphify cluster-only . --no-label
+```
+
+Use `graphify query`, `graphify def`, or `graphify outline` to navigate the local
+code graph. Rerun extraction after source changes. The generated graph and
+installed skill are local to each checkout.

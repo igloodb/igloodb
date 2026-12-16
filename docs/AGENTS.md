@@ -142,8 +142,9 @@ For databases beyond native PostgreSQL, see the [connector guide](CONNECTORS.md)
 It covers generic ADBC sources, exact schema/table allowlists, driver-specific
 secret options, and named Parquet snapshots with inferred schemas. These routes
 use the same MCP/JSON query policy. The optional legacy `parquet_path` retains its
-fixed schema; named `parquet_sources` support other schemas. Actual Iceberg/CDC
-integration and JDBC/ODBC bridges remain planned.
+fixed schema. Named `parquet_sources` infer their schemas. Configured `iceberg_sources`
+expose startup-pinned snapshots from a trusted local REST catalog. Automatic
+snapshot refresh and JDBC/ODBC bridges remain planned.
 
 ```sh
 export IGLOO_CONFIG=/absolute/path/to/igloo-agent.toml

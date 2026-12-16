@@ -79,5 +79,5 @@ The CDC poller validates new local JSON event files on Tokio's blocking pool. An
 ## Current boundaries
 
 - The wire endpoint uses SCRAM and requires TLS on network listeners. PostgreSQL source connections use `NoTls`. The server sends complete portal results and has limited type and transaction support.
-- Source schemas are discovered at startup. Named Parquet sources infer their schemas. The native PostgreSQL replication probe is available through `igloo cdc-check`. Schema refresh and first-class Apache Iceberg remain on the roadmap.
+- Source schemas are discovered at startup. Named Parquet sources infer their schemas. The Iceberg REST preview registers explicitly allowed tables at the selected startup snapshot. The native PostgreSQL replication probe is available through `igloo cdc-check`. Automatic schema and snapshot refresh remain on the roadmap.
 - PostgreSQL scans and Arrow results can be fully materialized in memory. The cache limits entry count and retained Arrow bytes. Selective invalidation, memory budgets, and streaming execution remain open. [Roadmap](https://github.com/igloodb/igloodb/blob/main/ROADMAP.md)

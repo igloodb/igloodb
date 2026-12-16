@@ -184,8 +184,8 @@ PostgreSQL CDC library and operator probe. WP-2.2 verified live SQLite,
 PostgreSQL, and DuckDB ADBC fixtures and passed the dependency audit. See the
 [implementation status](IMPLEMENTATION_STATUS.md) for the test record.
 
-The next engine packet, WP-3.1, prototypes correct Iceberg reads and
-table-scoped cache invalidation. Connector certification and lakehouse
-release qualification remain separate acceptance gates. Strict PostgreSQL
-query-cache integration and incremental view maintenance still require the
-correctness and adoption evidence above. [Roadmap next steps](../ROADMAP.md#next-steps)
+WP-3.1 adds a local Iceberg REST read preview and table- and snapshot-scoped
+cache invalidation from explicit commit markers. Remote storage, automatic
+snapshot refresh and connector certification remain release qualification work.
+Strict PostgreSQL query-cache integration and incremental view maintenance still
+require the correctness and adoption evidence above. [Roadmap next steps](../ROADMAP.md#next-steps)

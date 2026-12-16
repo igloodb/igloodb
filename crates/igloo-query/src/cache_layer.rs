@@ -8,7 +8,7 @@
 //! least-recently-used entry is evicted once the configured capacity is
 //! reached.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -120,10 +120,17 @@ struct CachedValue {
     bytes: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TableDependency {
+    pub table: String,
+    pub snapshot_id: Option<i64>,
+}
+
 struct Entry {
     bytes: usize,
     inserted_at: Instant,
     last_used: u64,
+    dependencies: Option<HashSet<TableDependency>>,
 }
 
 struct Inner {
@@ -137,6 +144,8 @@ struct Inner {
     rejected_oversized: u64,
     bytes: usize,
     generation: u64,
+    global_fence: u64,
+    table_fences: HashMap<TableDependency, u64>,
 }
 
 type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
@@ -151,6 +160,7 @@ pub enum CacheLookup {
 pub struct CacheMiss {
     key: String,
     generation: u64,
+    dependencies: Option<HashSet<TableDependency>>,
 }
 
 /// Thread-safe query-result cache; share it as `Arc<Cache>`.
@@ -214,6 +224,8 @@ impl Cache {
                 rejected_oversized: 0,
                 bytes: 0,
                 generation: 0,
+                global_fence: 0,
+                table_fences: HashMap::new(),
             }),
             max_entries,
             max_bytes,
@@ -231,6 +243,14 @@ impl Cache {
 
     /// Looks up a canonical key and captures the generation of a miss.
     pub fn lookup(&self, key: String) -> CacheLookup {
+        self.lookup_with_dependencies(key, None)
+    }
+
+    pub fn lookup_with_dependencies(
+        &self,
+        key: String,
+        dependencies: Option<HashSet<TableDependency>>,
+    ) -> CacheLookup {
         let now = (self.clock)();
         let mut inner = self
             .inner
@@ -241,12 +261,15 @@ impl Cache {
 
         if let Some(entry) = inner.entries.get_mut(&key) {
             let expired = now.duration_since(entry.inserted_at) >= self.ttl;
-            if !expired {
+            let same_dependencies = dependencies.is_none() || entry.dependencies == dependencies;
+            let mut missing_value = false;
+            if !expired && same_dependencies {
                 entry.last_used = tick;
                 if let Some(batches) = self.store.get(&key) {
                     inner.hits += 1;
                     return CacheLookup::Hit(batches.batches);
                 }
+                missing_value = true;
             }
             if let Some(entry) = inner.entries.remove(&key) {
                 inner.bytes = inner.bytes.saturating_sub(entry.bytes);
@@ -255,7 +278,7 @@ impl Cache {
             self.store.run_pending_tasks();
             if expired {
                 inner.evictions_ttl += 1;
-            } else {
+            } else if missing_value {
                 inner.evictions_bytes += 1;
             }
         }
@@ -263,16 +286,17 @@ impl Cache {
         CacheLookup::Miss(CacheMiss {
             key,
             generation: inner.generation,
+            dependencies,
         })
     }
 
-    /// Stores a result if its miss still belongs to the current generation.
+    /// Stores a result if its dependencies have remained valid since the miss.
     pub fn fill(&self, miss: CacheMiss, batches: Arc<Vec<RecordBatch>>) {
-        self.insert(miss.key, batches, Some(miss.generation));
+        self.insert(miss.key, batches, Some(miss.generation), miss.dependencies);
     }
 
     pub fn set(&self, sql: &str, batches: Vec<RecordBatch>) {
-        self.insert(normalize_query(sql), Arc::new(batches), None);
+        self.insert(normalize_query(sql), Arc::new(batches), None, None);
     }
 
     /// Inserts a result only if no invalidation has occurred since the
@@ -287,6 +311,7 @@ impl Cache {
             normalize_query(sql),
             Arc::new(batches),
             Some(expected_generation),
+            None,
         )
     }
 
@@ -295,6 +320,7 @@ impl Cache {
         key: String,
         batches: Arc<Vec<RecordBatch>>,
         expected_generation: Option<u64>,
+        dependencies: Option<HashSet<TableDependency>>,
     ) -> bool {
         let bytes = estimate_entry_bytes(&key, &batches);
         let now = (self.clock)();
@@ -302,8 +328,32 @@ impl Cache {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if expected_generation.is_some_and(|generation| generation != inner.generation) {
-            return false;
+        if let Some(generation) = expected_generation {
+            let invalidated = if generation > inner.generation {
+                // The generation wrapped since this fill began.
+                true
+            } else if dependencies.is_none() {
+                generation != inner.generation
+            } else {
+                generation < inner.global_fence
+                    || dependencies.as_ref().is_some_and(|deps| {
+                        deps.iter().any(|dependency| {
+                            let table = TableDependency {
+                                table: dependency.table.clone(),
+                                snapshot_id: None,
+                            };
+                            [&table, dependency].iter().any(|target| {
+                                inner
+                                    .table_fences
+                                    .get(*target)
+                                    .is_some_and(|version| *version > generation)
+                            })
+                        })
+                    })
+            };
+            if invalidated {
+                return false;
+            }
         }
         inner.tick += 1;
         let tick = inner.tick;
@@ -369,6 +419,7 @@ impl Cache {
                 bytes,
                 inserted_at: now,
                 last_used: tick,
+                dependencies,
             },
         );
         inner.bytes = inner.bytes.saturating_add(bytes);
@@ -398,11 +449,54 @@ impl Cache {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let evicted = inner.entries.len();
         inner.generation = inner.generation.wrapping_add(1);
+        inner.global_fence = inner.generation;
+        inner.table_fences.clear();
         inner.entries.clear();
         self.store.invalidate_all();
         self.store.run_pending_tasks();
         inner.bytes = 0;
         log::debug!("Cache cleared; {evicted} entries evicted.");
+    }
+
+    /// A table-wide invalidation matches every snapshot. A snapshot-specific
+    /// invalidation matches dependencies pinned to that snapshot. Entries with
+    /// unknown dependencies are invalidated conservatively.
+    pub fn invalidate_dependency(&self, target: TableDependency) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.generation = inner.generation.wrapping_add(1);
+        if inner.generation == 0
+            || (inner.table_fences.len() >= 4096 && !inner.table_fences.contains_key(&target))
+        {
+            // Resetting the bounded map fences all outstanding fills.
+            inner.global_fence = inner.generation;
+            inner.table_fences.clear();
+        }
+        let generation = inner.generation;
+        let keys: Vec<_> = inner
+            .entries
+            .iter()
+            .filter(|(_, entry)| {
+                entry.dependencies.as_ref().is_none_or(|deps| {
+                    deps.iter().any(|dependency| {
+                        dependency.table == target.table
+                            && (target.snapshot_id.is_none()
+                                || dependency.snapshot_id == target.snapshot_id)
+                    })
+                })
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        inner.table_fences.insert(target, generation);
+        for key in keys {
+            if let Some(entry) = inner.entries.remove(&key) {
+                inner.bytes = inner.bytes.saturating_sub(entry.bytes);
+            }
+            self.store.invalidate(&key);
+        }
+        self.store.run_pending_tasks();
     }
 
     /// Returns the current invalidation generation for fencing query fills.

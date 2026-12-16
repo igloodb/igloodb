@@ -27,6 +27,9 @@ arrow = "58.4.2"
 arrow-ipc = "58.4.2"
 arrow-flight = { version = "58.4.2", features = ["flight-sql"] }
 datafusion = "54.2.0"
+iceberg = "0.11.0"
+iceberg-catalog-rest = "0.11.0"
+iceberg-datafusion = "0.11.0"
 object_store = "0.13.2"
 tempfile = "3.27.0"
 url = "2.5.9"
@@ -82,6 +85,8 @@ igloo-cli.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+iceberg.workspace = true
+parquet.workspace = true
 arrow-flight.workspace = true
 futures.workspace = true
 prost.workspace = true

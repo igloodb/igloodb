@@ -27,7 +27,7 @@
 # Directory of Parquet files registered as the `iceberg` table.
 parquet_path = "./dummy_iceberg_cdc/"
 
-# Directory watched for CDC event files (JSON); any event invalidates the cache.
+# Directory watched for local CDC markers (see docs/CDC.md).
 cdc_path = "./dummy_iceberg_cdc"
 
 # --- PostgreSQL sources ------------------------------------------------------
@@ -94,3 +94,17 @@ postgres_uri = "postgres://postgres:postgres@localhost:5432/mydb"
 # invalidate the cache (optional; default shown). Env override:
 # IGLOO_CDC_POLL_SECONDS. Must be positive.
 # cdc_poll_seconds = 10
+
+# Trusted Iceberg REST catalog. Only the explicitly listed tables are loaded.
+# Tables use the current snapshot at startup unless snapshot_id is supplied;
+# restart Igloo to refresh metadata. Set IGLOO_ICEBERG_LAKE_TOKEN in the
+# environment when the catalog requires a bearer token.
+# [[iceberg_sources]]
+# name = "lake"
+# uri = "http://127.0.0.1:8181"
+# warehouse = "warehouse"
+# allow_local_storage = true # trust the catalog to select local files
+# [[iceberg_sources.tables]]
+# namespace = "analytics"
+# name = "events"
+# snapshot_id = 123456789
