@@ -11,19 +11,20 @@ use tokio_postgres::NoTls;
 
 use igloo_query::agent::{AgentError, MAX_TIMEOUT_MS};
 use igloo_query::config::Config;
-use igloo_query::postgres_cdc::{PgCdcConfig, PgCdcSource};
+use igloo_query::postgres_cdc::{explicit_table_coverage, PgCdcConfig, PgCdcSource};
 
 struct ProbeArgs {
     source: Option<String>,
     publication: String,
     timeout: Duration,
+    table: Option<(String, String)>,
 }
 
 fn invalid(message: &str) -> AgentError {
     AgentError::new(
         "invalid_request",
         message,
-        "Use cdc-check [--source NAME] --publication NAME [--timeout-ms 10000].",
+        "Use cdc-check [--source NAME] --publication NAME [--table SCHEMA.TABLE] [--timeout-ms 10000].",
     )
 }
 
@@ -31,6 +32,7 @@ fn parse(args: Vec<String>) -> Result<ProbeArgs, AgentError> {
     let mut source = None;
     let mut publication = None;
     let mut timeout = None;
+    let mut table = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -54,6 +56,18 @@ fn parse(args: Vec<String>) -> Result<ProbeArgs, AgentError> {
                 }
                 publication = Some(value);
             }
+            "--table" if table.is_none() => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| invalid("--table requires schema.table."))?;
+                let (schema, name) = value
+                    .split_once('.')
+                    .ok_or_else(|| invalid("--table requires schema.table."))?;
+                if schema.is_empty() || name.is_empty() || name.contains('.') {
+                    return Err(invalid("--table requires schema.table."));
+                }
+                table = Some((schema.to_owned(), name.to_owned()));
+            }
             "--timeout-ms" if timeout.is_none() => {
                 let value = args
                     .next()
@@ -72,6 +86,7 @@ fn parse(args: Vec<String>) -> Result<ProbeArgs, AgentError> {
         source,
         publication: publication.ok_or_else(|| invalid("--publication is required."))?,
         timeout: timeout.unwrap_or(Duration::from_secs(10)),
+        table,
     })
 }
 
@@ -128,6 +143,12 @@ pub async fn run(args: Vec<String>) -> Result<Value, AgentError> {
                 "Use a permitted local development source. This CLI control connection does not yet support TLS.")
         })?;
         let _connection = ConnectionTask(tokio::spawn(async move { let _ = connection.await; }));
+        let coverage = if let Some((schema, table)) = &args.table {
+            Some(explicit_table_coverage(&client, &args.publication, schema, table).await.map_err(|_| AgentError::new(
+                "coverage_error", "Could not inspect publication coverage on the control connection.",
+                "Use PostgreSQL 15 or later and verify catalog access.",
+            ))?)
+        } else { None };
         let cdc = PgCdcSource::start(cdc).await.map_err(|error| AgentError::new(
             "cdc_setup_error", error.to_string(),
             "Use PostgreSQL 15+ with wal_level=logical, an existing publication, replication privileges and an available slot.",
@@ -139,7 +160,7 @@ pub async fn run(args: Vec<String>) -> Result<Value, AgentError> {
             "cdc_barrier_error", error.to_string(),
             "Verify logical message output, marker privileges, source identity and stream health.",
         ))?;
-        Ok(json!({
+        let mut response = json!({
             "ok": true,
             "source": source.name,
             "barrier": "committed",
@@ -148,7 +169,12 @@ pub async fn run(args: Vec<String>) -> Result<Value, AgentError> {
             "slot": "temporary",
             "query_cache_integration": false,
             "cross_source_snapshot": false
-        }))
+        });
+        if let Some(coverage) = coverage {
+            response["control_connection_explicit_table_coverage"] = json!(coverage);
+            response["replication_origin_verified"] = json!(false);
+        }
+        Ok(response)
     }).await.map_err(|_| AgentError::new(
         "timeout", "CDC probe exceeded its total time budget.",
         "Check source availability and publication setup before retrying.",

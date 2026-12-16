@@ -1,5 +1,30 @@
 # Implementation status
 
+## PostgreSQL freshness and connector qualification
+
+`DataFusionEngine::execute_postgres_snapshot_read_query` opens one read-only
+repeatable-read transaction per configured PostgreSQL source. All direct scans
+of the same source share that transaction, including scans through aliases and
+subqueries. The explicit engine path accepts only direct scans of configured
+PostgreSQL tables. Each source gets its own independently established snapshot.
+
+`cdc-check --table SCHEMA.TABLE` reports publication coverage on the SQL control
+connection. Replication origin, effective read policy, and cache admission still
+need integration. [CDC probe and requirements](CDC.md#run-the-readiness-probe)
+
+The connector fixtures exercise a DuckDB ADBC 2.0.1 join with Parquet. The
+Iceberg fixture checks an equality delete with the delete key omitted from the
+projection. DuckDB 2.0.1 with its Iceberg extension agrees on row IDs across
+three snapshots, the evolved nullable column, and pruning a missing file in
+an excluded identity partition. MySQL and SQL Server certification, remote
+object storage, automatic refresh, and OLake interoperability remain open.
+
+Verification covered 201 query-library and integration tests with Rust 1.100.1,
+disposable PostgreSQL 15.20 with logical WAL, and the named SQLite, PostgreSQL,
+and DuckDB ADBC drivers. The integration runs included agent access, pgwire,
+cache invalidation races, CDC, federation, and the DuckDB Iceberg comparison.
+Formatting and strict Clippy across all workspace targets and features passed.
+
 ## WP-3.1 Iceberg reads and scoped invalidation preview
 
 Igloo registers allowlisted tables from a trusted local Iceberg REST catalog.
@@ -18,8 +43,9 @@ the local Iceberg REST fixture and live PostgreSQL 15.20 with logical WAL. The
 named SQLite and PostgreSQL ADBC 1.13.0 and DuckDB ADBC 2.0.1 fixtures ran. Strict
 workspace Clippy, formatting and Cargo Deny passed.
 
-Automatic catalog refresh, remote storage qualification, equality deletes, OLake
-interoperability and strict PostgreSQL query-cache freshness remain open.
+At WP-3.1, automatic catalog refresh, remote storage qualification, equality
+deletes, OLake interoperability and strict PostgreSQL query-cache freshness
+remained open.
 
 ## WP-2.2 ADBC federation
 

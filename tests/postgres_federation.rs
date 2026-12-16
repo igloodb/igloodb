@@ -130,3 +130,61 @@ async fn federated_join_returns_matching_row_from_both_sources() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[tokio::test]
+async fn explicit_snapshot_read_uses_qualified_and_alias_scans() {
+    use datafusion::scalar::ScalarValue;
+
+    let Ok(uri) = std::env::var("IGLOO_TEST_POSTGRES_URI") else {
+        eprintln!("skipping explicit snapshot read: IGLOO_TEST_POSTGRES_URI is not set");
+        return;
+    };
+    let (client, connection) = tokio_postgres::connect(&uri, NoTls).await.unwrap();
+    tokio::spawn(connection);
+    let table = format!("igloo_snapshot_engine_{}", std::process::id());
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE {table} (id BIGINT); INSERT INTO {table} VALUES (1), (2)"
+        ))
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    write_parquet_fixture(dir.path());
+    let mut source = PostgresSource::new("snapshot_source", &uri, vec!["public".into()]);
+    source.tables = Some(vec![table.clone()]);
+    let engine = DataFusionEngine::new(dir.path().to_str().unwrap(), &[source])
+        .await
+        .unwrap();
+    let sql = format!("SELECT count(*) FROM {table} a JOIN snapshot_source.public.{table} b ON a.id = b.id WHERE a.id > $1 AND EXISTS (SELECT 1 FROM {table} c WHERE c.id = a.id)");
+    let plan = engine.plan_read_query(&sql).await.unwrap().plan;
+    let batches = engine
+        .execute_postgres_snapshot_read_query(plan, vec![ScalarValue::Int64(Some(0))])
+        .await
+        .unwrap();
+    let count = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap()
+        .value(0);
+    assert_eq!(count, 2);
+    let no_table = engine.plan_read_query("SELECT 1").await.unwrap().plan;
+    assert!(engine
+        .execute_postgres_snapshot_read_query(no_table, vec![])
+        .await
+        .is_err());
+    let mixed = engine
+        .plan_read_query(&format!("SELECT * FROM {table}, iceberg"))
+        .await
+        .unwrap()
+        .plan;
+    assert!(engine
+        .execute_postgres_snapshot_read_query(mixed, vec![])
+        .await
+        .is_err());
+    drop(engine);
+    client
+        .batch_execute(&format!("DROP TABLE {table}"))
+        .await
+        .unwrap();
+}

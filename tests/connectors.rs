@@ -334,6 +334,58 @@ async fn duckdb_named_driver_discovers_and_streams_a_read_only_database() {
 }
 
 #[tokio::test]
+async fn duckdb_joins_a_parquet_source() {
+    use arrow::array::{Int64Array, StringArray};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::record_batch::RecordBatch;
+    use datafusion::parquet::arrow::ArrowWriter;
+    use std::sync::Arc;
+
+    let Ok(driver) = std::env::var("IGLOO_TEST_ADBC_DUCKDB_DRIVER") else {
+        eprintln!("skipping DuckDB join: set IGLOO_TEST_ADBC_DUCKDB_DRIVER");
+        return;
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let database_path = directory.path().join("fixture.duckdb");
+    let parquet_path = directory.path().join("orders.parquet");
+    let uri = database_path.to_str().unwrap();
+    {
+        let mut fixture = fixture_driver(&driver);
+        let database = fixture
+            .new_database_with_opts([(OptionDatabase::Uri, uri.into())])
+            .unwrap();
+        let mut connection = database.new_connection().unwrap();
+        let mut stmt = connection.new_statement().unwrap();
+        stmt.set_sql_query("CREATE TABLE items AS SELECT 42::BIGINT AS id, NULL::VARCHAR AS label UNION ALL SELECT 7, 'unmatched'").unwrap();
+        stmt.execute_update().unwrap();
+    }
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("item_id", DataType::Int64, false),
+        Field::new("description", DataType::Utf8, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(vec![42, 99])),
+            Arc::new(StringArray::from(vec!["matched", "unmatched"])),
+        ],
+    )
+    .unwrap();
+    let mut writer =
+        ArrowWriter::try_new(std::fs::File::create(&parquet_path).unwrap(), schema, None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let text = format!("[[adbc_sources]]\nname='duck'\ndriver={}\nuri={}\ncatalog='fixture'\nschemas=['main']\ntables=['items']\n[[parquet_sources]]\nname='lake'\ntables=[{{name='orders',path={}}}]", json!(driver), json!(uri), json!(parquet_path.to_str().unwrap()));
+    let config = Config::from_toml(&text, |_| None).unwrap();
+    let session = AgentSession::new(DataFusionEngine::from_config(&config).await.unwrap(), false);
+    let result = session.query(query("SELECT i.id, i.label, o.description FROM duck.main.items i JOIN lake.public.orders o ON i.id = o.item_id", 10), false).await.unwrap();
+    assert_eq!(
+        result["rows"],
+        json!([{"id":"42", "label":null, "description":"matched"}])
+    );
+}
+
+#[tokio::test]
 async fn parquet_infers_general_schemas_and_joins_with_sqlite() {
     use arrow::array::{Float64Array, Int64Array};
     use arrow::datatypes::{DataType, Field, Schema};

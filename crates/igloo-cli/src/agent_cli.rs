@@ -17,7 +17,7 @@ Usage:
   igloo schema [--demo]                       Discover tables and typed columns
   igloo capabilities                         JSON limits and contract information
   igloo connectors                           Connector routes and verified coverage
-  igloo cdc-check [--source NAME] --publication NAME [--timeout-ms N]
+  igloo cdc-check [--source NAME] --publication NAME [--table SCHEMA.TABLE] [--timeout-ms N]
                                             PostgreSQL logical replication probe
   igloo serve [--ontology PATH]              PostgreSQL wire server with SCRAM
   igloo serve-flight                         Local Arrow Flight SQL and ingestion

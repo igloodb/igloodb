@@ -3,7 +3,7 @@ use datafusion::arrow::datatypes::{DataType, Schema as ArrowSchema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::catalog::memory::{MemoryCatalogProvider, MemorySchemaProvider};
 use datafusion::catalog::{CatalogProvider, SchemaProvider, TableProvider};
-use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::TableReference;
 use datafusion::datasource::file_format::parquet::ParquetFormat;
 use datafusion::datasource::listing::{
@@ -33,7 +33,7 @@ use crate::catalog::{self, SourceTables, TableSchema};
 use crate::config::{validate_source_names, Config, PostgresSource};
 use crate::errors::{IglooError, Result};
 use crate::iceberg_source::IcebergSnapshotTable;
-use crate::postgres_table::PostgresTable;
+use crate::postgres_table::{PostgresSnapshotSource, PostgresTable};
 
 /// Name of the Parquet-backed table in the default catalog.
 const ICEBERG_TABLE: &str = igloo_storage::LEGACY_TABLE;
@@ -398,7 +398,7 @@ impl DataFusionEngine {
         let mut discovered: Vec<SourceTables> = Vec::with_capacity(sources.len());
         // One shared connection per source drives its introspection and all
         // of its scans.
-        let mut clients: HashMap<&str, Arc<Client>> = HashMap::new();
+        let mut clients: HashMap<&str, (Arc<Client>, Arc<PostgresSnapshotSource>)> = HashMap::new();
 
         for source in sources {
             let client = Self::connect(source).await?;
@@ -413,7 +413,10 @@ impl DataFusionEngine {
                     source.schemas
                 );
             }
-            clients.insert(source.name.as_str(), client);
+            clients.insert(
+                source.name.as_str(),
+                (client, PostgresSnapshotSource::new(source.uri.clone())),
+            );
             discovered.push(SourceTables {
                 source: source.name.clone(),
                 tables,
@@ -426,13 +429,18 @@ impl DataFusionEngine {
         let mut providers: HashMap<(&str, &str, &str), Arc<dyn TableProvider>> = HashMap::new();
         let mut legacy_registered = false;
         for source in &discovered {
-            let client = clients
+            let (client, snapshot_source) = clients
                 .get(source.source.as_str())
                 .ok_or_else(|| IglooError::Config("missing registered source client".into()))?;
             let catalog_provider = Arc::new(MemoryCatalogProvider::new());
             for table in &source.tables {
-                let provider =
-                    Self::table_provider(client.clone(), table, filter_pushdown, &source.source);
+                let provider = Self::table_provider(
+                    client.clone(),
+                    table,
+                    filter_pushdown,
+                    &source.source,
+                    snapshot_source.clone(),
+                );
                 Self::schema_provider(&catalog_provider, &table.schema)?
                     .register_table(table.name.clone(), provider.clone())?;
                 if !legacy_registered && table.name == LEGACY_SOURCE_TABLE {
@@ -505,10 +513,12 @@ impl DataFusionEngine {
         table: &TableSchema,
         filter_pushdown: bool,
         source: &str,
+        snapshot_source: Arc<PostgresSnapshotSource>,
     ) -> Arc<dyn TableProvider> {
         let arrow_schema = Arc::new(ArrowSchema::new(table.fields.clone()));
         Arc::new(
             PostgresTable::from_client(client, &table.schema, &table.name, arrow_schema)
+                .with_snapshot_source(snapshot_source)
                 .with_filter_pushdown(filter_pushdown)
                 .with_cache_identity(format!("{}.{}.{}", source, table.schema, table.name)),
         )
@@ -673,6 +683,86 @@ impl DataFusionEngine {
     pub fn parameter_types(plan: &LogicalPlan) -> Result<Vec<Option<DataType>>> {
         // Inferred types omit untyped placeholders, so collect names as well.
         ordered_param_types(plan.get_parameter_names()?, plan.get_parameter_types()?)
+    }
+
+    /// Execute a PostgreSQL-only read using one dedicated snapshot per configured source.
+    /// Unsupported or wrapped providers are rejected rather than read without a snapshot.
+    /// Snapshots from distinct sources are independent and are not globally coordinated.
+    pub async fn execute_postgres_snapshot_read_query(
+        &self,
+        plan: LogicalPlan,
+        params: Vec<ScalarValue>,
+    ) -> Result<Vec<RecordBatch>> {
+        SQLOptions::new()
+            .with_allow_ddl(false)
+            .with_allow_dml(false)
+            .with_allow_statements(false)
+            .verify_plan(&plan)?;
+        let mut sources = HashMap::new();
+        plan.apply_with_subqueries(|node| {
+            if matches!(node, LogicalPlan::Extension(_)) {
+                return Err(DataFusionError::Plan(
+                    "snapshot reads do not support plan extensions".into(),
+                ));
+            }
+            if let LogicalPlan::TableScan(scan) = node {
+                let provider = datafusion::datasource::source_as_provider(&scan.source)?;
+                let table = provider
+                    .as_ref()
+                    .downcast_ref::<PostgresTable>()
+                    .ok_or_else(|| {
+                        DataFusionError::Plan(
+                            "snapshot reads require unwrapped PostgreSQL tables".into(),
+                        )
+                    })?;
+                let source = table.snapshot_source().ok_or_else(|| {
+                    DataFusionError::Plan(
+                        "PostgreSQL table has no configured snapshot source".into(),
+                    )
+                })?;
+                sources.insert(Arc::as_ptr(source) as usize, source.clone());
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        if sources.is_empty() {
+            return Err(DataFusionError::Plan(
+                "snapshot reads require at least one PostgreSQL table".into(),
+            )
+            .into());
+        }
+        let mut snapshots = HashMap::new();
+        for (key, source) in sources {
+            snapshots.insert(key, source.snapshot().await?);
+        }
+        let plan = plan
+            .transform_up_with_subqueries(|node| {
+                if let LogicalPlan::TableScan(mut scan) = node {
+                    let provider = datafusion::datasource::source_as_provider(&scan.source)?;
+                    let table = provider
+                        .as_ref()
+                        .downcast_ref::<PostgresTable>()
+                        .ok_or_else(|| {
+                            DataFusionError::Plan(
+                                "snapshot reads require unwrapped PostgreSQL tables".into(),
+                            )
+                        })?;
+                    let source = table
+                        .snapshot_source()
+                        .ok_or_else(|| DataFusionError::Plan("missing snapshot source".into()))?;
+                    let snapshot = snapshots
+                        .get(&(Arc::as_ptr(source) as usize))
+                        .ok_or_else(|| DataFusionError::Plan("missing query snapshot".into()))?;
+                    let bound = table
+                        .with_query_snapshot(snapshot)
+                        .ok_or_else(|| DataFusionError::Plan("snapshot source mismatch".into()))?;
+                    scan.source = datafusion::datasource::provider_as_source(Arc::new(bound));
+                    Ok(Transformed::yes(LogicalPlan::TableScan(scan)))
+                } else {
+                    Ok(Transformed::no(node))
+                }
+            })?
+            .data;
+        self.execute_read_query(plan, params).await
     }
 
     pub async fn execute_read_query(

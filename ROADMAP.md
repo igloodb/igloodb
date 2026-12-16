@@ -42,15 +42,18 @@ that is already blocked can keep its worker slot until it returns.
 
 ## Next steps
 
-1. **Finish strict PostgreSQL freshness.** Connect the existing committed CDC
-   barriers to query-scoped snapshots and cache admission. Test lag, rollback,
+1. **Finish strict PostgreSQL freshness.** The engine has an explicit snapshot
+   read path and `cdc-check` can inspect publication coverage for one table.
+   Verify replication origin, schema, and effective read policy, then connect
+   committed barriers to snapshot reads and cache admission. Test lag, rollback,
    disconnect, and recovery.
-2. **Broaden ADBC certification.** Add DuckDB cross-source joins and live tests
-   for MySQL and SQL Server. Record supported types and failure behavior before
-   widening the tested driver matrix.
-3. **Qualify Iceberg storage and refresh.** Exercise a supported object store,
-   compare equality deletes and partition pruning with a reference reader, then
-   wire catalog snapshot changes into refresh and cache admission.
+2. **Broaden ADBC certification.** The DuckDB fixture exercises a join with
+   Parquet. Add live MySQL and SQL Server tests and record supported types and
+   failure behavior before widening the tested driver matrix.
+3. **Qualify Iceberg storage and refresh.** DuckDB agrees with the local
+   fixtures for deletes, column evolution, and identity-partition pruning.
+   Exercise a supported object store, then wire catalog snapshot changes into
+   refresh and cache admission.
 
 ## Phase 0 — Foundation
 
@@ -176,9 +179,12 @@ to broader source coverage through external replication systems such as OLake.
   with a documented REST-catalog setup and credentials supplied securely.
 - [x] At startup the preview loads the current or an explicit historical snapshot
   for each allowlisted table from a trusted local REST catalog.
-- [ ] Match a reference reader at a fixed snapshot through appends, overwrites,
-  position/equality deletes and column evolution; test partition pruning.
-- [ ] Pin a snapshot throughout a query and support explicit historical reads.
+- [x] Compare local pinned snapshots with DuckDB after an append, position and
+  equality deletes, and an added nullable column. Both readers prune a missing
+  file in an excluded identity partition.
+- [ ] Extend the reference comparison to overwrites, additional partition
+  transforms and schema changes.
+- [ ] Keep each running query pinned to its chosen snapshot across catalog refreshes.
 - [ ] Query a table produced by OLake and compare results after snapshot load,
   source updates/deletes, schema changes and replication restart.
 - [ ] Feed snapshot changes into freshness/invalidation without treating every
@@ -222,9 +228,8 @@ sources where appropriate. ADBC itself is not a CDC protocol.
   exact catalog/schema/table filters, secret-safe errors and Arrow result streams.
 - [x] **Preview:** named SQLite and PostgreSQL ADBC 1.13.0 fixtures cover
   SQLite-to-Parquet and PostgreSQL-to-native joins. DuckDB ADBC 2.0.1 covers
-  local table discovery and read-only scans.
-- [ ] Test MySQL and SQL Server with real drivers and add cross-source join
-  coverage for those drivers and DuckDB.
+  local table discovery, read-only scans and a join with Parquet.
+- [ ] Test MySQL and SQL Server with real drivers, including cross-source joins.
 - [ ] Expand to Snowflake, BigQuery, Redshift and Databricks, then Oracle,
   ClickHouse, Trino/Presto, Flight SQL and other suitable drivers as test accounts
   and distributions permit. None of these are certified by the current preview.

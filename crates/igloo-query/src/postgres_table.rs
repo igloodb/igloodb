@@ -94,10 +94,50 @@ fn pushed_limit(limit: Option<usize>, filters: &[Expr]) -> Option<usize> {
     limit.filter(|_| filters.is_empty())
 }
 
+/// Connection information shared only by providers from the same configured source.
+#[derive(Debug)]
+pub(crate) struct PostgresSnapshotSource {
+    uri: crate::config::Secret,
+}
+
+impl PostgresSnapshotSource {
+    pub(crate) fn new(uri: crate::config::Secret) -> Arc<Self> {
+        Arc::new(Self { uri })
+    }
+
+    /// Pin a dedicated, read-only snapshot for one query. The connection closes
+    /// and the transaction rolls back when its last handle is dropped.
+    pub(crate) async fn snapshot(self: &Arc<Self>) -> IglooResult<PostgresQuerySnapshot> {
+        let (client, connection) = tokio_postgres::connect(self.uri.expose(), NoTls)
+            .await
+            .map_err(IglooError::Postgres)?;
+        tokio::spawn(async move {
+            if let Err(e) = connection.await {
+                log::error!("PostgreSQL snapshot connection error: {}", e);
+            }
+        });
+        client
+            .batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SELECT 1")
+            .await
+            .map_err(IglooError::Postgres)?;
+        Ok(PostgresQuerySnapshot {
+            source: self.clone(),
+            client: Arc::new(client),
+        })
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct PostgresQuerySnapshot {
+    source: Arc<PostgresSnapshotSource>,
+    client: Arc<Client>,
+}
+
 // Represents a table physically stored in PostgreSQL
 #[derive(Debug, Clone)]
 pub struct PostgresTable {
     client: Arc<Client>,
+    snapshot_source: Option<Arc<PostgresSnapshotSource>>,
     cache_identity: Option<String>,
     schema_name: String,
     table_name: String,
@@ -160,6 +200,7 @@ impl PostgresTable {
     ) -> Self {
         Self {
             client,
+            snapshot_source: None,
             cache_identity: None,
             schema_name: schema_name.to_string(),
             table_name: table_name.to_string(),
@@ -167,6 +208,29 @@ impl PostgresTable {
             filter_pushdown: true,
             rows_fetched: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub(crate) fn with_snapshot_source(mut self, source: Arc<PostgresSnapshotSource>) -> Self {
+        self.snapshot_source = Some(source);
+        self
+    }
+
+    pub(crate) fn snapshot_source(&self) -> Option<&Arc<PostgresSnapshotSource>> {
+        self.snapshot_source.as_ref()
+    }
+
+    /// Reject binding a snapshot belonging to any other configured source.
+    pub(crate) fn with_query_snapshot(&self, snapshot: &PostgresQuerySnapshot) -> Option<Self> {
+        if !self
+            .snapshot_source
+            .as_ref()
+            .is_some_and(|source| Arc::ptr_eq(source, &snapshot.source))
+        {
+            return None;
+        }
+        let mut table = self.clone();
+        table.client = snapshot.client.clone();
+        Some(table)
     }
 
     pub(crate) fn with_cache_identity(mut self, identity: String) -> Self {
@@ -725,6 +789,57 @@ mod tests {
                 }
             }
             out
+        }
+
+        #[tokio::test]
+        async fn source_bound_snapshot_is_shared_and_isolated() {
+            use crate::config::Secret;
+            use crate::postgres_table::PostgresSnapshotSource;
+            let uri = pg_uri_or_skip!("source_bound_snapshot_is_shared_and_isolated");
+            let (setup, connection) = tokio_postgres::connect(&uri, tokio_postgres::NoTls)
+                .await
+                .unwrap();
+            tokio::spawn(connection);
+            let table = create_fixture(&setup, "snapshot_isolation").await;
+            let source = PostgresSnapshotSource::new(Secret::new(&uri));
+            let other = PostgresSnapshotSource::new(Secret::new(&uri));
+            let provider = PostgresTable::try_new(&uri, "public", &table, test_schema())
+                .await
+                .unwrap()
+                .with_snapshot_source(source.clone());
+            let snapshot = source.snapshot().await.unwrap();
+            assert!(provider
+                .with_query_snapshot(&other.snapshot().await.unwrap())
+                .is_none());
+            let first = provider.with_query_snapshot(&snapshot).unwrap();
+            let second = provider.with_query_snapshot(&snapshot).unwrap();
+            setup
+                .execute(&format!("INSERT INTO {table} VALUES (999, 'new')"), &[])
+                .await
+                .unwrap();
+            let ctx = SessionContext::new();
+            ctx.register_table("a", Arc::new(first)).unwrap();
+            ctx.register_table("b", Arc::new(second)).unwrap();
+            ctx.register_table("fresh", Arc::new(provider)).unwrap();
+            let old = ctx
+                .sql("SELECT count(*) FROM a JOIN b ON a.user_id = b.user_id")
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+            assert_eq!(collect_i64(&old, 0), vec![Some(3)]);
+            let fresh = ctx
+                .sql("SELECT count(*) FROM fresh")
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+            assert_eq!(collect_i64(&fresh, 0), vec![Some(4)]);
+            drop(ctx);
+            drop(snapshot);
+            drop_table(&setup, &table).await;
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

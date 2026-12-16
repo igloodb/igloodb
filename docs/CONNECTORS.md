@@ -58,10 +58,10 @@ DataFusion rechecks pushed predicates and evaluates the remaining filters and jo
 | Native PostgreSQL | Existing catalogs, introspection and selective pushdown | PostgreSQL integration suites |
 | ADBC SQLite | Generic C-ABI adapter, metadata discovery and Arrow streaming | SQLite ADBC 1.13.0 on Linux x86_64 |
 | ADBC PostgreSQL | Same generic adapter | PostgreSQL ADBC 1.13.0 against PostgreSQL 15, joined to the native connector |
-| ADBC DuckDB | Same generic adapter, with a read-only database connection | DuckDB ADBC 2.0.1 on Linux x86_64, local table discovery and a NULL-filtered scan |
+| ADBC DuckDB | Same generic adapter, with a read-only database connection | DuckDB ADBC 2.0.1 on Linux x86_64, local table discovery, a NULL-filtered scan and a join with Parquet |
 | Named local Parquet | Inferred schemas, multiple named tables and joins | Custom customer/order schema joined to SQLite |
 | Other compatible ADBC drivers | Adapter route exists; installation/configuration required | Database-specific compatibility unverified |
-| Iceberg REST | Explicit table allowlist and startup-pinned snapshots on local storage | Local REST fixture; remote object stores require qualification |
+| Iceberg REST | Explicit table allowlist and startup-pinned snapshots on local storage | Local REST fixtures cover position and equality deletes, a nullable column added between snapshots, and identity-partition pruning |
 | OLake/CDC integration | Planned | No log replication, checkpointing or automatic source freshness |
 | JDBC/ODBC-only systems | Planned bridge route | No JDBC/ODBC bridge currently implemented |
 | MongoDB and other document/key-value/graph systems | Planned native adapter or correctly read replicated table | No direct MongoDB connector currently implemented |
@@ -267,6 +267,16 @@ identifier, for example `lake."sales.analytics".orders`. The preview reads
 Iceberg tables through their manifests and exposes them through the same SQL and
 agent discovery interfaces as other sources. Remote object stores and automated
 catalog refresh are future work.
+
+To compare the local delete, schema evolution, and partition pruning fixtures
+with DuckDB, install the Iceberg extension in a Python environment and pass its
+interpreter to the integration test.
+
+```sh
+python -m pip install duckdb==2.0.1
+python -c "import duckdb; duckdb.sql('INSTALL iceberg')"
+IGLOO_TEST_ICEBERG_DUCKDB_PYTHON="$(command -v python)" cargo test --locked --test iceberg_fixture
+```
 
 ## Certification and the next implementation sequence
 
