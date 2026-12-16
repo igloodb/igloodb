@@ -61,7 +61,7 @@ schemas = ["public"]
 ```
 
 ```sh
-igloo cdc-check --source app --publication igloo_changes --timeout-ms 10000
+igloo cdc-check --source app --publication igloo_changes --table public.orders --timeout-ms 10000
 ```
 
 With exactly one native PostgreSQL source, `--source` may be omitted. The command
@@ -69,6 +69,8 @@ creates a uniquely named temporary slot, starts native replication, commits one
 WAL marker, waits for its containing Commit, and closes the slot-owning session.
 Stdout contains one JSON document; errors exit 2 with a sanitized code/message/hint.
 The total deadline is 1–30000 ms, default 10000 ms.
+
+The optional `--table schema.table` adds a conservative control-connection diagnostic. It returns true only for an explicitly listed ordinary table with all four operations, no row filter or column subset, no inheritance or partition involvement, and FULL replica identity or DEFAULT with a valid primary key. Schema-wide and all-table publications are rejected by this diagnostic. The result is a point-in-time observation and does not verify replication origin, query privileges, future changes, or cache freshness. Without `--table` the diagnostic fields are omitted.
 
 Successful output reports a generation UUID, committed-change epoch, temporary
 slot policy, `query_cache_integration: false` and `cross_source_snapshot: false`.

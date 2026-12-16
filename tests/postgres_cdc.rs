@@ -201,9 +201,17 @@ async fn cdc_check_cli_uses_source_env_and_cleans_up_temporary_slot() {
     let config_for_child = config_path.clone();
     let uri_for_child = uri.clone();
     let publication_for_child = publication.clone();
-    let output = tokio::task::spawn_blocking(move || {
-        Command::new(binary)
-            .args([
+    let table_for_child = format!("public.{table}");
+    let outputs = tokio::task::spawn_blocking(move || {
+        [
+            None,
+            Some(table_for_child.as_str()),
+            Some("public.missing_table"),
+        ]
+        .into_iter()
+        .map(|table| {
+            let mut command = Command::new(&binary);
+            command.args([
                 "cdc-check",
                 "--source",
                 "app",
@@ -211,15 +219,21 @@ async fn cdc_check_cli_uses_source_env_and_cleans_up_temporary_slot() {
                 &publication_for_child,
                 "--timeout-ms",
                 "30000",
-            ])
-            .env_clear()
-            .env("IGLOO_CONFIG", config_for_child)
-            .env("IGLOO_SOURCE_APP_URI", uri_for_child)
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .output()
+            ]);
+            if let Some(table) = table {
+                command.args(["--table", table]);
+            }
+            command
+                .env_clear()
+                .env("IGLOO_CONFIG", &config_for_child)
+                .env("IGLOO_SOURCE_APP_URI", &uri_for_child)
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .output()
+                .unwrap()
+        })
+        .collect::<Vec<_>>()
     })
     .await
-    .unwrap()
     .unwrap();
     // The child can exit before PostgreSQL processes the replication socket close.
     let slots_released = tokio::time::timeout(Duration::from_secs(3), async {
@@ -247,12 +261,31 @@ async fn cdc_check_cli_uses_source_env_and_cleans_up_temporary_slot() {
     let _ = std::fs::remove_file(config_path);
 
     assert!(cleanup.is_ok(), "fixture cleanup failed");
-    assert!(
-        output.status.success(),
-        "cdc-check failed with status {:?}",
-        output.status.code()
-    );
-    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    for (output, expected) in
+        outputs
+            .iter()
+            .zip([serde_json::Value::Null, true.into(), false.into()])
+    {
+        assert!(
+            output.status.success(),
+            "cdc-check failed with status {:?}",
+            output.status.code()
+        );
+        let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        if expected.is_null() {
+            assert!(response
+                .get("control_connection_explicit_table_coverage")
+                .is_none());
+            assert!(response.get("replication_origin_verified").is_none());
+        } else {
+            assert_eq!(
+                response["control_connection_explicit_table_coverage"],
+                expected
+            );
+            assert_eq!(response["replication_origin_verified"], false);
+        }
+    }
+    let response: serde_json::Value = serde_json::from_slice(&outputs[0].stdout).unwrap();
     assert_eq!(response["ok"], true);
     assert_eq!(response["source"], "app");
     assert_eq!(response["barrier"], "committed");
@@ -281,4 +314,72 @@ fn config_debug_and_errors_do_not_expose_password() {
     assert!(!PgCdcError::ReplicationConnection
         .to_string()
         .contains(secret));
+}
+
+#[tokio::test]
+async fn explicit_coverage_rejects_incomplete_publications() {
+    let Ok(uri) = std::env::var("IGLOO_TEST_POSTGRES_URI") else {
+        eprintln!("skipping PostgreSQL coverage integration: IGLOO_TEST_POSTGRES_URI is unset");
+        return;
+    };
+    let client = connect(&uri).await;
+    let suffix = Uuid::new_v4().simple().to_string();
+    let table = format!("coverage_{suffix}");
+    let publication = format!("coverage_pub_{suffix}");
+    client.batch_execute(&format!("CREATE TABLE public.{table} (id integer PRIMARY KEY, value text); CREATE PUBLICATION {publication} FOR TABLE public.{table}")).await.unwrap();
+    let check =
+        || igloo::postgres_cdc::explicit_table_coverage(&client, &publication, "public", &table);
+    assert!(check().await.unwrap());
+    client
+        .batch_execute(&format!(
+            "ALTER TABLE public.{table} REPLICA IDENTITY NOTHING"
+        ))
+        .await
+        .unwrap();
+    assert!(!check().await.unwrap());
+    client
+        .batch_execute(&format!("ALTER TABLE public.{table} REPLICA IDENTITY FULL"))
+        .await
+        .unwrap();
+    assert!(check().await.unwrap());
+    let child = format!("coverage_child_{suffix}");
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE public.{child} () INHERITS (public.{table})"
+        ))
+        .await
+        .unwrap();
+    assert!(!check().await.unwrap());
+    client
+        .batch_execute(&format!("DROP TABLE public.{child}"))
+        .await
+        .unwrap();
+    assert!(check().await.unwrap());
+    assert!(
+        !igloo::postgres_cdc::explicit_table_coverage(&client, &publication, "other", &table)
+            .await
+            .unwrap()
+    );
+    client
+        .batch_execute(&format!(
+            "ALTER PUBLICATION {publication} SET (publish = 'insert, update, delete')"
+        ))
+        .await
+        .unwrap();
+    assert!(!check().await.unwrap());
+    client.batch_execute(&format!("ALTER PUBLICATION {publication} SET (publish = 'insert, update, delete, truncate'); ALTER PUBLICATION {publication} SET TABLE public.{table} WHERE (id > 0)")).await.unwrap();
+    assert!(!check().await.unwrap());
+    client
+        .batch_execute(&format!(
+            "ALTER PUBLICATION {publication} SET TABLE public.{table} (id)"
+        ))
+        .await
+        .unwrap();
+    assert!(!check().await.unwrap());
+    client
+        .batch_execute(&format!(
+            "DROP PUBLICATION {publication}; DROP TABLE public.{table}"
+        ))
+        .await
+        .unwrap();
 }

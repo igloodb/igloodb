@@ -25,6 +25,39 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_PENDING_BARRIERS: usize = 1024;
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
+/// Conservatively check one explicitly listed ordinary table on the SQL control
+/// connection. This does not bind that connection to a replication origin, check
+/// query privileges, or certify cache freshness. Coverage can change immediately.
+/// Schema-wide and all-table publications are deliberately rejected. Tables must
+/// use FULL replica identity or DEFAULT with a valid, ready primary key.
+pub async fn explicit_table_coverage(
+    client: &Client,
+    publication: &str,
+    schema: &str,
+    table: &str,
+) -> Result<bool, tokio_postgres::Error> {
+    let row = client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_publication p
+         JOIN pg_catalog.pg_publication_rel pr ON pr.prpubid = p.oid
+         JOIN pg_catalog.pg_class c ON c.oid = pr.prrelid
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         WHERE p.pubname = $1 AND n.nspname = $2 AND c.relname = $3
+           AND p.pubinsert AND p.pubupdate AND p.pubdelete AND p.pubtruncate
+           AND NOT p.puballtables AND NOT p.pubviaroot
+           AND c.relkind = 'r' AND NOT c.relispartition
+           AND pr.prqual IS NULL AND pr.prattrs IS NULL
+           AND (c.relreplident = 'f' OR (c.relreplident = 'd' AND EXISTS
+                (SELECT 1 FROM pg_catalog.pg_index ix WHERE ix.indrelid = c.oid
+                 AND ix.indisprimary AND ix.indisvalid AND ix.indisready)))
+           AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits i
+                           WHERE i.inhrelid = c.oid OR i.inhparent = c.oid))",
+            &[&publication, &schema, &table],
+        )
+        .await?;
+    Ok(row.get(0))
+}
+
 /// How the replication slot is provisioned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlotMode {
@@ -409,7 +442,14 @@ fn apply_event(
         ReplicationEvent::Commit { end_lsn, .. } => {
             let mut state = shared.state.lock().expect("CDC state lock poisoned");
             if stream.transaction_changed {
-                state.epoch.committed_epoch = state.epoch.committed_epoch.saturating_add(1);
+                let Some(next) = state.epoch.committed_epoch.checked_add(1) else {
+                    drop(state);
+                    mark_unhealthy(shared);
+                    stream.transaction_markers.clear();
+                    stream.transaction_changed = false;
+                    return None;
+                };
+                state.epoch.committed_epoch = next;
             }
             let epoch = state.epoch;
             for id in stream.transaction_markers.drain() {
@@ -621,6 +661,32 @@ mod tests {
             database: "test_db".into(),
         });
         (shared, id, receiver)
+    }
+
+    #[test]
+    fn epoch_overflow_invalidates_the_generation() {
+        let (shared, _, _) = fixture();
+        let generation = {
+            let mut state = shared.state.lock().unwrap();
+            state.epoch.committed_epoch = u64::MAX;
+            state.epoch.generation
+        };
+        let mut stream = StreamState {
+            transaction_changed: true,
+            ..Default::default()
+        };
+        apply_event(
+            &shared,
+            &mut stream,
+            ReplicationEvent::Commit {
+                lsn: Lsn(3),
+                end_lsn: Lsn(4),
+                commit_time_micros: 0,
+            },
+        );
+        let state = shared.state.lock().unwrap();
+        assert_eq!(state.health, CdcHealth::Unhealthy);
+        assert_ne!(state.epoch.generation, generation);
     }
 
     #[test]
