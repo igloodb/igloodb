@@ -196,6 +196,9 @@ pub struct AgentSession {
     pub demo: bool,
     branches: Option<Arc<igloo_branch::BranchManager>>,
     demo_snapshot: Option<RecordBatch>,
+    branch_source: Option<String>,
+    branch_default_ttl: u64,
+    branch_max_bytes: u64,
 }
 
 impl AgentSession {
@@ -213,7 +216,22 @@ impl AgentSession {
         if path.is_some() {
             config.ontology_path = path;
         }
-        let engine = DataFusionEngine::from_config(&config).await.map_err(|error| {
+        Self::from_config(&config).await
+    }
+
+    pub async fn from_config(config: &Config) -> Result<Self, AgentError> {
+        if config.branching.as_ref().is_some_and(|b| {
+            b.enabled
+                && (b.storage_uri.is_some()
+                    || b.source_table.as_ref().is_none_or(|s| s.trim().is_empty()))
+        }) {
+            return Err(AgentError::new(
+                "configuration_error",
+                "Branching requires a source table and process-local storage.",
+                "Check branching configuration.",
+            ));
+        }
+        let engine = DataFusionEngine::from_config(config).await.map_err(|error| {
             if matches!(&error, crate::errors::IglooError::Ontology(_) | crate::errors::IglooError::OntologyFile { .. }) {
                 AgentError::new("ontology_error", error.to_string(), "Check the ontology specification and referenced tables.")
             } else if matches!(&error, crate::errors::IglooError::Connector { .. }) {
@@ -226,7 +244,21 @@ impl AgentSession {
                     "Check configured source paths and credentials. Install the configured ADBC driver with dbc when using an ADBC source.")
             }
         })?;
-        Ok(Self::new(engine, false))
+        let branch_source = config
+            .branching
+            .as_ref()
+            .filter(|b| b.enabled)
+            .and_then(|b| b.source_table.clone());
+        let mut session = Self::new(engine, false);
+        if let Some(source) = branch_source {
+            session.enable_branch_manager();
+            session.branch_source = Some(source);
+            if let Some(settings) = &config.branching {
+                session.branch_default_ttl = settings.default_ttl_seconds.unwrap_or(86400);
+                session.branch_max_bytes = settings.max_branch_bytes.unwrap_or(64 * 1024 * 1024);
+            }
+        }
+        Ok(session)
     }
 
     pub fn new(engine: DataFusionEngine, demo: bool) -> Self {
@@ -236,10 +268,13 @@ impl AgentSession {
             demo,
             branches: None,
             demo_snapshot: None,
+            branch_source: None,
+            branch_default_ttl: 86400,
+            branch_max_bytes: 64 * 1024 * 1024,
         }
     }
 
-    fn enable_demo_branches(&mut self, snapshot: RecordBatch) {
+    fn enable_branch_manager(&mut self) {
         let store = object_store::memory::InMemory::new();
         let overlay = igloo_storage::overlay::ObjectStoreOverlayStore::new(
             Arc::new(store),
@@ -250,6 +285,10 @@ impl AgentSession {
             let _ = manager.start_gc(std::time::Duration::from_secs(60));
         }
         self.branches = Some(manager);
+    }
+
+    fn enable_demo_branches(&mut self, snapshot: RecordBatch) {
+        self.enable_branch_manager();
         self.demo_snapshot = Some(snapshot);
     }
 
@@ -257,7 +296,7 @@ impl AgentSession {
         self.branches.as_ref().ok_or_else(|| {
             AgentError::new(
                 "branch_unavailable",
-                "Branching is available only for the in-memory demo.",
+                "Branching is not enabled for this session.",
                 "Use --demo or query main read-only.",
             )
         })
@@ -293,8 +332,10 @@ impl AgentSession {
             name: name.clone(),
             parent,
             created_at_epoch_s: now,
-            ttl_seconds: ttl_seconds.unwrap_or(86400),
-            max_bytes: max_bytes.unwrap_or(64 * 1024 * 1024),
+            ttl_seconds: ttl_seconds.unwrap_or(self.branch_default_ttl),
+            max_bytes: max_bytes
+                .unwrap_or(self.branch_max_bytes)
+                .min(self.branch_max_bytes),
             mode: igloo_branch::BranchMode::FederatedOverlay,
         };
         manager.create(meta).await.map_err(|_| {
@@ -305,16 +346,50 @@ impl AgentSession {
             )
         })?;
         let initialize = async {
-            let batch = self.demo_snapshot.clone().ok_or_else(|| {
-                datafusion::error::DataFusionError::Execution(
-                    "trusted demo snapshot unavailable".into(),
+            let snapshot = if let Some(batch) = self.demo_snapshot.clone() {
+                igloo_branch::TrustedMemorySnapshot::try_new(
+                    batch.schema(),
+                    vec![batch],
+                    "id".into(),
+                )?
+            } else {
+                let source = self.branch_source.as_ref().ok_or_else(|| {
+                    datafusion::error::DataFusionError::Execution("source unavailable".into())
+                })?;
+                let provider = self.engine.ctx.table_provider(source.as_str()).await?;
+                let schema = provider.schema();
+                let fields = schema.fields();
+                if fields.len() != 3
+                    || fields[0].name() != "id"
+                    || fields[0].data_type() != &DataType::Int64
+                    || fields[1].name() != "event"
+                    || fields[1].data_type() != &DataType::Utf8
+                    || fields[2].name() != "account_id"
+                    || fields[2].data_type() != &DataType::Int64
+                {
+                    return Err(datafusion::error::DataFusionError::Execution(
+                        "branch source schema is unsupported".into(),
+                    ));
+                }
+                let snapshot = igloo_branch::TrustedMemorySnapshot::capture(
+                    provider,
+                    &self.engine.ctx.state(),
+                    "id".into(),
+                    usize::try_from(self.branch_max_bytes).unwrap_or(usize::MAX),
                 )
-            })?;
-            let snapshot = igloo_branch::TrustedMemorySnapshot::try_new(
-                batch.schema(),
-                vec![batch],
-                "id".into(),
-            )?;
+                .await?;
+                use arrow::array::Array;
+                if snapshot
+                    .batches()
+                    .iter()
+                    .any(|batch| batch.column(2).null_count() > 0)
+                {
+                    return Err(datafusion::error::DataFusionError::Execution(
+                        "null account ids are unsupported".into(),
+                    ));
+                }
+                snapshot
+            };
             manager
                 .commit_first_snapshot(&name, "sample_events", &snapshot, &snapshot)
                 .await
@@ -324,7 +399,7 @@ impl AgentSession {
             let _ = manager.drop_branch(&name).await;
             return Err(AgentError::new(
                 "branch_error",
-                "Could not initialize demo branch.",
+                "Could not initialize branch snapshot.",
                 "Try again.",
             ));
         }
@@ -422,7 +497,7 @@ impl AgentSession {
     pub fn capabilities(&self) -> Value {
         json!({"ok": true, "contract_version": "1", "engine": "igloo", "version": env!("CARGO_PKG_VERSION"),
             "demo": self.demo, "ontology_loaded": self.engine.ontology().is_some(), "semantic_tools": ["igloo_ontology_graph", "igloo_query_entity", "igloo_traverse"], "read_only": true, "read_only_scope": "main and configured sources", "sql_dialect": "DataFusion 54",
-            "branching": {"available": self.branches.is_some(), "scope": "demo sample_events only; process-local and non-durable", "supported_writes": ["CTAS copy of sample_events", "literal INSERT", "event UPDATE by id", "DELETE by id"], "configured_sources": false},
+            "branching": {"available": self.branches.is_some(), "scope": "sample_events-shaped snapshot only; process-local and non-durable", "supported_writes": ["CTAS copy of sample_events", "literal INSERT", "event UPDATE by id", "DELETE by id"], "configured_sources": self.branch_source.is_some()},
             "max_rows": MAX_ROWS, "default_max_rows": 100, "max_timeout_ms": MAX_TIMEOUT_MS,
             "default_timeout_ms": DEFAULT_TIMEOUT_MS, "max_response_bytes": MAX_RESPONSE_BYTES,
             "max_sql_bytes": MAX_SQL_BYTES, "cache": "bypass", "int64_encoding": "decimal_string",
