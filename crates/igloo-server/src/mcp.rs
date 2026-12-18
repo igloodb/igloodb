@@ -96,14 +96,30 @@ impl IglooMcp {
         &self,
         Parameters(request): Parameters<BranchDiffRequest>,
     ) -> CallToolResult {
-        if request.table.is_some() || request.sample_limit.is_some() {
-            return result(Err(AgentError::new(
-                "unsupported",
-                "Table and sample filtering are not yet supported.",
-                "Request an unfiltered branch diff.",
-            )));
-        }
-        result(self.session.branch_diff(&request.branch).await)
+        result(
+            self.session
+                .branch_diff(&request.branch)
+                .await
+                .map(|mut value| {
+                    if let Some(tables) = value.get_mut("tables").and_then(Value::as_array_mut) {
+                        if let Some(table) = request.table {
+                            tables.retain(|item| {
+                                item.get("table").and_then(Value::as_str) == Some(table.as_str())
+                            });
+                        }
+                        if let Some(limit) = request.sample_limit {
+                            for table in tables {
+                                if let Some(rows) =
+                                    table.get_mut("sample_rows").and_then(Value::as_array_mut)
+                                {
+                                    rows.truncate(limit.min(20));
+                                }
+                            }
+                        }
+                    }
+                    value
+                }),
+        )
     }
 
     #[tool(
@@ -460,6 +476,16 @@ mod branch_tests {
             }))
             .await;
         assert_ne!(diff.is_error, Some(true));
+        let filtered = service
+            .igloo_branch_diff(Parameters(BranchDiffRequest {
+                branch: "first".into(),
+                table: Some("absent".into()),
+                sample_limit: Some(0),
+            }))
+            .await
+            .structured_content
+            .unwrap();
+        assert!(filtered["tables"].as_array().unwrap().is_empty());
         let proposal = service
             .igloo_branch_propose_merge(Parameters(BranchRequest {
                 branch: "first".into(),
