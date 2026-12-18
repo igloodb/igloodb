@@ -371,6 +371,8 @@ mod tests {
             "[a]]b]"
         );
         assert!(quote_identifier(SqlDialect::Ansi, "a\0b").is_err());
+        assert!(quote_identifier(SqlDialect::BigQuery, "a`b").is_err());
+        assert!(quote_identifier(SqlDialect::Mysql, "a\\b").is_err());
     }
 
     #[test]
@@ -399,7 +401,14 @@ pub struct FlightSqlTableProvider {
 }
 
 fn quote_identifier(dialect: SqlDialect, name: &str) -> Result<String> {
-    if name.contains('\0') || name.is_empty() {
+    if name.contains('\0')
+        || name.is_empty()
+        || (dialect == SqlDialect::BigQuery && name.contains('`'))
+        || (matches!(
+            dialect,
+            SqlDialect::Mysql | SqlDialect::Databricks | SqlDialect::BigQuery
+        ) && name.contains('\\'))
+    {
         return Err(DataFusionError::Plan(
             "Invalid Flight SQL identifier".into(),
         ));
