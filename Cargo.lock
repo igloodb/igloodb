@@ -3101,6 +3101,21 @@ dependencies = [
 [[package]]
 name = "igloo-flight-client"
 version = "0.1.0"
+dependencies = [
+ "arrow",
+ "arrow-flight",
+ "async-trait",
+ "datafusion",
+ "futures",
+ "igloo-adbc",
+ "prost",
+ "rcgen",
+ "rustls",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "url",
+]
 
 [[package]]
 name = "igloo-ontology"
@@ -6162,9 +6177,11 @@ dependencies = [
  "hyper-util",
  "percent-encoding",
  "pin-project",
+ "rustls-native-certs",
  "socket2",
  "sync_wrapper",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tokio-util",
  "tower",

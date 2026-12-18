@@ -194,3 +194,17 @@ jobs:
         XDG_CONFIG_HOME: ${{ runner.temp }}/igloo-adbc-config
     - name: Compare Iceberg fixtures with DuckDB
       run: IGLOO_TEST_ICEBERG_DUCKDB_PYTHON="$(command -v python)" cargo test --locked --test iceberg_fixture -- --nocapture
+
+  jdbc-sidecar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+    - uses: actions/checkout@v7
+    - uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: '17'
+        cache: maven
+        cache-dependency-path: bridge/jdbc-sidecar/pom.xml
+    - name: Compile JDBC sidecar
+      run: mvn -B -f bridge/jdbc-sidecar/pom.xml package

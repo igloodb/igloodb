@@ -4,3 +4,20 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+
+[dependencies]
+datafusion.workspace = true
+igloo-adbc.workspace = true
+arrow-flight.workspace = true
+tonic = { workspace = true, features = ["tls-ring", "tls-native-roots"] }
+arrow.workspace = true
+futures.workspace = true
+async-trait.workspace = true
+url.workspace = true
+rustls.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["net", "sync"] }
+tokio-stream.workspace = true
+prost.workspace = true
+rcgen.workspace = true
