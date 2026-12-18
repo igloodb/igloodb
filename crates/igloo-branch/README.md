@@ -7,10 +7,12 @@ storage prefix; multiple writers require external coordination.
 
 The supported mutation path starts with owned, immutable Arrow batches. The
 caller must establish their source consistency before constructing a snapshot.
-The snapshot requires one explicitly named, non-null, unique UTF-8 key column.
+The snapshot requires one explicitly named, non-null, unique UTF-8 or Int64 key column.
 `commit_first_snapshot` atomically stores both the original and first changed
 view. Later inserts, deletes and updates require the current revision; stale
-writers fail. Data is written only to the overlay. Historical full snapshots
+writers fail. `delete_keys` takes type-tagged canonical keys (`s:` for UTF-8,
+`i:` for signed Int64); `canonical_keys` produces them from a batch. Data is
+written only to the overlay. Historical full snapshots
 count against the quota until branch deletion.
 
 An unchanged branch delegates reads to its base provider. Once materialized,

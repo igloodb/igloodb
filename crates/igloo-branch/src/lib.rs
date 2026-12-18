@@ -292,7 +292,7 @@ impl BranchManager {
         delete: Option<Vec<String>>,
         update: bool,
     ) -> Result<usize> {
-        use datafusion::arrow::array::{Array, BooleanArray, StringArray};
+        use datafusion::arrow::array::BooleanArray;
         let lock = self.table_lock(branch, table).await;
         let _guard = lock.lock().await;
         let branches = self.branches.lock().await;
@@ -327,45 +327,29 @@ impl BranchManager {
         }
         let schema = current.schema();
         let index = schema.index_of(key).map_err(|_| invalid())?;
-        let existing = current
-            .column(index)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .ok_or_else(invalid)?;
-        if existing.null_count() != 0 {
-            return Err(invalid());
-        }
+        let existing = canonical_keys(current, index)?;
         let mut affected: std::collections::HashSet<String> =
             delete.unwrap_or_default().into_iter().collect();
         if let Some(ref batch) = rows {
             if batch.schema() != schema {
                 return Err(invalid());
             }
-            let input = batch
-                .column(index)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .ok_or_else(invalid)?;
-            if input.null_count() != 0 {
-                return Err(invalid());
-            }
-            let input_keys: std::collections::HashSet<String> =
-                input.iter().flatten().map(str::to_owned).collect();
-            if input_keys.len() != input.len() || input_keys.contains("") {
+            let input = canonical_keys(batch, index)?;
+            let input_keys: std::collections::HashSet<String> = input.iter().cloned().collect();
+            if input_keys.len() != input.len() {
                 return Err(invalid());
             }
             if update {
                 affected = input_keys;
             }
         }
-        let current_keys: std::collections::HashSet<_> =
-            existing.iter().flatten().map(str::to_owned).collect();
+        let current_keys: std::collections::HashSet<_> = existing.iter().cloned().collect();
         if update && !affected.is_subset(&current_keys) {
             return Err(invalid());
         }
         let mask: BooleanArray = existing
             .iter()
-            .map(|value| Some(value.is_some_and(|v| !affected.contains(v))))
+            .map(|value| Some(!affected.contains(value)))
             .collect();
         let kept = datafusion::arrow::compute::filter_record_batch(current, &mask)?;
         let mut batches = vec![kept];
@@ -387,7 +371,6 @@ impl BranchManager {
 
     /// Computes net key insertions and deletions from materialized snapshots.
     pub async fn compute_branch_diff(&self, branch: &str) -> Result<BranchDiff> {
-        use datafusion::arrow::array::{Array, StringArray};
         let branches = self.branches.lock().await;
         let meta = branches.get(branch).ok_or_else(invalid)?;
         if meta.created_at_epoch_s.saturating_add(meta.ttl_seconds) <= now()? {
@@ -422,15 +405,13 @@ impl BranchManager {
                 return Err(invalid());
             }
             let index = before.schema().index_of(key).map_err(|_| invalid())?;
-            let extract = |batch: &datafusion::arrow::record_batch::RecordBatch| -> Result<std::collections::HashSet<String>> {
-                let array = batch.column(index).as_any().downcast_ref::<StringArray>().ok_or_else(invalid)?;
-                if array.null_count() != 0 { return Err(invalid()); }
-                let result: std::collections::HashSet<_> = array.iter().flatten().map(str::to_owned).collect();
-                if result.len() != array.len() { return Err(invalid()); }
-                Ok(result)
-            };
-            let left = extract(before)?;
-            let right = extract(after)?;
+            let before_keys = canonical_keys(before, index)?;
+            let after_keys = canonical_keys(after, index)?;
+            let left: std::collections::HashSet<_> = before_keys.iter().cloned().collect();
+            let right: std::collections::HashSet<_> = after_keys.iter().cloned().collect();
+            if left.len() != before_keys.len() || right.len() != after_keys.len() {
+                return Err(invalid());
+            }
             let sample_rows = changed_row_samples(before, after, index)?;
             diffs.push(TableDiff {
                 table,
@@ -487,13 +468,49 @@ impl BranchManager {
     }
 }
 
+/// Canonical type-tagged keys; callers of `delete_keys` must use these encodings.
+pub fn canonical_keys(
+    batch: &datafusion::arrow::record_batch::RecordBatch,
+    index: usize,
+) -> Result<Vec<String>> {
+    use datafusion::arrow::{
+        array::{Array, Int64Array, StringArray},
+        datatypes::DataType,
+    };
+    let column = batch.column(index);
+    if column.null_count() != 0 {
+        return Err(invalid());
+    }
+    match column.data_type() {
+        DataType::Utf8 => column
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(invalid)?
+            .iter()
+            .map(|v| {
+                v.filter(|s| !s.is_empty())
+                    .map(|s| format!("s:{s}"))
+                    .ok_or_else(invalid)
+            })
+            .collect(),
+        DataType::Int64 => column
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or_else(invalid)?
+            .iter()
+            .map(|v| v.map(|i| format!("i:{i}")).ok_or_else(invalid))
+            .collect(),
+        _ => Err(invalid()),
+    }
+}
+
 fn changed_row_samples(
     before: &datafusion::arrow::record_batch::RecordBatch,
     after: &datafusion::arrow::record_batch::RecordBatch,
     key_index: usize,
 ) -> Result<Vec<serde_json::Value>> {
     use datafusion::arrow::{
-        array::{Array, StringArray, UInt32Array},
+        array::{Array, UInt32Array},
         compute::take,
         datatypes::DataType,
         row::{RowConverter, SortField},
@@ -508,30 +525,21 @@ fn changed_row_samples(
     )?;
     let old_rows = converter.convert_columns(before.columns())?;
     let new_rows = converter.convert_columns(after.columns())?;
-    let old_keys = before
-        .column(key_index)
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .ok_or_else(invalid)?;
-    let new_keys = after
-        .column(key_index)
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .ok_or_else(invalid)?;
+    let old_keys = canonical_keys(before, key_index)?;
+    let new_keys = canonical_keys(after, key_index)?;
     let old: HashMap<_, _> = old_keys
         .iter()
         .enumerate()
-        .filter_map(|(i, key)| key.map(|k| (k, i)))
+        .map(|(i, key)| (key, i))
         .collect();
     let selected: Vec<u32> = new_keys
         .iter()
         .enumerate()
         .filter_map(|(i, key)| {
-            let changed = key.is_some_and(|k| {
-                old.get(k)
-                    .is_none_or(|j| old_rows.row(*j) != new_rows.row(i))
-            });
-            if changed {
+            if old
+                .get(key)
+                .is_none_or(|j| old_rows.row(*j) != new_rows.row(i))
+            {
                 u32::try_from(i).ok()
             } else {
                 None
@@ -598,10 +606,12 @@ impl TrustedMemorySnapshot {
         batches: Vec<datafusion::arrow::record_batch::RecordBatch>,
         key_column: String,
     ) -> Result<Self> {
-        use datafusion::arrow::array::{Array, StringArray};
         use datafusion::arrow::datatypes::DataType;
         let index = schema.index_of(&key_column).map_err(|_| invalid())?;
-        if schema.field(index).data_type() != &DataType::Utf8 {
+        if !matches!(
+            schema.field(index).data_type(),
+            DataType::Utf8 | DataType::Int64
+        ) {
             return Err(invalid());
         }
         let mut keys = std::collections::HashSet::new();
@@ -609,16 +619,8 @@ impl TrustedMemorySnapshot {
             if batch.schema() != schema {
                 return Err(invalid());
             }
-            let column = batch
-                .column(index)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .ok_or_else(invalid)?;
-            if column.null_count() != 0 {
-                return Err(invalid());
-            }
-            for key in column.iter().flatten() {
-                if key.is_empty() || !keys.insert(key.to_owned()) {
+            for key in canonical_keys(batch, index)? {
+                if !keys.insert(key) {
                     return Err(invalid());
                 }
             }
@@ -698,11 +700,11 @@ mod tests {
             .await
             .unwrap();
         let r = manager
-            .delete_keys("b", "t", r, vec!["b".into()])
+            .delete_keys("b", "t", r, vec!["s:b".into()])
             .await
             .unwrap();
         assert!(manager
-            .delete_keys("b", "t", r - 1, vec!["a".into()])
+            .delete_keys("b", "t", r - 1, vec!["s:a".into()])
             .await
             .is_err());
         let (current_revision, snapshot) = manager.snapshot_view("b", "t").await.unwrap();
@@ -899,6 +901,28 @@ mod tests {
     }
 
     #[test]
+    fn int64_keys_are_type_tagged_and_unique() {
+        use datafusion::arrow::array::Int64Array;
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from(vec![i64::MIN, 1]))],
+        )
+        .unwrap();
+        assert_eq!(
+            canonical_keys(&batch, 0).unwrap(),
+            vec![format!("i:{}", i64::MIN), "i:1".to_owned()]
+        );
+        assert!(TrustedMemorySnapshot::try_new(schema, vec![batch], "id".into()).is_ok());
+        let strings = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)])),
+            vec![Arc::new(StringArray::from(vec!["1"]))],
+        )
+        .unwrap();
+        assert_eq!(canonical_keys(&strings, 0).unwrap(), vec!["s:1"]);
+    }
+
+    #[test]
     fn diff_samples_preserve_integer_precision_and_nulls() {
         use datafusion::arrow::array::UInt64Array;
         let schema = Arc::new(Schema::new(vec![
@@ -967,7 +991,10 @@ impl FederatedOverlayTableProvider {
         use datafusion::arrow::datatypes::DataType;
         let schema = base.schema();
         let index = schema.index_of(&key_column).map_err(|_| invalid())?;
-        if schema.field(index).data_type() != &DataType::Utf8 {
+        if !matches!(
+            schema.field(index).data_type(),
+            DataType::Utf8 | DataType::Int64
+        ) {
             return Err(invalid());
         }
         Ok(Self {
