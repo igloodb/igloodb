@@ -595,6 +595,7 @@ fn changed_row_samples(
 
 /// Owned immutable rows with an explicitly validated non-null UTF-8 key.
 /// This capability cannot be obtained from an arbitrary external provider.
+#[derive(Clone)]
 pub struct TrustedMemorySnapshot {
     schema: datafusion::arrow::datatypes::SchemaRef,
     batches: Vec<datafusion::arrow::record_batch::RecordBatch>,
@@ -832,6 +833,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn initialization_requires_bound_memory_snapshot() {
+        use datafusion::datasource::MemTable;
+        use igloo_storage::overlay::ObjectStoreOverlayStore;
+        use object_store::{memory::InMemory, path::Path};
+        let manager = BranchManager::new(Arc::new(ObjectStoreOverlayStore::new(
+            Arc::new(InMemory::new()),
+            Path::from("test"),
+        )));
+        manager
+            .create(BranchMeta {
+                name: "one".into(),
+                parent: "main".into(),
+                created_at_epoch_s: now().unwrap(),
+                ttl_seconds: 3600,
+                max_bytes: 1_000_000,
+                mode: BranchMode::FederatedOverlay,
+            })
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
+        let batch =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(StringArray::from(vec!["a"]))])
+                .unwrap();
+        let snapshot =
+            TrustedMemorySnapshot::try_new(schema.clone(), vec![batch.clone()], "id".into())
+                .unwrap();
+        let base = Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap());
+        let untrusted = FederatedOverlayTableProvider::try_new(
+            base,
+            manager.clone(),
+            "one".into(),
+            "t".into(),
+            "id".into(),
+        )
+        .unwrap();
+        assert!(untrusted.initialize(&snapshot).await.is_err());
+        let trusted = FederatedOverlayTableProvider::from_trusted_snapshot(
+            snapshot.clone(),
+            manager,
+            "one".into(),
+            "t".into(),
+        )
+        .unwrap();
+        trusted.initialize(&snapshot).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn overlay_reads_are_isolated_from_base_and_other_branch() {
         use datafusion::{datasource::MemTable, prelude::SessionContext};
         use igloo_storage::overlay::ObjectStoreOverlayStore;
@@ -979,6 +1027,7 @@ pub struct FederatedOverlayTableProvider {
     manager: Arc<BranchManager>,
     branch: String,
     table: String,
+    trusted: Option<TrustedMemorySnapshot>,
 }
 impl FederatedOverlayTableProvider {
     pub fn try_new(
@@ -1002,7 +1051,36 @@ impl FederatedOverlayTableProvider {
             manager,
             branch,
             table,
+            trusted: None,
         })
+    }
+    /// Builds a provider whose immutable base is exactly the validated snapshot.
+    pub fn from_trusted_snapshot(
+        snapshot: TrustedMemorySnapshot,
+        manager: Arc<BranchManager>,
+        branch: String,
+        table: String,
+    ) -> Result<Self> {
+        let base = Arc::new(datafusion::datasource::MemTable::try_new(
+            snapshot.schema.clone(),
+            vec![snapshot.batches.clone()],
+        )?);
+        Ok(Self {
+            base,
+            manager,
+            branch,
+            table,
+            trusted: Some(snapshot),
+        })
+    }
+    /// Initializes a branch only when its immutable base is bound to a trusted snapshot.
+    pub async fn initialize(&self, after: &TrustedMemorySnapshot) -> Result<()> {
+        let before = self.trusted.as_ref().ok_or_else(|| {
+            DataFusionError::NotImplemented("base snapshot consistency is not established".into())
+        })?;
+        self.manager
+            .commit_first_snapshot(&self.branch, &self.table, before, after)
+            .await
     }
 }
 impl std::fmt::Debug for FederatedOverlayTableProvider {
