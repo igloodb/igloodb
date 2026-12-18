@@ -117,9 +117,62 @@ pub async fn get_tables(
         .map_err(|_| DataFusionError::Execution("Flight SQL table discovery failed".into()))
 }
 
-/// Fetch endpoint tickets in parallel from the configured server.
-/// Explicit endpoint locations are rejected until their trust and authentication
-/// semantics can be validated rather than silently reading the wrong server.
+fn endpoint_settings(
+    settings: &FlightSqlSourceSettings,
+    locations: &[arrow_flight::Location],
+) -> Result<FlightSqlSourceSettings> {
+    if locations.is_empty()
+        || locations
+            .iter()
+            .any(|location| location.uri == "arrow-flight-reuse-connection://?")
+    {
+        return Ok(settings.clone());
+    }
+    let source = url::Url::parse(&settings.endpoint)
+        .map_err(|_| DataFusionError::Execution("Invalid Flight SQL source endpoint".into()))?;
+    for location in locations {
+        let normalized = if let Some(rest) = location.uri.strip_prefix("grpc+tcp://") {
+            format!("http://{rest}")
+        } else if let Some(rest) = location.uri.strip_prefix("grpc+tls://") {
+            format!("https://{rest}")
+        } else {
+            location.uri.clone()
+        };
+        let target = match url::Url::parse(&normalized) {
+            Ok(value) if matches!(value.scheme(), "http" | "https") => value,
+            _ => continue,
+        };
+        if !target.username().is_empty()
+            || target.password().is_some()
+            || target.query().is_some()
+            || target.fragment().is_some()
+            || !(target.path().is_empty() || target.path() == "/")
+        {
+            continue;
+        }
+        if source.scheme() == "https" && target.scheme() != "https" {
+            continue;
+        }
+        let same_origin = source.scheme() == target.scheme()
+            && source.host_str() == target.host_str()
+            && source.port_or_known_default() == target.port_or_known_default();
+        let has_identity = settings
+            .tls
+            .as_ref()
+            .is_some_and(|tls| tls.client_key_pem.is_some());
+        if !same_origin && (settings.bearer_token.is_some() || has_identity) {
+            continue;
+        }
+        let mut selected = settings.clone();
+        selected.endpoint = target.to_string();
+        return Ok(selected);
+    }
+    Err(DataFusionError::Execution(
+        "No safe Flight SQL endpoint location".into(),
+    ))
+}
+
+/// Fetch metadata endpoint tickets in parallel.
 pub async fn collect_local_endpoints(
     settings: &FlightSqlSourceSettings,
     info: arrow_flight::FlightInfo,
@@ -127,17 +180,12 @@ pub async fn collect_local_endpoints(
     use futures::{future::try_join_all, TryStreamExt};
     let mut tasks = Vec::with_capacity(info.endpoint.len());
     for endpoint in info.endpoint {
-        if !endpoint.location.is_empty() {
-            return Err(DataFusionError::NotImplemented(
-                "Flight SQL endpoint locations are not supported".into(),
-            ));
-        }
+        let selected = endpoint_settings(settings, &endpoint.location)?;
         let ticket = endpoint.ticket.ok_or_else(|| {
             DataFusionError::Execution("Flight SQL endpoint has no ticket".into())
         })?;
-        let settings = settings.clone();
         tasks.push(async move {
-            let mut client = connect(&settings).await?;
+            let mut client = connect(&selected).await?;
             let stream = client.do_get(ticket).await.map_err(|_| {
                 DataFusionError::Execution("Flight SQL stream request failed".into())
             })?;
@@ -264,6 +312,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn endpoint_locations_do_not_forward_secrets_to_other_origins() {
+        let mut settings = FlightSqlSourceSettings {
+            name: "source".into(),
+            endpoint: "https://source.example:443".into(),
+            bearer_token: Some("secret".into()),
+            tls: None,
+            dialect: SqlDialect::Ansi,
+        };
+        let location = |uri: &str| arrow_flight::Location { uri: uri.into() };
+        assert!(endpoint_settings(&settings, &[location("grpc+tls://other.example:443")]).is_err());
+        assert!(
+            endpoint_settings(&settings, &[location("grpc+tcp://source.example:443")]).is_err()
+        );
+        assert!(endpoint_settings(&settings, &[location("grpc+tls://source.example:443")]).is_ok());
+        settings.bearer_token = None;
+        assert!(endpoint_settings(&settings, &[location("grpc+tls://other.example:443")]).is_ok());
+    }
+
+    #[test]
     fn identifier_quoting_escapes_delimiters_and_rejects_nul() {
         assert_eq!(
             quote_identifier(SqlDialect::Ansi, "a\"b").unwrap(),
@@ -357,16 +424,12 @@ impl datafusion::catalog::TableProvider for FlightSqlTableProvider {
         let schema = std::sync::Arc::new(self.schema.project(&indices)?);
         let mut partitions: Vec<std::sync::Arc<dyn PartitionStream>> = Vec::new();
         for endpoint in info.endpoint {
-            if !endpoint.location.is_empty() {
-                return Err(DataFusionError::NotImplemented(
-                    "Flight SQL endpoint locations are not supported".into(),
-                ));
-            }
+            let selected = endpoint_settings(&self.settings, &endpoint.location)?;
             let ticket = endpoint.ticket.ok_or_else(|| {
                 DataFusionError::Execution("Flight SQL endpoint has no ticket".into())
             })?;
             partitions.push(std::sync::Arc::new(FlightPartition {
-                settings: self.settings.clone(),
+                settings: selected,
                 ticket,
                 schema: schema.clone(),
                 indices: indices.clone(),
