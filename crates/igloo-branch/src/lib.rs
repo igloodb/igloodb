@@ -210,6 +210,46 @@ impl BranchManager {
         Ok(expected_revision + 1)
     }
 
+    /// Reads the current materialized branch state and its optimistic revision.
+    pub async fn snapshot_view(
+        &self,
+        branch: &str,
+        table: &str,
+    ) -> Result<(usize, TrustedMemorySnapshot)> {
+        let branches = self.branches.lock().await;
+        let meta = branches.get(branch).ok_or_else(invalid)?;
+        if meta.created_at_epoch_s.saturating_add(meta.ttl_seconds) <= now()?
+            || !matches!(meta.mode, BranchMode::FederatedOverlay)
+        {
+            return Err(invalid());
+        }
+        let keys = self.table_keys.lock().await;
+        let key = keys
+            .get(&(branch.to_owned(), table.to_owned()))
+            .ok_or_else(invalid)?;
+        let changes = self.store.load_ordered(branch, table).await?;
+        if !matches!(
+            changes.first(),
+            Some(igloo_storage::overlay::OrderedMutation::Initialize { .. })
+        ) || changes.iter().skip(1).any(|change| {
+            !matches!(
+                change,
+                igloo_storage::overlay::OrderedMutation::Replace { .. }
+            )
+        }) {
+            return Err(invalid());
+        }
+        let after = match changes.last() {
+            Some(igloo_storage::overlay::OrderedMutation::Initialize { after, .. })
+            | Some(igloo_storage::overlay::OrderedMutation::Replace { after }) => after,
+            _ => return Err(invalid()),
+        };
+        Ok((
+            changes.len(),
+            TrustedMemorySnapshot::try_new(after.schema(), vec![after.clone()], key.clone())?,
+        ))
+    }
+
     /// Insert rows into an already materialized branch table.
     pub async fn insert_batches(
         &self,
@@ -665,6 +705,9 @@ mod tests {
             .delete_keys("b", "t", r - 1, vec!["a".into()])
             .await
             .is_err());
+        let (current_revision, snapshot) = manager.snapshot_view("b", "t").await.unwrap();
+        assert_eq!(current_revision, r);
+        assert_eq!(snapshot.batches()[0].num_rows(), 1);
         let changes = manager.store.load_ordered("b", "t").await.unwrap();
         let Some(igloo_storage::overlay::OrderedMutation::Replace { after }) = changes.last()
         else {
