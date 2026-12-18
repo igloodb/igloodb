@@ -61,12 +61,16 @@ fn invalid() -> DataFusionError {
 
 impl BranchManager {
     pub fn new(store: Arc<dyn OverlayStore>) -> Arc<Self> {
-        Arc::new(Self {
+        let manager = Arc::new(Self {
             store,
             branches: Mutex::new(HashMap::new()),
             table_locks: Mutex::new(HashMap::new()),
             table_keys: Mutex::new(HashMap::new()),
-        })
+        });
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let _ = manager.start_gc(Duration::from_secs(60));
+        }
+        manager
     }
     /// Serializes all table mutations made through this manager.
     pub async fn table_lock(&self, branch: &str, table: &str) -> Arc<Mutex<()>> {
@@ -91,11 +95,16 @@ impl BranchManager {
             }
         }))
     }
-    pub async fn create(&self, meta: BranchMeta) -> Result<()> {
+    pub async fn create(&self, mut meta: BranchMeta) -> Result<()> {
+        if meta.ttl_seconds == 0 {
+            meta.ttl_seconds = 24 * 60 * 60;
+        }
         if meta.name.is_empty()
             || meta.name == "main"
+            || meta.name == "."
+            || meta.name == ".."
+            || meta.parent != "main"
             || meta.name.contains(['/', '\\'])
-            || meta.ttl_seconds == 0
             || meta.max_bytes == 0
             || meta
                 .created_at_epoch_s
@@ -382,12 +391,13 @@ impl BranchManager {
             };
             let left = extract(before)?;
             let right = extract(after)?;
+            let sample_rows = changed_row_samples(before, after, index)?;
             diffs.push(TableDiff {
                 table,
                 inserted_rows: right.difference(&left).count() as u64,
                 deleted_rows: left.difference(&right).count() as u64,
                 schema_changes: vec![],
-                sample_rows: vec![],
+                sample_rows,
             });
         }
         Ok(BranchDiff {
@@ -435,6 +445,104 @@ impl BranchManager {
         branches.remove(name);
         Ok(())
     }
+}
+
+fn changed_row_samples(
+    before: &datafusion::arrow::record_batch::RecordBatch,
+    after: &datafusion::arrow::record_batch::RecordBatch,
+    key_index: usize,
+) -> Result<Vec<serde_json::Value>> {
+    use datafusion::arrow::{
+        array::{Array, StringArray, UInt32Array},
+        compute::take,
+        datatypes::DataType,
+        row::{RowConverter, SortField},
+    };
+    let schema = before.schema();
+    let converter = RowConverter::new(
+        schema
+            .fields()
+            .iter()
+            .map(|f| SortField::new(f.data_type().clone()))
+            .collect(),
+    )?;
+    let old_rows = converter.convert_columns(before.columns())?;
+    let new_rows = converter.convert_columns(after.columns())?;
+    let old_keys = before
+        .column(key_index)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .ok_or_else(invalid)?;
+    let new_keys = after
+        .column(key_index)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .ok_or_else(invalid)?;
+    let old: HashMap<_, _> = old_keys
+        .iter()
+        .enumerate()
+        .filter_map(|(i, key)| key.map(|k| (k, i)))
+        .collect();
+    let selected: Vec<u32> = new_keys
+        .iter()
+        .enumerate()
+        .filter_map(|(i, key)| {
+            let changed = key.is_some_and(|k| {
+                old.get(k)
+                    .is_none_or(|j| old_rows.row(*j) != new_rows.row(i))
+            });
+            if changed {
+                u32::try_from(i).ok()
+            } else {
+                None
+            }
+        })
+        .take(20)
+        .collect();
+    if selected.is_empty() {
+        return Ok(vec![]);
+    }
+    let indices = UInt32Array::from(selected);
+    let columns = after
+        .columns()
+        .iter()
+        .map(|a| take(a.as_ref(), &indices, None))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let sample = datafusion::arrow::record_batch::RecordBatch::try_new(schema.clone(), columns)?;
+    let mut writer = datafusion::arrow::json::WriterBuilder::new()
+        .with_explicit_nulls(true)
+        .build::<_, datafusion::arrow::json::writer::LineDelimited>(Vec::new());
+    writer.write(&sample)?;
+    writer.finish()?;
+    let bytes = writer.into_inner();
+    let mut result: Vec<serde_json::Value> = bytes
+        .split(|b| *b == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_slice(line).map_err(|_| invalid()))
+        .collect::<Result<_>>()?;
+    for (column, field) in sample.columns().iter().zip(schema.fields()) {
+        if matches!(
+            field.data_type(),
+            DataType::Int64
+                | DataType::UInt64
+                | DataType::Decimal128(_, _)
+                | DataType::Decimal256(_, _)
+        ) {
+            for (row, object) in result.iter_mut().enumerate() {
+                if !column.is_null(row) {
+                    let value = datafusion::arrow::util::display::array_value_to_string(
+                        column.as_ref(),
+                        row,
+                    )?;
+                    object
+                        .as_object_mut()
+                        .ok_or_else(invalid)?
+                        .insert(field.name().clone(), serde_json::Value::String(value));
+                }
+            }
+        }
+    }
+    Ok(result)
 }
 
 /// Owned immutable rows with an explicitly validated non-null UTF-8 key.
@@ -581,6 +689,10 @@ mod tests {
                 .value(0),
             "old"
         );
+        let diff = manager.compute_branch_diff("b").await.unwrap();
+        assert_eq!(diff.tables[0].inserted_rows, 0);
+        assert_eq!(diff.tables[0].deleted_rows, 0);
+        assert_eq!(diff.tables[0].sample_rows[0]["value"], "updated");
     }
 
     #[tokio::test]
@@ -744,6 +856,30 @@ mod tests {
     }
 
     #[test]
+    fn diff_samples_preserve_integer_precision_and_nulls() {
+        use datafusion::arrow::array::UInt64Array;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("n", DataType::UInt64, false),
+            Field::new("optional", DataType::Utf8, true),
+        ]));
+        let before = RecordBatch::new_empty(schema.clone());
+        let after = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["key"])),
+                Arc::new(UInt64Array::from(vec![u64::MAX])),
+                Arc::new(StringArray::from(vec![None::<&str>])),
+            ],
+        )
+        .unwrap();
+        let samples = changed_row_samples(&before, &after, 0).unwrap();
+        assert_eq!(samples[0]["n"], u64::MAX.to_string());
+        assert!(samples[0]["optional"].is_null());
+        assert!(samples[0].as_object().unwrap().contains_key("optional"));
+    }
+
+    #[test]
     fn trusted_snapshot_rejects_duplicate_and_null_keys() {
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, true)]));
         let batch = |values| {
@@ -820,7 +956,16 @@ impl datafusion::datasource::TableProvider for FederatedOverlayTableProvider {
         filters: &[datafusion::logical_expr::Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
-        self.manager.get(&self.branch).await?;
+        let branches = self.manager.branches.lock().await;
+        let meta = branches.get(&self.branch).ok_or_else(invalid)?;
+        if meta.created_at_epoch_s.saturating_add(meta.ttl_seconds) <= now()? {
+            return Err(invalid());
+        }
+        if !matches!(meta.mode, BranchMode::FederatedOverlay) {
+            return Err(DataFusionError::NotImplemented(
+                "Iceberg branch references require a branch-aware base provider".into(),
+            ));
+        }
         let changes = self
             .manager
             .store
