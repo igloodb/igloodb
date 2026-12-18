@@ -119,7 +119,7 @@ impl From<datafusion::error::DataFusionError> for AgentError {
 pub struct QueryRequest {
     /// One SELECT, WITH ... SELECT, or VALUES statement. No writes or file exports.
     pub sql: String,
-    /// Access a demo branch; only literal INSERT and primary-key DELETE are supported.
+    /// Access a demo branch; only literal INSERT and primary-key UPDATE/DELETE are supported.
     pub branch: Option<String>,
     /// Maximum returned rows, from 1 to 1000. Defaults to 100.
     pub max_rows: Option<usize>,
@@ -330,7 +330,7 @@ impl AgentSession {
             ));
         }
         Ok(
-            json!({"ok":true,"name":name,"scope":"demo snapshot; literal INSERT and primary-key DELETE are available"}),
+            json!({"ok":true,"name":name,"scope":"demo snapshot; literal INSERT and primary-key UPDATE/DELETE are available"}),
         )
     }
 
@@ -483,6 +483,22 @@ impl AgentSession {
         tokio::time::timeout(Duration::from_millis(timeout_ms), async {
             let _permit = self.gate.acquire().await.map_err(|_| AgentError::new("unavailable", "Query service is unavailable.", "Try again later."))?;
             if let Some(branch) = &request.branch {
+                if let Some((id, event)) = demo_update_event(&request.sql) {
+                    if explain { return bounded(json!({"ok":true,"plan":"isolated demo branch key update","executed":false,"demo":true})); }
+                    let manager = self.branch_manager()?;
+                    let (revision, snapshot) = manager.snapshot_view(branch, "sample_events").await.map_err(|_| AgentError::new("branch_error", "Branch snapshot unavailable.", "Check branch name and expiry."))?;
+                    let mut account = None;
+                    for batch in snapshot.batches() {
+                        let ids = batch.column(0).as_any().downcast_ref::<Int64Array>().ok_or_else(|| AgentError::new("branch_error", "Invalid demo snapshot.", "Try again."))?;
+                        let accounts = batch.column(2).as_any().downcast_ref::<Int64Array>().ok_or_else(|| AgentError::new("branch_error", "Invalid demo snapshot.", "Try again."))?;
+                        for i in 0..batch.num_rows() { if ids.value(i) == id { account = Some(accounts.value(i)); break; } }
+                    }
+                    if let Some(account) = account {
+                        let batch = RecordBatch::try_new(snapshot.schema().clone(), vec![Arc::new(Int64Array::from(vec![id])), Arc::new(StringArray::from(vec![event])), Arc::new(Int64Array::from(vec![account]))]).map_err(crate::errors::IglooError::from)?;
+                        manager.update_rows(branch, "sample_events", revision, batch).await.map_err(|_| AgentError::new("branch_error", "Branch update failed.", "Check key and retry."))?;
+                    }
+                    return bounded(json!({"ok":true,"branch":branch,"executed":true,"operation":"update","affected_rows":usize::from(account.is_some())}));
+                }
                 if let Some((ids, events, accounts)) = demo_insert_values(&request.sql) {
                     if explain { return bounded(json!({"ok":true,"plan":"isolated demo branch literal insertion","executed":false,"demo":true})); }
                     let manager = self.branch_manager()?;
@@ -903,6 +919,38 @@ impl AgentSession {
     }
 }
 
+/// Update only the event literal of a demo row selected by its integer key.
+fn demo_update_event(sql: &str) -> Option<(i64, Option<String>)> {
+    use datafusion::sql::sqlparser::ast::{Expr, Value as SqlValue};
+    if sql.is_empty() || sql.len() > MAX_SQL_BYTES {
+        return None;
+    }
+    let statements = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
+    let [Statement::Update(update)] = statements.as_slice() else {
+        return None;
+    };
+    let [assignment] = update.assignments.as_slice() else {
+        return None;
+    };
+    let selection = update.selection.as_ref()?;
+    if assignment.target.to_string() != "event"
+        || statements[0].to_string()
+            != format!("UPDATE sample_events SET {assignment} WHERE {selection}")
+    {
+        return None;
+    }
+    let Expr::Value(value) = &assignment.value else {
+        return None;
+    };
+    let event = match &value.value {
+        SqlValue::SingleQuotedString(s) => Some(s.clone()),
+        SqlValue::Null => None,
+        _ => return None,
+    };
+    let id = demo_delete_key(&format!("DELETE FROM sample_events WHERE {selection}")).ok()??;
+    Some((id, event))
+}
+
 /// Accept only literal VALUES for the fixed demo schema; no SQL expression is evaluated.
 fn demo_insert_values(sql: &str) -> Option<(Vec<i64>, Vec<Option<String>>, Vec<i64>)> {
     use datafusion::sql::sqlparser::ast::{Expr, SetExpr, Value as SqlValue};
@@ -1212,7 +1260,7 @@ mod tests {
         assert!(created["scope"]
             .as_str()
             .unwrap()
-            .contains("primary-key DELETE"));
+            .contains("primary-key UPDATE/DELETE"));
         assert_eq!(
             session.branch_list().await.unwrap()["branches"][0]["name"],
             "trial"
@@ -1344,6 +1392,73 @@ mod tests {
             session
                 .query(
                     req("INSERT INTO sample_events VALUES (6, 'bad', 7)", None),
+                    false
+                )
+                .await
+                .unwrap_err()
+                .code,
+            "read_only_violation"
+        );
+    }
+
+    #[tokio::test]
+    async fn demo_branch_update_is_isolated() {
+        let session = AgentSession::demo().unwrap();
+        session
+            .branch_create("one".into(), None, None, None)
+            .await
+            .unwrap();
+        session
+            .branch_create("two".into(), None, None, None)
+            .await
+            .unwrap();
+        let req = |sql: &str, branch: Option<&str>| QueryRequest {
+            sql: sql.into(),
+            branch: branch.map(str::to_owned),
+            max_rows: None,
+            timeout_ms: None,
+        };
+        session
+            .query(
+                req(
+                    "UPDATE sample_events SET event = 'changed' WHERE id = 1",
+                    Some("one"),
+                ),
+                false,
+            )
+            .await
+            .unwrap();
+        for (branch, expected) in [
+            (Some("one"), "changed"),
+            (Some("two"), "signup"),
+            (None, "signup"),
+        ] {
+            assert_eq!(
+                session
+                    .query(
+                        req("SELECT event FROM sample_events WHERE id = 1", branch),
+                        false
+                    )
+                    .await
+                    .unwrap()["rows"][0]["event"],
+                expected
+            );
+        }
+        assert_eq!(
+            session
+                .query(
+                    req("UPDATE sample_events SET event = 'x' WHERE id = 1", None),
+                    false
+                )
+                .await
+                .unwrap_err()
+                .code,
+            "read_only_violation"
+        );
+        assert_eq!(
+            session
+                .query(
+                    req("UPDATE sample_events SET id = 7 WHERE id = 1", Some("one")),
                     false
                 )
                 .await
