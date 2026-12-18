@@ -50,7 +50,7 @@ class ProducerTest {
          var server = org.apache.arrow.flight.FlightServer.builder(allocator, Location.forGrpcInsecure("127.0.0.1", 0), producer).build().start();
          var client = org.apache.arrow.flight.FlightClient.builder(allocator, Location.forGrpcInsecure("127.0.0.1", server.getPort())).build();
          var sql = new org.apache.arrow.flight.sql.FlightSqlClient(client)) {
-      var tables = sql.getTables(null, "PUBLIC", "SAMPLE", null, true);
+      var tables = sql.getTables(null, "PUBLIC", "METRICS", null, true);
       try (var stream = client.getStream(tables.getEndpoints().get(0).getTicket())) {
         assertTrue(stream.next());
         assertEquals(1, stream.getRoot().getRowCount());
