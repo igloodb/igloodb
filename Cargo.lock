@@ -3104,6 +3104,7 @@ version = "0.1.0"
 dependencies = [
  "arrow",
  "arrow-flight",
+ "async-trait",
  "datafusion",
  "futures",
  "igloo-adbc",

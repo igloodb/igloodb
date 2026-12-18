@@ -12,3 +12,4 @@ arrow-flight.workspace = true
 tonic = { workspace = true, features = ["tls-ring", "tls-native-roots"] }
 arrow.workspace = true
 futures.workspace = true
+async-trait.workspace = true
