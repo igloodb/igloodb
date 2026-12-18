@@ -13,8 +13,56 @@ pub struct OverlayDelta {
     pub bytes_used: u64,
 }
 
+/// Ordered keyed branch changes; keys are canonical, stable encodings.
+#[derive(Debug, Clone)]
+pub enum OrderedMutation {
+    /// Original snapshot and its state after the first mutation, committed together.
+    Initialize {
+        before: RecordBatch,
+        after: RecordBatch,
+    },
+    Replace {
+        after: RecordBatch,
+    },
+    Upsert {
+        keys: Vec<String>,
+        rows: RecordBatch,
+    },
+    Delete {
+        keys: Vec<String>,
+    },
+}
+
 #[async_trait]
 pub trait OverlayStore: Send + Sync {
+    /// Append one atomic ordered mutation; unsupported stores must reject writes.
+    async fn append_ordered(
+        &self,
+        _branch_id: &str,
+        _table_key: &str,
+        _mutation: OrderedMutation,
+        _max_bytes: u64,
+    ) -> Result<()> {
+        Err(datafusion::error::DataFusionError::NotImplemented(
+            "ordered overlays are not supported".into(),
+        ))
+    }
+    /// Return operations in their committed order.
+    async fn load_ordered(
+        &self,
+        _branch_id: &str,
+        _table_key: &str,
+    ) -> Result<Vec<OrderedMutation>> {
+        Err(datafusion::error::DataFusionError::NotImplemented(
+            "ordered overlays are not supported".into(),
+        ))
+    }
+    /// Enumerate tables touched by ordered operations.
+    async fn touched_tables(&self, _branch_id: &str) -> Result<Vec<String>> {
+        Err(datafusion::error::DataFusionError::NotImplemented(
+            "ordered overlays are not supported".into(),
+        ))
+    }
     async fn append_delta(
         &self,
         branch_id: &str,
@@ -135,6 +183,263 @@ impl ObjectStoreOverlayStore {
 }
 #[async_trait]
 impl OverlayStore for ObjectStoreOverlayStore {
+    async fn append_ordered(
+        &self,
+        branch_id: &str,
+        table_key: &str,
+        mutation: OrderedMutation,
+        max_bytes: u64,
+    ) -> Result<()> {
+        let _guard = self.lock.lock().await;
+        let table = self.table_path(branch_id, table_key)?;
+        let prefix = table.join("ordered");
+        if let OrderedMutation::Initialize { before, after } = &mutation {
+            if before.schema() != after.schema() || before.num_rows() == 0 || after.num_rows() == 0
+            {
+                return Err(DataFusionError::Execution(
+                    "snapshot schema mismatch".into(),
+                ));
+            }
+            let existing: Vec<_> = self
+                .store
+                .list(Some(&prefix))
+                .try_collect()
+                .await
+                .map_err(fail)?;
+            if !existing.is_empty() {
+                return Err(fail("snapshot already initialized"));
+            }
+            let before_bytes = encode(std::slice::from_ref(before))?;
+            let after_bytes = encode(std::slice::from_ref(after))?;
+            let mut envelope = Vec::new();
+            envelope.extend_from_slice(b"IGL1");
+            envelope.extend_from_slice(&(before_bytes.len() as u64).to_be_bytes());
+            envelope.extend_from_slice(&before_bytes);
+            envelope.extend_from_slice(&after_bytes);
+            if self
+                .size(branch_id)
+                .await?
+                .checked_add(envelope.len() as u64)
+                .is_none_or(|n| n > max_bytes)
+            {
+                return Err(DataFusionError::Execution("branch quota exceeded".into()));
+            }
+            self.store
+                .put(
+                    &prefix.join("00000000000000000001_init.bin"),
+                    Bytes::from(envelope).into(),
+                )
+                .await
+                .map_err(fail)?;
+            return Ok(());
+        }
+        if let OrderedMutation::Replace { after } = &mutation {
+            let existing: Vec<_> = self
+                .store
+                .list(Some(&prefix))
+                .try_collect()
+                .await
+                .map_err(fail)?;
+            if !existing.iter().any(|f| {
+                f.location
+                    .filename()
+                    .is_some_and(|n| n.ends_with("_init.bin"))
+            }) || after.num_rows() == 0
+            {
+                return Err(fail("snapshot is not initialized or is empty"));
+            }
+            let data = encode(std::slice::from_ref(after))?;
+            if self
+                .size(branch_id)
+                .await?
+                .checked_add(data.len() as u64)
+                .is_none_or(|n| n > max_bytes)
+            {
+                return Err(DataFusionError::Execution("branch quota exceeded".into()));
+            }
+            let next = existing
+                .iter()
+                .filter_map(|f| {
+                    f.location
+                        .filename()?
+                        .split('_')
+                        .next()?
+                        .parse::<u64>()
+                        .ok()
+                })
+                .max()
+                .unwrap_or(0)
+                .checked_add(1)
+                .ok_or_else(|| fail("sequence overflow"))?;
+            self.store
+                .put(
+                    &prefix.join(format!("{next:020}_replace.parquet")),
+                    data.into(),
+                )
+                .await
+                .map_err(fail)?;
+            return Ok(());
+        }
+        let (kind, keys, rows) = match mutation {
+            OrderedMutation::Replace { .. } => unreachable!(),
+            OrderedMutation::Initialize { .. } => unreachable!(),
+            OrderedMutation::Upsert { keys, rows } => ("upsert", keys, Some(rows)),
+            OrderedMutation::Delete { keys } => ("delete", keys, None),
+        };
+        if keys.is_empty()
+            || keys.iter().any(String::is_empty)
+            || rows.as_ref().is_some_and(|b| b.num_rows() != keys.len())
+        {
+            return Err(DataFusionError::Execution("invalid keyed mutation".into()));
+        }
+        let mut fields = vec![Field::new("__igloo_key", DataType::Utf8, false)];
+        let mut arrays: Vec<Arc<dyn Array>> = vec![Arc::new(StringArray::from(keys))];
+        if let Some(rows) = rows {
+            fields.extend(rows.schema().fields().iter().map(|f| f.as_ref().clone()));
+            arrays.extend(rows.columns().iter().cloned());
+        }
+        let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).map_err(fail)?;
+        let data = encode(&[batch])?;
+        if self
+            .size(branch_id)
+            .await?
+            .checked_add(data.len() as u64)
+            .is_none_or(|n| n > max_bytes)
+        {
+            return Err(DataFusionError::Execution("branch quota exceeded".into()));
+        }
+        let files: Vec<_> = self
+            .store
+            .list(Some(&prefix))
+            .try_collect()
+            .await
+            .map_err(fail)?;
+        let next = files
+            .iter()
+            .filter_map(|f| {
+                f.location
+                    .filename()?
+                    .split('_')
+                    .next()?
+                    .parse::<u64>()
+                    .ok()
+            })
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| fail("sequence overflow"))?;
+        let path = prefix.join(format!("{next:020}_{kind}.parquet"));
+        self.store.put(&path, data.into()).await.map_err(fail)?;
+        Ok(())
+    }
+    async fn load_ordered(&self, branch_id: &str, table_key: &str) -> Result<Vec<OrderedMutation>> {
+        let _guard = self.lock.lock().await;
+        let prefix = self.table_path(branch_id, table_key)?.join("ordered");
+        let mut files: Vec<_> = self
+            .store
+            .list(Some(&prefix))
+            .try_collect()
+            .await
+            .map_err(fail)?;
+        files.sort_by(|a, b| a.location.cmp(&b.location));
+        let mut out = Vec::new();
+        for file in files {
+            let name = file
+                .location
+                .filename()
+                .ok_or_else(|| fail("invalid operation"))?;
+            let data = self
+                .store
+                .get(&file.location)
+                .await
+                .map_err(fail)?
+                .bytes()
+                .await
+                .map_err(fail)?;
+            if name.ends_with("_replace.parquet") {
+                let after = decode(data)?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| fail("empty snapshot"))?;
+                out.push(OrderedMutation::Replace { after });
+                continue;
+            }
+            if name.ends_with("_init.bin") {
+                if data.len() < 12 || &data[..4] != b"IGL1" {
+                    return Err(fail("invalid snapshot envelope"));
+                }
+                let size = u64::from_be_bytes(data[4..12].try_into().map_err(fail)?) as usize;
+                let end = 12usize
+                    .checked_add(size)
+                    .filter(|n| *n <= data.len())
+                    .ok_or_else(|| fail("invalid envelope length"))?;
+                let before = decode(data.slice(12..end))?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| fail("empty snapshot"))?;
+                let after = decode(data.slice(end..))?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| fail("empty snapshot"))?;
+                out.push(OrderedMutation::Initialize { before, after });
+                continue;
+            }
+            for batch in decode(data)? {
+                let keys = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or_else(|| fail("invalid key"))?;
+                if keys.null_count() != 0 {
+                    return Err(fail("null key"));
+                }
+                let keys = keys
+                    .iter()
+                    .map(|k| k.unwrap_or_default().to_owned())
+                    .collect();
+                if name.ends_with("_delete.parquet") {
+                    out.push(OrderedMutation::Delete { keys });
+                } else if name.ends_with("_upsert.parquet") {
+                    let fields: Vec<_> = batch
+                        .schema()
+                        .fields()
+                        .iter()
+                        .skip(1)
+                        .map(|f| f.as_ref().clone())
+                        .collect();
+                    let rows = RecordBatch::try_new(
+                        Arc::new(Schema::new(fields)),
+                        batch.columns()[1..].to_vec(),
+                    )
+                    .map_err(fail)?;
+                    out.push(OrderedMutation::Upsert { keys, rows });
+                } else {
+                    return Err(fail("invalid operation"));
+                }
+            }
+        }
+        Ok(out)
+    }
+    async fn touched_tables(&self, branch_id: &str) -> Result<Vec<String>> {
+        let _guard = self.lock.lock().await;
+        let prefix = self.branch_path(branch_id)?;
+        let files: Vec<_> = self
+            .store
+            .list(Some(&prefix))
+            .try_collect()
+            .await
+            .map_err(fail)?;
+        let mut tables = std::collections::BTreeSet::new();
+        for f in files {
+            if let Some(rest) = f.location.as_ref().strip_prefix(&format!("{prefix}/")) {
+                let parts: Vec<_> = rest.split('/').collect();
+                if parts.len() == 3 && parts[1] == "ordered" {
+                    tables.insert(parts[0].to_owned());
+                }
+            }
+        }
+        Ok(tables.into_iter().collect())
+    }
     async fn append_delta(
         &self,
         branch_id: &str,
@@ -255,6 +560,110 @@ impl OverlayStore for ObjectStoreOverlayStore {
 mod tests {
     use super::*;
     use object_store::memory::InMemory;
+
+    #[tokio::test]
+    async fn initialize_commits_both_states_atomically() {
+        let storage = ObjectStoreOverlayStore::new(Arc::new(InMemory::new()), Path::from("test"));
+        let schema = Arc::new(Schema::new(vec![Field::new("key", DataType::Utf8, false)]));
+        let make = |value| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(StringArray::from(vec![value]))],
+            )
+            .unwrap()
+        };
+        let init = || OrderedMutation::Initialize {
+            before: make("a"),
+            after: make("b"),
+        };
+        assert!(storage.append_ordered("b", "t", init(), 1).await.is_err());
+        assert!(storage.load_ordered("b", "t").await.unwrap().is_empty());
+        storage
+            .append_ordered("b", "t", init(), u64::MAX)
+            .await
+            .unwrap();
+        assert!(storage
+            .append_ordered("b", "t", init(), u64::MAX)
+            .await
+            .is_err());
+        let operations = storage.load_ordered("b", "t").await.unwrap();
+        match &operations[0] {
+            OrderedMutation::Initialize { before, after } => {
+                assert_eq!(
+                    before
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .unwrap()
+                        .value(0),
+                    "a"
+                );
+                assert_eq!(
+                    after
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .unwrap()
+                        .value(0),
+                    "b"
+                );
+            }
+            _ => panic!("expected initialization"),
+        }
+    }
+
+    #[tokio::test]
+    async fn ordered_operations_persist_and_obey_quota() {
+        let storage = ObjectStoreOverlayStore::new(Arc::new(InMemory::new()), Path::from("test"));
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Utf8,
+            false,
+        )]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(StringArray::from(vec!["value"]))]).unwrap();
+        storage
+            .append_ordered(
+                "b",
+                "t",
+                OrderedMutation::Upsert {
+                    keys: vec!["key".into()],
+                    rows: batch,
+                },
+                u64::MAX,
+            )
+            .await
+            .unwrap();
+        let bytes = storage.branch_bytes("b").await.unwrap();
+        assert!(storage
+            .append_ordered(
+                "b",
+                "t",
+                OrderedMutation::Delete {
+                    keys: vec!["key".into()]
+                },
+                bytes
+            )
+            .await
+            .is_err());
+        storage
+            .append_ordered(
+                "b",
+                "t",
+                OrderedMutation::Delete {
+                    keys: vec!["key".into()],
+                },
+                u64::MAX,
+            )
+            .await
+            .unwrap();
+        let events = storage.load_ordered("b", "t").await.unwrap();
+        assert!(matches!(&events[0], OrderedMutation::Upsert { keys, .. } if keys == &["key"]));
+        assert!(matches!(&events[1], OrderedMutation::Delete { keys } if keys == &["key"]));
+        assert_eq!(storage.touched_tables("b").await.unwrap(), vec!["t"]);
+        storage.drop_branch("b").await.unwrap();
+        assert!(storage.load_ordered("b", "t").await.unwrap().is_empty());
+    }
 
     #[tokio::test]
     async fn overlay_round_trip_quota_and_drop() {
