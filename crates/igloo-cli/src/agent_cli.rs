@@ -111,6 +111,7 @@ pub async fn run(command: &str, args: Vec<String>) -> Result<(), AgentError> {
                 invalid("Invalid query JSON. Expected sql, optional max_rows and timeout_ms.")
             })?,
             None => QueryRequest {
+                branch: None,
                 sql: sql.ok_or_else(|| invalid("Provide --sql or --json."))?,
                 max_rows: None,
                 timeout_ms: None,
