@@ -133,6 +133,14 @@ fn decode(bytes: Bytes) -> Result<Vec<RecordBatch>> {
         Ok(batches)
     }
 }
+fn decode_snapshot(bytes: Bytes) -> Result<RecordBatch> {
+    let batches = decode(bytes)?;
+    let schema = batches
+        .first()
+        .ok_or_else(|| fail("missing snapshot schema"))?
+        .schema();
+    datafusion::arrow::compute::concat_batches(&schema, &batches).map_err(fail)
+}
 impl ObjectStoreOverlayStore {
     pub fn new(store: Arc<dyn ObjectStore>, prefix: Path) -> Self {
         Self {
@@ -361,10 +369,7 @@ impl OverlayStore for ObjectStoreOverlayStore {
                 .await
                 .map_err(fail)?;
             if name.ends_with("_replace.parquet") {
-                let after = decode(data)?
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| fail("empty snapshot"))?;
+                let after = decode_snapshot(data)?;
                 out.push(OrderedMutation::Replace { after });
                 continue;
             }
@@ -377,14 +382,8 @@ impl OverlayStore for ObjectStoreOverlayStore {
                     .checked_add(size)
                     .filter(|n| *n <= data.len())
                     .ok_or_else(|| fail("invalid envelope length"))?;
-                let before = decode(data.slice(12..end))?
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| fail("empty snapshot"))?;
-                let after = decode(data.slice(end..))?
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| fail("empty snapshot"))?;
+                let before = decode_snapshot(data.slice(12..end))?;
+                let after = decode_snapshot(data.slice(end..))?;
                 out.push(OrderedMutation::Initialize { before, after });
                 continue;
             }
@@ -564,6 +563,42 @@ impl OverlayStore for ObjectStoreOverlayStore {
 mod tests {
     use super::*;
     use object_store::memory::InMemory;
+
+    #[tokio::test]
+    async fn large_snapshots_keep_every_row() {
+        let storage = ObjectStoreOverlayStore::new(Arc::new(InMemory::new()), Path::from("test"));
+        let schema = Arc::new(Schema::new(vec![Field::new("key", DataType::Utf8, false)]));
+        let keys: Vec<String> = (0..20000).map(|n| format!("key-{n}")).collect();
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(StringArray::from(keys))]).unwrap();
+        storage
+            .append_ordered(
+                "b",
+                "t",
+                OrderedMutation::Initialize {
+                    before: batch.clone(),
+                    after: batch.clone(),
+                },
+                u64::MAX,
+            )
+            .await
+            .unwrap();
+        storage
+            .append_ordered(
+                "b",
+                "t",
+                OrderedMutation::Replace { after: batch },
+                u64::MAX,
+            )
+            .await
+            .unwrap();
+        let events = storage.load_ordered("b", "t").await.unwrap();
+        assert!(
+            matches!(&events[0], OrderedMutation::Initialize { before, after } if before.num_rows() == 20000 && after.num_rows() == 20000)
+        );
+        assert!(
+            matches!(&events[1], OrderedMutation::Replace { after } if after.num_rows() == 20000)
+        );
+    }
 
     #[tokio::test]
     async fn empty_snapshots_round_trip() {
