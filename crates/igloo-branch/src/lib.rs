@@ -457,6 +457,7 @@ impl BranchManager {
             return Err(invalid());
         }
         let keys = self.table_keys.lock().await;
+        let local = self.local_tables.lock().await;
         let tables = self.store.touched_tables(branch).await?;
         let mut diffs = Vec::new();
         for table in tables {
@@ -493,11 +494,16 @@ impl BranchManager {
                 return Err(invalid());
             }
             let sample_rows = changed_row_samples(before, after, index)?;
+            let schema_changes = if local.contains_key(&(branch.to_owned(), table.clone())) {
+                vec!["created table".to_owned()]
+            } else {
+                vec![]
+            };
             diffs.push(TableDiff {
                 table,
                 inserted_rows: right.difference(&left).count() as u64,
                 deleted_rows: left.difference(&right).count() as u64,
-                schema_changes: vec![],
+                schema_changes,
                 sample_rows,
             });
         }
@@ -879,6 +885,9 @@ mod tests {
         assert_eq!(manager.branch_tables("one").await.unwrap(), vec!["t"]);
         assert!(manager.branch_table_spec("two", "t").await.is_err());
         assert_eq!(manager.branch_table_spec("one", "t").await.unwrap().1, "id");
+        let diff = manager.compute_branch_diff("one").await.unwrap();
+        assert_eq!(diff.tables[0].schema_changes, vec!["created table"]);
+        assert_eq!(diff.tables[0].inserted_rows, 1);
         manager.drop_branch("one").await.unwrap();
         assert!(manager.branch_table_spec("one", "t").await.is_err());
     }
