@@ -986,8 +986,10 @@ fn demo_update_event(sql: &str) -> Option<(i64, Option<String>)> {
     Some((id, event))
 }
 
+type DemoInsertRows = (Vec<i64>, Vec<Option<String>>, Vec<i64>);
+
 /// Accept only literal VALUES for the fixed demo schema; no SQL expression is evaluated.
-fn demo_insert_values(sql: &str) -> Option<(Vec<i64>, Vec<Option<String>>, Vec<i64>)> {
+fn demo_insert_values(sql: &str) -> Option<DemoInsertRows> {
     use datafusion::sql::sqlparser::ast::{Expr, SetExpr, Value as SqlValue};
     if sql.is_empty() || sql.len() > MAX_SQL_BYTES {
         return None;
