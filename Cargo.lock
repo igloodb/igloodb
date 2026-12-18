@@ -3102,8 +3102,10 @@ dependencies = [
 name = "igloo-flight-client"
 version = "0.1.0"
 dependencies = [
+ "arrow",
  "arrow-flight",
  "datafusion",
+ "futures",
  "igloo-adbc",
  "tonic",
 ]

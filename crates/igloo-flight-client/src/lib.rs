@@ -117,6 +117,39 @@ pub async fn get_tables(
         .map_err(|_| DataFusionError::Execution("Flight SQL table discovery failed".into()))
 }
 
+/// Fetch endpoint tickets in parallel from the configured server.
+/// Explicit endpoint locations are rejected until their trust and authentication
+/// semantics can be validated rather than silently reading the wrong server.
+pub async fn collect_local_endpoints(
+    settings: &FlightSqlSourceSettings,
+    info: arrow_flight::FlightInfo,
+) -> Result<Vec<Vec<arrow::record_batch::RecordBatch>>> {
+    use futures::{future::try_join_all, TryStreamExt};
+    let mut tasks = Vec::with_capacity(info.endpoint.len());
+    for endpoint in info.endpoint {
+        if !endpoint.location.is_empty() {
+            return Err(DataFusionError::NotImplemented(
+                "Flight SQL endpoint locations are not supported".into(),
+            ));
+        }
+        let ticket = endpoint.ticket.ok_or_else(|| {
+            DataFusionError::Execution("Flight SQL endpoint has no ticket".into())
+        })?;
+        let settings = settings.clone();
+        tasks.push(async move {
+            let mut client = connect(&settings).await?;
+            let stream = client.do_get(ticket).await.map_err(|_| {
+                DataFusionError::Execution("Flight SQL stream request failed".into())
+            })?;
+            stream
+                .try_collect()
+                .await
+                .map_err(|_| DataFusionError::Execution("Flight SQL stream failed".into()))
+        });
+    }
+    try_join_all(tasks).await
+}
+
 /// Register a Flight SQL source after its metadata has been discovered.
 pub async fn register_source(
     _ctx: &SessionContext,
