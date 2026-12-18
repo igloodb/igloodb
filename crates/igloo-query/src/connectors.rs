@@ -65,11 +65,23 @@ pub struct AdbcSource {
     pub connection_options_env: BTreeMap<String, String>,
     #[serde(default = "default_adbc_timeout")]
     pub timeout_seconds: u64,
+    #[serde(default = "default_adbc_pool_size")]
+    pub max_pool_size: usize,
+}
+
+fn default_adbc_pool_size() -> usize {
+    4
 }
 
 impl AdbcSource {
     pub(crate) fn resolve(&mut self, env: &impl Fn(&str) -> Option<String>) -> Result<()> {
         crate::config::validate_source_name(&self.name)?;
+        if self.max_pool_size == 0 || self.max_pool_size > 128 {
+            return Err(config_error(
+                &self.name,
+                "ADBC max_pool_size must be between 1 and 128",
+            ));
+        }
         let prefix = format!("IGLOO_SOURCE_{}", self.name.to_ascii_uppercase());
         if let Some(driver) = env(&format!("{prefix}_DRIVER")) {
             self.driver = driver;

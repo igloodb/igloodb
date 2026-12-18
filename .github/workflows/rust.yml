@@ -171,6 +171,8 @@ jobs:
       shell: bash
       run: |
         bash scripts/ci-integration-preflight.sh
+        test -n "$IGLOO_TEST_ADBC_SQLITE_DRIVER"
+        cargo test -p igloo-adbc --lib --locked provider::tests::sqlite_rejects_writes_in_provider_sessions -- --exact --nocapture
         cargo test -p igloo -p igloo-query --lib --locked -- --nocapture
         cargo test --test postgres_federation --locked -- --nocapture
         cargo test --test catalog --locked -- --nocapture

@@ -33,6 +33,7 @@ pub async fn register(ctx: &SessionContext, sources: &[AdbcSource]) -> Result<()
                 options: options(&source.options),
                 connection_options: options(&source.connection_options),
                 timeout: Duration::from_secs(source.timeout_seconds),
+                max_pool_size: source.max_pool_size,
             },
         )
         .await
