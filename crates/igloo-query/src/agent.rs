@@ -1054,6 +1054,30 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn demo_branch_metadata_is_explicitly_not_sql_routing() {
+        let session = AgentSession::demo().unwrap();
+        let created = session
+            .branch_create("trial".into(), None, None, None)
+            .await
+            .unwrap();
+        assert!(created["scope"].as_str().unwrap().contains("unavailable"));
+        assert_eq!(
+            session.branch_list().await.unwrap()["branches"][0]["name"],
+            "trial"
+        );
+        assert_eq!(
+            session.branch_diff("trial").await.unwrap()["tables"],
+            json!([])
+        );
+        assert!(serde_json::from_value::<QueryRequest>(
+            json!({"sql":"SELECT 1", "branch":"trial"})
+        )
+        .is_err());
+        session.branch_drop("trial").await.unwrap();
+        assert_eq!(session.branch_list().await.unwrap()["branches"], json!([]));
+    }
+
+    #[tokio::test]
     async fn demo_semantic_query() {
         let session = AgentSession::demo_with_ontology().await.unwrap();
         let request: EntityQueryRequest = serde_json::from_value(json!({"object":"OhlcvCandle", "select":["symbol"], "metrics":["avg_close"], "group_by":["symbol"], "filters":[{"property":"symbol","op":"is_a","value":"SmartContractPlatform"}]})).unwrap();
