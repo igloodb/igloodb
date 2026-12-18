@@ -1,0 +1,110 @@
+use adbc_core::options::{AdbcVersion, OptionDatabase};
+use adbc_core::{Connection, Database, Driver, Statement};
+use adbc_driver_manager::ManagedDriver;
+use igloo::agent::AgentSession;
+use igloo::config::Config;
+use igloo::mcp::IglooMcp;
+use rmcp::{model::CallToolRequestParams, ServiceExt};
+use serde_json::json;
+
+#[tokio::test]
+async fn sqlite_branch_mutations_are_isolated_from_main_and_source() {
+    let Ok(driver_name) = std::env::var("IGLOO_TEST_ADBC_SQLITE_DRIVER") else {
+        eprintln!("skipping SQLite branch integration: IGLOO_TEST_ADBC_SQLITE_DRIVER is unset");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fixture.sqlite");
+    let mut driver = ManagedDriver::load_from_name(
+        &driver_name,
+        None,
+        AdbcVersion::V110,
+        adbc_core::LOAD_FLAG_DEFAULT & !adbc_core::LOAD_FLAG_ALLOW_RELATIVE_PATHS,
+        None,
+    )
+    .unwrap();
+    let db = driver
+        .new_database_with_opts([(OptionDatabase::Uri, path.to_str().unwrap().into())])
+        .unwrap();
+    let mut connection = db.new_connection().unwrap();
+    let mut statement = connection.new_statement().unwrap();
+    for sql in [
+        "CREATE TABLE sample_events (id INTEGER PRIMARY KEY, event TEXT, account_id INTEGER)",
+        "INSERT INTO sample_events VALUES (1, 'one', 10), (2, 'two', 20)",
+    ] {
+        statement.set_sql_query(sql).unwrap();
+        statement.execute_update().unwrap();
+    }
+    let config = Config::from_toml(
+        &format!(
+        "[[adbc_sources]]\nname = 'local_db'\ndriver = {}\nuri = {}\ntables = ['sample_events']\n[branching]\nenabled = true\nsource_table = 'local_db.public.sample_events'\n",
+        json!(driver_name), json!(path.to_str().unwrap())
+    ),
+        |_| None,
+    )
+    .unwrap();
+    let session = AgentSession::from_config(&config).await.unwrap();
+    let (server_io, client_io) = tokio::io::duplex(65536);
+    let server = tokio::spawn(async move {
+        IglooMcp::new(session)
+            .serve(server_io)
+            .await
+            .unwrap()
+            .waiting()
+            .await
+            .unwrap();
+    });
+    let client = ().serve(client_io).await.unwrap();
+    macro_rules! call {
+        ($tool:expr, $arguments:expr) => {{
+            let response = client
+                .call_tool(
+                    CallToolRequestParams::new($tool)
+                        .with_arguments($arguments.as_object().unwrap().clone()),
+                )
+                .await
+                .unwrap();
+            assert_ne!(response.is_error, Some(true), "{response:?}");
+            response.structured_content.unwrap()
+        }};
+    }
+    call!("igloo_branch_create", json!({"name":"trial"}));
+    call!(
+        "igloo_query",
+        json!({"branch":"trial", "sql":"INSERT INTO sample_events VALUES (3, 'three', 30)"})
+    );
+    call!(
+        "igloo_query",
+        json!({"branch":"trial", "sql":"DELETE FROM sample_events WHERE id = 1"})
+    );
+    let sql = "SELECT id, event, account_id FROM local_db.public.sample_events ORDER BY id";
+    let branch = call!(
+        "igloo_query",
+        json!({"branch":"trial", "sql":"SELECT id, event, account_id FROM sample_events ORDER BY id"})
+    );
+    let main = call!("igloo_query", json!({"sql":sql}));
+    assert_eq!(
+        branch["rows"],
+        json!([{"id":"2","event":"two","account_id":"20"},{"id":"3","event":"three","account_id":"30"}])
+    );
+    assert_eq!(
+        main["rows"],
+        json!([{"id":"1","event":"one","account_id":"10"},{"id":"2","event":"two","account_id":"20"}])
+    );
+    let diff = call!("igloo_branch_diff", json!({"branch":"trial"}));
+    assert_eq!(diff["tables"][0]["inserted_rows"], 1);
+    assert_eq!(diff["tables"][0]["deleted_rows"], 1);
+    let proposal = call!("igloo_branch_propose_merge", json!({"branch":"trial"}));
+    assert_eq!(proposal["main_mutated"], false);
+    assert_eq!(proposal["promotion"]["available"], true);
+    call!("igloo_branch_drop", json!({"branch":"trial"}));
+    client.cancel().await.unwrap();
+    server.await.unwrap();
+    // A fresh source connection verifies that no write reached the SQLite file.
+    let session = AgentSession::from_config(&config).await.unwrap();
+    let result = session
+        .query(serde_json::from_value(json!({"sql":sql})).unwrap(), false)
+        .await
+        .unwrap();
+    assert_eq!(result["rows"], main["rows"]);
+}
