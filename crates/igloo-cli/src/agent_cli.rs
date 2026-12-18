@@ -117,6 +117,7 @@ pub async fn run(command: &str, args: Vec<String>) -> Result<(), AgentError> {
                 sql: sql.ok_or_else(|| invalid("Provide --sql or --json."))?,
                 max_rows: None,
                 timeout_ms: None,
+                branch: None,
             },
         })
     } else {
