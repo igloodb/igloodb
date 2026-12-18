@@ -88,10 +88,14 @@ impl ObjectStoreOverlayStore {
         }
     }
     fn branch_path(&self, branch: &str) -> Result<Path> {
-        Ok(self.prefix.child("branches").child(component(branch)?))
+        Ok(self
+            .prefix
+            .clone()
+            .join("branches")
+            .join(component(branch)?))
     }
     fn table_path(&self, branch: &str, table: &str) -> Result<Path> {
-        Ok(self.branch_path(branch)?.child(component(table)?))
+        Ok(self.branch_path(branch)?.join(component(table)?))
     }
     async fn size(&self, branch: &str) -> Result<u64> {
         let prefix = self.branch_path(branch)?;
@@ -145,7 +149,7 @@ impl OverlayStore for ObjectStoreOverlayStore {
         let _guard = self.lock.lock().await;
         let path = self
             .table_path(branch_id, table_key)?
-            .child(format!("delta_{}.parquet", uuid::Uuid::new_v4()));
+            .join(format!("delta_{}.parquet", uuid::Uuid::new_v4()));
         if self
             .size(branch_id)
             .await?
@@ -167,7 +171,7 @@ impl OverlayStore for ObjectStoreOverlayStore {
         let _guard = self.lock.lock().await;
         let path = self
             .table_path(branch_id, table_key)?
-            .child("tombstones.parquet");
+            .join("tombstones.parquet");
         let mut merged = self.tombstones(&path).await?;
         merged.extend(keys);
         let mut sorted: Vec<_> = merged.into_iter().collect();
@@ -224,7 +228,7 @@ impl OverlayStore for ObjectStoreOverlayStore {
             branch_id: branch_id.into(),
             table_key: table_key.into(),
             delta_batches: batches,
-            tombstones: self.tombstones(&prefix.child("tombstones.parquet")).await?,
+            tombstones: self.tombstones(&prefix.join("tombstones.parquet")).await?,
             bytes_used: self.size(branch_id).await?,
         })
     }

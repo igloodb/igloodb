@@ -16,7 +16,6 @@ async-trait.workspace = true
 chrono.workspace = true
 datafusion.workspace = true
 iceberg.workspace = true
-iceberg-storage-opendal = { version = "0.11.0", default-features = false, features = ["opendal-s3", "opendal-gcs", "opendal-azdls"] }
 iceberg-catalog-rest.workspace = true
 iceberg-datafusion.workspace = true
 reqwest = { version = "0.12", default-features = false }
@@ -24,7 +23,8 @@ futures.workspace = true
 getrandom.workspace = true
 log.workspace = true
 moka = { workspace = true, features = ["sync"] }
-object_store.workspace = true
+object_store = { workspace = true, features = ["aws", "gcp", "azure"] }
+typetag = "0.2"
 ring.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
