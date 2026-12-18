@@ -154,7 +154,7 @@ public final class Main {
              ArrowVectorIterator iterator = JdbcToArrow.sqlToArrowVectorIterator(item.result(), new JdbcToArrowConfigBuilder(allocator, JdbcToArrowUtils.getUtcCalendar()).setTargetBatchSize(batchSize).build())) {
           VectorLoader loader = new VectorLoader(root); listener.start(root);
           while (iterator.hasNext()) {
-            try (ArrowRecordBatch batch = new VectorUnloader(iterator.next()).getRecordBatch()) { loader.load(batch); listener.putNext(); root.clear(); }
+            try (VectorSchemaRoot input = iterator.next(); ArrowRecordBatch batch = new VectorUnloader(input).getRecordBatch()) { loader.load(batch); listener.putNext(); root.clear(); }
           }
         }
         listener.completed();
