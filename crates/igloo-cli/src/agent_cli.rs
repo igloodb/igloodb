@@ -172,85 +172,12 @@ pub async fn run(command: &str, args: Vec<String>) -> Result<(), AgentError> {
 #[cfg(test)]
 const DEFAULT_HTTP_LISTEN: &str = "127.0.0.1:8000";
 
-async fn run_branch(args: Vec<String>) -> Result<(), AgentError> {
-    let mut iter = args.into_iter();
-    let action = iter
-        .next()
-        .ok_or_else(|| invalid("Provide a branch subcommand."))?;
-    let mut name = None;
-    let mut demo = false;
-    let mut json = false;
-    let mut from = None;
-    let mut ttl_seconds = None;
-    let mut max_bytes = None;
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--demo" if !demo => demo = true,
-            "--json" if !json => json = true,
-            "--from" if from.is_none() => {
-                from = Some(
-                    iter.next()
-                        .ok_or_else(|| invalid("--from requires a value."))?,
-                )
-            }
-            "--ttl-seconds" if ttl_seconds.is_none() => {
-                ttl_seconds = Some(
-                    iter.next()
-                        .ok_or_else(|| invalid("--ttl-seconds requires a value."))?
-                        .parse()
-                        .map_err(|_| invalid("Invalid TTL."))?,
-                )
-            }
-            "--max-bytes" if max_bytes.is_none() => {
-                max_bytes = Some(
-                    iter.next()
-                        .ok_or_else(|| invalid("--max-bytes requires a value."))?
-                        .parse()
-                        .map_err(|_| invalid("Invalid quota."))?,
-                )
-            }
-            value if !value.starts_with('-') && name.is_none() => name = Some(value.to_string()),
-            _ => return Err(invalid("Unknown or duplicate branch argument.")),
-        }
-    }
-    if !json {
-        return Err(invalid("Branch commands require --json."));
-    }
-    let session = if demo {
-        AgentSession::demo_with_ontology_path(None).await?
-    } else {
-        AgentSession::configured_with_ontology(None).await?
-    };
-    let value = match action.as_str() {
-        "create" => {
-            session
-                .branch_create(
-                    name.ok_or_else(|| invalid("Provide a branch name."))?,
-                    from,
-                    ttl_seconds,
-                    max_bytes,
-                )
-                .await?
-        }
-        "list"
-            if name.is_none() && from.is_none() && ttl_seconds.is_none() && max_bytes.is_none() =>
-        {
-            session.branch_list().await?
-        }
-        "diff" if from.is_none() && ttl_seconds.is_none() && max_bytes.is_none() => {
-            session
-                .branch_diff(&name.ok_or_else(|| invalid("Provide a branch name."))?)
-                .await?
-        }
-        "drop" if from.is_none() && ttl_seconds.is_none() && max_bytes.is_none() => {
-            session
-                .branch_drop(&name.ok_or_else(|| invalid("Provide a branch name."))?)
-                .await?
-        }
-        _ => return Err(invalid("Invalid branch subcommand or arguments.")),
-    };
-    println!("{value}");
-    Ok(())
+async fn run_branch(_args: Vec<String>) -> Result<(), AgentError> {
+    Err(AgentError::new(
+        "branch_unavailable",
+        "Branch commands require persistent branch state, which is not yet available.",
+        "Use a long-lived demo MCP session for experimental branches.",
+    ))
 }
 
 #[derive(Debug, PartialEq, Eq)]
