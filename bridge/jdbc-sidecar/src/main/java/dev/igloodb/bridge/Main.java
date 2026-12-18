@@ -28,6 +28,8 @@ import org.apache.arrow.flight.Location;
 import org.apache.arrow.flight.Ticket;
 import org.apache.arrow.flight.sql.NoOpFlightSqlProducer;
 import org.apache.arrow.flight.sql.impl.FlightSql.CommandStatementQuery;
+import org.apache.arrow.flight.sql.impl.FlightSql.CommandGetTables;
+import org.apache.arrow.flight.sql.impl.FlightSql.CommandGetCatalogs;
 import org.apache.arrow.flight.sql.impl.FlightSql.TicketStatementQuery;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.VectorLoader;
@@ -68,6 +70,58 @@ public final class Main {
     private Connection open() throws Exception {
       Connection connection = DriverManager.getConnection(url, env("JDBC_USER", ""), env("JDBC_PASSWORD", ""));
       try { connection.setReadOnly(true); return connection; } catch (Exception failure) { connection.close(); throw failure; }
+    }
+    private FlightInfo metadataInfo(com.google.protobuf.Message command, Schema schema, FlightDescriptor descriptor) {
+      return new FlightInfo(schema, descriptor, List.of(new FlightEndpoint(new Ticket(Any.pack(command).toByteArray()), location)), -1, -1);
+    }
+    @Override public FlightInfo getFlightInfoCatalogs(CommandGetCatalogs command, CallContext context, FlightDescriptor descriptor) {
+      return metadataInfo(command, Schemas.GET_CATALOGS_SCHEMA, descriptor);
+    }
+    @Override public void getStreamCatalogs(CallContext context, ServerStreamListener listener) {
+      try (Connection connection = open(); ResultSet catalogs = connection.getMetaData().getCatalogs(); VectorSchemaRoot root = VectorSchemaRoot.create(Schemas.GET_CATALOGS_SCHEMA, allocator)) {
+        root.allocateNew(); var names = (org.apache.arrow.vector.VarCharVector) root.getVector("catalog_name"); int row = 0;
+        while (catalogs.next()) { String name = catalogs.getString(1); if (name == null) continue; names.setSafe(row++, name.getBytes(StandardCharsets.UTF_8)); }
+        root.setRowCount(row); listener.start(root); listener.putNext(); listener.completed();
+      } catch (Exception failure) { listener.error(CallStatus.INTERNAL.withDescription("JDBC catalog discovery failed").toRuntimeException()); }
+    }
+    @Override public FlightInfo getFlightInfoTables(CommandGetTables command, CallContext context, FlightDescriptor descriptor) {
+      return metadataInfo(command, command.getIncludeSchema() ? Schemas.GET_TABLES_SCHEMA : Schemas.GET_TABLES_SCHEMA_NO_SCHEMA, descriptor);
+    }
+    private String quote(java.sql.DatabaseMetaData metadata, String value) throws Exception {
+      String q = metadata.getIdentifierQuoteString();
+      if (q == null || q.isBlank() || value == null || value.isBlank()) throw new IllegalArgumentException("Identifier cannot be quoted");
+      return q + value.replace(q, q + q) + q;
+    }
+    private byte[] tableSchema(Connection connection, String catalog, String schema, String table) throws Exception {
+      var metadata = connection.getMetaData(); var parts = new java.util.ArrayList<String>();
+      if (catalog != null && !catalog.isEmpty() && metadata.supportsCatalogsInDataManipulation()) parts.add(quote(metadata, catalog));
+      if (schema != null && !schema.isEmpty() && metadata.supportsSchemasInDataManipulation()) parts.add(quote(metadata, schema));
+      parts.add(quote(metadata, table));
+      try (Statement statement = connection.createStatement(); ResultSet result = statement.executeQuery("SELECT * FROM " + String.join(".", parts) + " WHERE 1=0")) {
+        Schema arrowSchema = JdbcToArrowUtils.jdbcToArrowSchema(result.getMetaData(), JdbcToArrowUtils.getUtcCalendar());
+        var output = new java.io.ByteArrayOutputStream();
+        org.apache.arrow.vector.ipc.message.MessageSerializer.serialize(new org.apache.arrow.vector.ipc.WriteChannel(java.nio.channels.Channels.newChannel(output)), arrowSchema);
+        return output.toByteArray();
+      }
+    }
+    private static void setString(org.apache.arrow.vector.VarCharVector vector, int row, String value) {
+      if (value == null) vector.setNull(row); else vector.setSafe(row, value.getBytes(StandardCharsets.UTF_8));
+    }
+    @Override public void getStreamTables(CommandGetTables command, CallContext context, ServerStreamListener listener) {
+      try (Connection connection = open(); ResultSet tables = connection.getMetaData().getTables(command.hasCatalog() ? command.getCatalog() : null, command.hasDbSchemaFilterPattern() ? command.getDbSchemaFilterPattern() : null, command.hasTableNameFilterPattern() ? command.getTableNameFilterPattern() : null, command.getTableTypesCount() == 0 ? null : command.getTableTypesList().toArray(String[]::new)); VectorSchemaRoot root = VectorSchemaRoot.create(command.getIncludeSchema() ? Schemas.GET_TABLES_SCHEMA : Schemas.GET_TABLES_SCHEMA_NO_SCHEMA, allocator)) {
+        root.allocateNew(); listener.start(root); int row = 0;
+        while (tables.next()) {
+          String catalog = tables.getString("TABLE_CAT"), schema = tables.getString("TABLE_SCHEM"), table = tables.getString("TABLE_NAME"), type = tables.getString("TABLE_TYPE");
+          setString((org.apache.arrow.vector.VarCharVector) root.getVector("catalog_name"), row, catalog);
+          setString((org.apache.arrow.vector.VarCharVector) root.getVector("db_schema_name"), row, schema);
+          setString((org.apache.arrow.vector.VarCharVector) root.getVector("table_name"), row, table);
+          setString((org.apache.arrow.vector.VarCharVector) root.getVector("table_type"), row, type);
+          if (command.getIncludeSchema()) ((org.apache.arrow.vector.VarBinaryVector) root.getVector("table_schema")).setSafe(row, tableSchema(connection, catalog, schema, table));
+          row++; if (row == batchSize) { root.setRowCount(row); listener.putNext(); root.clear(); root.allocateNew(); row = 0; }
+        }
+        if (row > 0) { root.setRowCount(row); listener.putNext(); }
+        listener.completed();
+      } catch (Exception failure) { listener.error(CallStatus.INTERNAL.withDescription("JDBC table discovery failed").toRuntimeException()); }
     }
     @Override public FlightInfo getFlightInfoStatement(CommandStatementQuery command, CallContext context, FlightDescriptor descriptor) {
       Connection connection = null; Statement statement = null; ResultSet result = null;
