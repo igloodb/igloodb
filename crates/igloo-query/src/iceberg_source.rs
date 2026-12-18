@@ -405,3 +405,35 @@ impl iceberg::io::Storage for CloudStorage {
         Err(cloud_error())
     }
 }
+
+#[cfg(test)]
+mod cloud_tests {
+    use super::*;
+    use iceberg::io::{FileRead, Storage};
+    use object_store::ObjectStoreExt;
+
+    #[tokio::test]
+    async fn reader_uses_ranges_and_rejects_writes() {
+        let store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let path = object_store::path::Path::from("data");
+        store
+            .put(&path, bytes::Bytes::from_static(b"abcdef").into())
+            .await
+            .unwrap();
+        let reader = CloudReader { store, path };
+        assert_eq!(
+            reader.read(1..4).await.unwrap(),
+            bytes::Bytes::from_static(b"bcd")
+        );
+        let storage = CloudStorage {
+            kind: "s3".into(),
+            props: HashMap::new(),
+        };
+        assert!(storage.resolve("file:///tmp/secret").is_err());
+        assert!(storage
+            .write("s3://bucket/file", bytes::Bytes::new())
+            .await
+            .is_err());
+    }
+}
