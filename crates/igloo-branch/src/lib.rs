@@ -41,11 +41,13 @@ use std::{
 };
 use tokio::sync::Mutex;
 
+type TableLockMap = HashMap<(String, String), Arc<Mutex<()>>>;
+
 /// A process-local registry. One manager must exclusively own a given store prefix.
 pub struct BranchManager {
     store: Arc<dyn OverlayStore>,
     branches: Mutex<HashMap<String, BranchMeta>>,
-    table_locks: Mutex<HashMap<(String, String), Arc<Mutex<()>>>>,
+    table_locks: Mutex<TableLockMap>,
     table_keys: Mutex<HashMap<(String, String), String>>,
 }
 
