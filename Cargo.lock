@@ -3109,6 +3109,7 @@ dependencies = [
  "futures",
  "igloo-adbc",
  "prost",
+ "rcgen",
  "tokio",
  "tokio-stream",
  "tonic",

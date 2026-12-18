@@ -19,3 +19,4 @@ url.workspace = true
 tokio = { workspace = true, features = ["net", "sync"] }
 tokio-stream.workspace = true
 prost.workspace = true
+rcgen.workspace = true

@@ -193,3 +193,73 @@ async fn discovers_tables_and_streams_partitions_with_local_filter() {
     );
     server.abort();
 }
+
+#[tokio::test]
+async fn mutual_tls_requires_valid_client_identity() {
+    use rcgen::{
+        BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+        KeyUsagePurpose,
+    };
+    use tonic::transport::{Certificate, Identity, ServerTlsConfig};
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![
+        KeyUsagePurpose::KeyCertSign,
+        KeyUsagePurpose::DigitalSignature,
+    ];
+    let ca_key = KeyPair::generate().unwrap();
+    let ca = ca_params.self_signed(&ca_key).unwrap();
+    let issuer = Issuer::new(ca_params, ca_key);
+    let server_key = KeyPair::generate().unwrap();
+    let mut server_params = CertificateParams::new(vec!["localhost".into()]).unwrap();
+    server_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    let server_cert = server_params.signed_by(&server_key, &issuer).unwrap();
+    let client_key = KeyPair::generate().unwrap();
+    let mut client_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    client_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    let client_cert = client_params.signed_by(&client_key, &issuer).unwrap();
+    let ca_pem = ca.pem();
+    let server_ca_pem = ca_pem.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let tls = ServerTlsConfig::new()
+            .identity(Identity::from_pem(
+                server_cert.pem(),
+                server_key.serialize_pem(),
+            ))
+            .client_ca_root(Certificate::from_pem(server_ca_pem));
+        tonic::transport::Server::builder()
+            .tls_config(tls)
+            .unwrap()
+            .add_service(FlightServiceServer::new(Mock::default()))
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+            .await
+            .unwrap();
+    });
+    let settings = FlightSqlSourceSettings {
+        name: "secure".into(),
+        endpoint: format!("https://{address}"),
+        bearer_token: Some("test-secret".into()),
+        tls: Some(igloo_flight_client::FlightSqlTlsSettings {
+            ca_pem: Some(ca_pem.into_bytes()),
+            client_cert_pem: Some(client_cert.pem().into_bytes()),
+            client_key_pem: Some(client_key.serialize_pem().into_bytes()),
+            domain_name: Some("localhost".into()),
+        }),
+        dialect: SqlDialect::Ansi,
+    };
+    let ctx = datafusion::prelude::SessionContext::new();
+    register_source(&ctx, settings.clone()).await.unwrap();
+    let mut missing_identity = settings;
+    let tls = missing_identity.tls.as_mut().unwrap();
+    tls.client_cert_pem = None;
+    tls.client_key_pem = None;
+    assert!(register_source(
+        &datafusion::prelude::SessionContext::new(),
+        missing_identity
+    )
+    .await
+    .is_err());
+    server.abort();
+}
