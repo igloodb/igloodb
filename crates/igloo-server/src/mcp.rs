@@ -128,13 +128,20 @@ impl IglooMcp {
     )]
     async fn igloo_branch_propose_merge(
         &self,
-        Parameters(_request): Parameters<BranchRequest>,
+        Parameters(request): Parameters<BranchRequest>,
     ) -> CallToolResult {
-        result(Err(AgentError::new(
-            "unsupported",
-            "Merge proposals are not yet supported.",
-            "Inspect the branch diff instead.",
-        )))
+        result(self.session.branch_diff(&request.branch).await.map(|diff| {
+            serde_json::json!({
+                "ok": true,
+                "branch": request.branch,
+                "diff": diff,
+                "promotion": {
+                    "available": false,
+                    "reason": "No complete change export or target conflict precondition is available; no promotion payload can be generated safely."
+                },
+                "main_mutated": false
+            })
+        }))
     }
 
     #[tool(
@@ -491,7 +498,10 @@ mod branch_tests {
                 branch: "first".into(),
             }))
             .await;
-        assert_eq!(proposal.is_error, Some(true));
+        assert_ne!(proposal.is_error, Some(true));
+        let plan = proposal.structured_content.unwrap();
+        assert_eq!(plan["main_mutated"], false);
+        assert_eq!(plan["promotion"]["available"], false);
         assert_ne!(
             service
                 .igloo_branch_drop(Parameters(BranchRequest {
