@@ -119,6 +119,8 @@ impl From<datafusion::error::DataFusionError> for AgentError {
 pub struct QueryRequest {
     /// One SELECT, WITH ... SELECT, or VALUES statement. No writes or file exports.
     pub sql: String,
+    /// Read from a demo branch; branch writes are not available.
+    pub branch: Option<String>,
     /// Maximum returned rows, from 1 to 1000. Defaults to 100.
     pub max_rows: Option<usize>,
     /// Total planning/execution timeout, from 1 to 30000 milliseconds. Defaults to 10000.
@@ -298,7 +300,38 @@ impl AgentSession {
                 "Check name, TTL, quota and existing branches.",
             )
         })?;
-        Ok(json!({"ok":true,"name":name,"scope":"demo metadata only; branch SQL is unavailable"}))
+        let initialize = async {
+            let batches = self
+                .engine
+                .ctx
+                .table("sample_events")
+                .await?
+                .collect()
+                .await?;
+            let schema = batches
+                .first()
+                .ok_or_else(|| {
+                    datafusion::error::DataFusionError::Execution("demo snapshot empty".into())
+                })?
+                .schema();
+            let snapshot =
+                igloo_branch::TrustedMemorySnapshot::try_new(schema, batches, "id".into())?;
+            manager
+                .commit_first_snapshot(&name, "sample_events", &snapshot, &snapshot)
+                .await
+        }
+        .await;
+        if initialize.is_err() {
+            let _ = manager.drop_branch(&name).await;
+            return Err(AgentError::new(
+                "branch_error",
+                "Could not initialize demo branch.",
+                "Try again.",
+            ));
+        }
+        Ok(
+            json!({"ok":true,"name":name,"scope":"demo read-only snapshot; branch writes are unavailable"}),
+        )
     }
 
     pub async fn branch_list(&self) -> Result<Value, AgentError> {
@@ -398,6 +431,10 @@ impl AgentSession {
     }
 
     async fn plan(&self, sql: &str) -> Result<DataFrame, AgentError> {
+        Self::plan_in_context(&self.engine.ctx, sql).await
+    }
+
+    async fn plan_in_context(ctx: &SessionContext, sql: &str) -> Result<DataFrame, AgentError> {
         if sql.trim().is_empty() || sql.len() > MAX_SQL_BYTES {
             return Err(AgentError::new(
                 "invalid_request",
@@ -421,7 +458,7 @@ impl AgentSession {
             .with_allow_ddl(false)
             .with_allow_dml(false)
             .with_allow_statements(false);
-        let plan = self.engine.ctx.state().create_logical_plan(sql).await?;
+        let plan = ctx.state().create_logical_plan(sql).await?;
         options.verify_plan(&plan).map_err(|_| {
             AgentError::new(
                 "read_only_violation",
@@ -429,11 +466,7 @@ impl AgentSession {
                 "Use only read-only SELECT/VALUES and CTEs.",
             )
         })?;
-        self.engine
-            .ctx
-            .execute_logical_plan(plan)
-            .await
-            .map_err(Into::into)
+        ctx.execute_logical_plan(plan).await.map_err(Into::into)
     }
 
     pub async fn query(&self, request: QueryRequest, explain: bool) -> Result<Value, AgentError> {
@@ -449,7 +482,13 @@ impl AgentSession {
         let started = Instant::now();
         tokio::time::timeout(Duration::from_millis(timeout_ms), async {
             let _permit = self.gate.acquire().await.map_err(|_| AgentError::new("unavailable", "Query service is unavailable.", "Try again later."))?;
-            let df = self.plan(&request.sql).await?;
+            let df = if let Some(branch) = &request.branch {
+                let (_, snapshot) = self.branch_manager()?.snapshot_view(branch, "sample_events").await.map_err(|_| AgentError::new("branch_error", "Branch snapshot unavailable.", "Check branch name and expiry."))?;
+                let ctx = SessionContext::new();
+                let table = datafusion::datasource::MemTable::try_new(snapshot.schema().clone(), vec![snapshot.batches().to_vec()])?;
+                ctx.register_table("sample_events", Arc::new(table))?;
+                Self::plan_in_context(&ctx, &request.sql).await?
+            } else { self.plan(&request.sql).await? };
             if explain {
                 return bounded(json!({"ok": true, "plan": df.logical_plan().display_indent_schema().to_string(), "executed": false, "demo": self.demo}));
             }
@@ -1054,6 +1093,44 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn demo_branch_metadata_is_explicitly_not_sql_routing() {
+        let session = AgentSession::demo().unwrap();
+        let created = session
+            .branch_create("trial".into(), None, None, None)
+            .await
+            .unwrap();
+        assert!(created["scope"]
+            .as_str()
+            .unwrap()
+            .contains("writes are unavailable"));
+        assert_eq!(
+            session.branch_list().await.unwrap()["branches"][0]["name"],
+            "trial"
+        );
+        assert_eq!(
+            session.branch_diff("trial").await.unwrap()["tables"][0]["inserted_rows"],
+            0
+        );
+        let request: QueryRequest = serde_json::from_value(
+            json!({"sql":"SELECT count(*) AS n FROM sample_events", "branch":"trial"}),
+        )
+        .unwrap();
+        assert_eq!(
+            session.query(request, false).await.unwrap()["rows"][0]["n"],
+            "4"
+        );
+        let request: QueryRequest =
+            serde_json::from_value(json!({"sql":"DELETE FROM sample_events", "branch":"trial"}))
+                .unwrap();
+        assert_eq!(
+            session.query(request, false).await.unwrap_err().code,
+            "read_only_violation"
+        );
+        session.branch_drop("trial").await.unwrap();
+        assert_eq!(session.branch_list().await.unwrap()["branches"], json!([]));
+    }
+
+    #[tokio::test]
     async fn demo_semantic_query() {
         let session = AgentSession::demo_with_ontology().await.unwrap();
         let request: EntityQueryRequest = serde_json::from_value(json!({"object":"OhlcvCandle", "select":["symbol"], "metrics":["avg_close"], "group_by":["symbol"], "filters":[{"property":"symbol","op":"is_a","value":"SmartContractPlatform"}]})).unwrap();
@@ -1144,6 +1221,7 @@ sensitivity = "pii"
         let result = session
             .query(
                 QueryRequest {
+                    branch: None,
                     sql: "SELECT id, secret AS alias FROM ontology.event ORDER BY id".into(),
                     max_rows: Some(10),
                     timeout_ms: None,
@@ -1154,9 +1232,9 @@ sensitivity = "pii"
             .unwrap();
         assert_eq!(result["rows"][0]["id"], "1");
         assert_eq!(result["rows"][0]["alias"], "[REDACTED]");
-        let scalar = session.query(QueryRequest { sql: "SELECT (SELECT concat(secret, '') FROM ontology.event ORDER BY id LIMIT 1) AS derived".into(), max_rows: None, timeout_ms: None }, false).await.unwrap();
+        let scalar = session.query(QueryRequest { branch: None, sql: "SELECT (SELECT concat(secret, '') FROM ontology.event ORDER BY id LIMIT 1) AS derived".into(), max_rows: None, timeout_ms: None }, false).await.unwrap();
         assert_eq!(scalar["rows"][0]["derived"], "[REDACTED]");
-        let window = session.query(QueryRequest { sql: "SELECT id, first_value(concat(secret, '')) OVER (ORDER BY id) AS derived FROM ontology.event ORDER BY id".into(), max_rows: None, timeout_ms: None }, false).await.unwrap();
+        let window = session.query(QueryRequest { branch: None, sql: "SELECT id, first_value(concat(secret, '')) OVER (ORDER BY id) AS derived FROM ontology.event ORDER BY id".into(), max_rows: None, timeout_ms: None }, false).await.unwrap();
         assert_eq!(window["rows"][0]["id"], "1");
         assert_eq!(window["rows"][0]["derived"], "[REDACTED]");
     }
@@ -1166,6 +1244,7 @@ sensitivity = "pii"
         let session = AgentSession::demo().unwrap();
         let permit = session.gate.acquire().await.unwrap();
         let request = QueryRequest {
+            branch: None,
             sql: "SELECT 1 AS n".into(),
             max_rows: None,
             timeout_ms: Some(5),
