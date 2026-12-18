@@ -10,14 +10,15 @@ use adbc_core::options::{AdbcVersion, ObjectDepth, OptionConnection, OptionDatab
 use adbc_core::{Connection, Database, Driver, Optionable, Statement};
 use adbc_driver_manager::{ManagedConnection, ManagedDatabase, ManagedDriver};
 use arrow::array::{new_null_array, Array, ListArray, StringArray, StructArray};
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{DataType, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
 use datafusion::catalog::memory::{MemoryCatalogProvider, MemorySchemaProvider};
 use datafusion::catalog::{CatalogProvider, SchemaProvider, Session, TableProvider};
+use datafusion::common::ScalarValue;
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::execution::TaskContext;
-use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
+use datafusion::logical_expr::{Expr, Operator, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
 use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
@@ -25,6 +26,7 @@ use datafusion::prelude::SessionContext;
 use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio::time::{sleep_until, timeout_at, Instant};
 
+#[cfg(test)]
 const SOURCE_WORKERS: usize = 4;
 const BATCH_QUEUE: usize = 2;
 
@@ -72,6 +74,7 @@ pub struct AdbcSourceSettings {
     pub options: BTreeMap<String, String>,
     pub connection_options: BTreeMap<String, String>,
     pub timeout: Duration,
+    pub max_pool_size: usize,
 }
 
 // FFI Arrow buffers can outlive their session. Keep each trusted driver library
@@ -204,6 +207,7 @@ struct Runtime {
     engine: DriverEngine,
     database: ManagedDatabase,
     workers: Arc<Semaphore>,
+    idle: Mutex<Vec<ManagedConnection>>,
 }
 
 impl Runtime {
@@ -313,6 +317,7 @@ impl Runtime {
             engine,
             database,
             workers,
+            idle: Mutex::new(Vec::new()),
         })
     }
 
@@ -594,7 +599,14 @@ pub async fn register_source(ctx: &SessionContext, source: AdbcSourceSettings) -
         return Err(duplicate());
     }
     let deadline = deadline(&name, "table discovery", source.timeout)?;
-    let workers = Arc::new(Semaphore::new(SOURCE_WORKERS));
+    if source.max_pool_size == 0 {
+        return Err(source_error(
+            &name,
+            "configuration",
+            "max_pool_size must be positive",
+        ));
+    }
+    let workers = Arc::new(Semaphore::new(source.max_pool_size));
     let worker_slots = workers.clone();
     let (cancellation, cancel_on_drop) = oneshot::channel::<()>();
     let worker_name = name.clone();
@@ -668,18 +680,85 @@ impl std::fmt::Debug for AdbcTableProvider {
     }
 }
 
-fn filter_sql(dialect: IdentifierDialect, schema: &SchemaRef, filter: &Expr) -> Option<String> {
-    let (argument, predicate) = match filter {
-        Expr::IsNull(argument) => (argument, "IS NULL"),
-        Expr::IsNotNull(argument) => (argument, "IS NOT NULL"),
-        _ => return None,
+// Inexact rechecks cannot recover rows excluded by source semantics.  Only
+// PostgreSQL signed integer comparisons have a verified matching ordering here;
+// all other comparison types and drivers retain local evaluation.
+fn safe_postgres_integer_filter(schema: &SchemaRef, expr: &Expr) -> bool {
+    fn column(schema: &SchemaRef, expr: &Expr) -> bool {
+        match expr {
+            Expr::Column(c) => schema.field_with_name(&c.name).is_ok_and(|field| {
+                matches!(
+                    field.data_type(),
+                    DataType::Int16 | DataType::Int32 | DataType::Int64
+                )
+            }),
+            _ => false,
+        }
+    }
+    fn literal(expr: &Expr) -> bool {
+        matches!(
+            expr,
+            Expr::Literal(
+                ScalarValue::Int8(Some(_))
+                    | ScalarValue::Int16(Some(_))
+                    | ScalarValue::Int32(Some(_))
+                    | ScalarValue::Int64(Some(_)),
+                _
+            )
+        )
+    }
+    match expr {
+        Expr::BinaryExpr(e) if matches!(e.op, Operator::And | Operator::Or) => {
+            safe_postgres_integer_filter(schema, &e.left)
+                && safe_postgres_integer_filter(schema, &e.right)
+        }
+        Expr::BinaryExpr(e)
+            if matches!(
+                e.op,
+                Operator::Eq
+                    | Operator::NotEq
+                    | Operator::Lt
+                    | Operator::LtEq
+                    | Operator::Gt
+                    | Operator::GtEq
+            ) =>
+        {
+            (column(schema, &e.left) && literal(&e.right))
+                || (literal(&e.left) && column(schema, &e.right))
+        }
+        Expr::Between(e) => column(schema, &e.expr) && literal(&e.low) && literal(&e.high),
+        Expr::InList(e) => {
+            !e.list.is_empty() && column(schema, &e.expr) && e.list.iter().all(literal)
+        }
+        _ => false,
+    }
+}
+
+fn filter_sql(
+    dialect: IdentifierDialect,
+    engine: DriverEngine,
+    schema: &SchemaRef,
+    filter: &Expr,
+) -> Option<String> {
+    let null_filter = match filter {
+        Expr::IsNull(argument) => Some((argument, "IS NULL")),
+        Expr::IsNotNull(argument) => Some((argument, "IS NOT NULL")),
+        _ => None,
     };
-    let Expr::Column(column) = argument.as_ref() else {
-        return None;
-    };
-    let field = schema.field_with_name(&column.name).ok()?;
-    let column = dialect.quote(field.name())?;
-    Some(format!("{column} {predicate}"))
+    if let Some((argument, predicate)) = null_filter {
+        let Expr::Column(column) = argument.as_ref() else {
+            return None;
+        };
+        let field = schema.field_with_name(&column.name).ok()?;
+        return Some(format!("{} {predicate}", dialect.quote(field.name())?));
+    }
+    if engine == DriverEngine::PostgreSql
+        && matches!(dialect, IdentifierDialect::Ansi)
+        && safe_postgres_integer_filter(schema, filter)
+    {
+        return crate::pushdown::translate_filter(filter, crate::pushdown::SqlDialect::Postgres);
+    }
+    None
 }
 
 impl AdbcTableProvider {
@@ -718,7 +797,7 @@ impl AdbcTableProvider {
         };
         let predicates: Vec<_> = filters
             .iter()
-            .filter_map(|filter| filter_sql(dialect, &self.schema, filter))
+            .filter_map(|filter| filter_sql(dialect, self.runtime.engine, &self.schema, filter))
             .collect();
         let mut sql = format!("SELECT {columns} FROM {relation}");
         if !predicates.is_empty() {
@@ -745,7 +824,14 @@ impl TableProvider for AdbcTableProvider {
         Ok(filters
             .iter()
             .map(|filter| {
-                if filter_sql(self.runtime.config.dialect, &self.schema, filter).is_some() {
+                if filter_sql(
+                    self.runtime.config.dialect,
+                    self.runtime.engine,
+                    &self.schema,
+                    filter,
+                )
+                .is_some()
+                {
                     // DataFusion rechecks the predicate on the returned rows.
                     TableProviderFilterPushDown::Inexact
                 } else {
@@ -772,7 +858,19 @@ impl TableProvider for AdbcTableProvider {
                 "invalid source projection",
             ))
         })?);
-        let sql = self.scan_sql(&indices, filters).map_err(external)?;
+        let mut sql = self.scan_sql(&indices, filters).map_err(external)?;
+        // A pushed limit is safe only when DataFusion has no residual filter.
+        // Unknown ADBC engines may use different LIMIT syntax.
+        if filters.is_empty()
+            && matches!(
+                self.runtime.engine,
+                DriverEngine::PostgreSql | DriverEngine::Sqlite | DriverEngine::DuckDb
+            )
+        {
+            if let Some(limit) = limit {
+                sql.push_str(&format!(" LIMIT {limit}"));
+            }
+        }
         let partition = Arc::new(AdbcPartition {
             runtime: self.runtime.clone(),
             sql,
@@ -829,18 +927,26 @@ impl PartitionStream for AdbcPartition {
             }
         };
         let partition = self.clone();
+        let cancellation = Arc::new(Mutex::new(Cancellation::default()));
+        let worker_cancellation = cancellation.clone();
         let stream = stream_batches(
             config.name.clone(),
             deadline,
             self.runtime.workers.clone(),
-            move |sender| partition.read_batches(deadline, sender),
+            Some(cancellation),
+            move |sender| partition.read_batches(deadline, sender, worker_cancellation),
         );
         Box::pin(RecordBatchStreamAdapter::new(self.schema.clone(), stream))
     }
 }
 
 impl AdbcPartition {
-    fn read_batches(&self, deadline: Instant, sender: mpsc::Sender<RecordBatch>) -> Result<()> {
+    fn read_batches(
+        &self,
+        deadline: Instant,
+        sender: mpsc::Sender<RecordBatch>,
+        cancellation: Arc<Mutex<Cancellation>>,
+    ) -> Result<()> {
         let source = &self.runtime.config.name;
         let budget = WorkBudget {
             source,
@@ -848,12 +954,28 @@ impl AdbcPartition {
             deadline,
             cancelled: &|| sender.is_closed(),
         };
-        let mut connection = self.runtime.connection(&budget)?;
+        let mut connection = self
+            .runtime
+            .idle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop()
+            .map(Ok)
+            .unwrap_or_else(|| self.runtime.connection(&budget))?;
         budget.check()?;
         let mut statement = connection
             .new_statement()
             .map_err(|error| driver_error(source, "statement initialization", error.status))?;
         budget.check()?;
+        {
+            let mut state = cancellation
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.cancelled {
+                return Err(source_error(source, "scan", "source operation cancelled"));
+            }
+            state.handle = Some(statement.get_cancel_handle());
+        }
         statement
             .set_sql_query(&self.sql)
             .map_err(|error| driver_error(source, "scan planning", error.status))?;
@@ -900,10 +1022,50 @@ impl AdbcPartition {
                 )
             })?;
             if sender.blocking_send(batch).is_err() {
-                break;
+                return Err(source_error(source, "scan", "source operation cancelled"));
             }
         }
+        drop(reader);
+        let mut state = cancellation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.handle = None;
+        drop(statement);
+        // A cancelled call may still be unwinding on a driver thread. Never
+        // return that connection to the pool, or retain an open transaction.
+        if !state.cancelled
+            && !self
+                .runtime
+                .config
+                .connection_options
+                .get(OptionConnection::AutoCommit.as_ref())
+                .is_some_and(|value| value == "false")
+        {
+            self.runtime
+                .idle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(connection);
+        }
         Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Cancellation {
+    cancelled: bool,
+    handle: Option<Box<dyn adbc_core::CancelHandle>>,
+}
+
+fn cancel_scan(state: &Arc<Mutex<Cancellation>>) {
+    let mut state = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    state.cancelled = true;
+    if let Some(handle) = state.handle.take() {
+        tokio::task::spawn_blocking(move || {
+            let _ = handle.try_cancel();
+        });
     }
 }
 
@@ -917,6 +1079,7 @@ fn stream_batches(
     source: String,
     deadline: Instant,
     workers: Arc<Semaphore>,
+    cancellation: Option<Arc<Mutex<Cancellation>>>,
     work: impl FnOnce(mpsc::Sender<RecordBatch>) -> Result<()> + Send + 'static,
 ) -> impl futures::Stream<Item = DFResult<RecordBatch>> {
     let (sender, receiver) = mpsc::channel(BATCH_QUEUE);
@@ -933,8 +1096,8 @@ fn stream_batches(
         let worker_sender = sender.clone();
         let result = tokio::select! {
             biased;
-            _ = &mut stream_closed => return,
-            _ = sleep_until(deadline) => Err(timeout_error(&worker_source, "scan")),
+            _ = &mut stream_closed => { if let Some(cancellation) = &cancellation { cancel_scan(cancellation); } return; },
+            _ = sleep_until(deadline) => { if let Some(cancellation) = &cancellation { cancel_scan(cancellation); } Err(timeout_error(&worker_source, "scan")) },
             result = run_worker(workers, &worker_source, "scan", move || work(worker_sender)) => result,
         };
         let error = match result {
@@ -1010,6 +1173,57 @@ mod tests {
     const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
     #[test]
+    fn only_postgres_signed_integer_comparisons_are_pushed() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("number", DataType::Int64, true),
+            Field::new("text", DataType::Utf8, true),
+        ]));
+        let integer = col("number").gt(lit(10_i64));
+        assert!(filter_sql(
+            IdentifierDialect::Ansi,
+            DriverEngine::PostgreSql,
+            &schema,
+            &integer
+        )
+        .is_some());
+        assert!(filter_sql(
+            IdentifierDialect::Ansi,
+            DriverEngine::Sqlite,
+            &schema,
+            &integer
+        )
+        .is_none());
+        assert!(filter_sql(
+            IdentifierDialect::Ansi,
+            DriverEngine::PostgreSql,
+            &schema,
+            &col("text").eq(lit("x"))
+        )
+        .is_none());
+        assert!(filter_sql(
+            IdentifierDialect::Ansi,
+            DriverEngine::PostgreSql,
+            &schema,
+            &col("missing").eq(lit(1_i64))
+        )
+        .is_none());
+        assert!(filter_sql(
+            IdentifierDialect::Ansi,
+            DriverEngine::PostgreSql,
+            &schema,
+            &integer.clone().or(col("text").eq(lit("x")))
+        )
+        .is_none());
+        assert!(filter_sql(
+            IdentifierDialect::Ansi,
+            DriverEngine::PostgreSql,
+            &schema,
+            &col("number").between(lit(1_i64), lit(5_i64))
+        )
+        .is_some());
+    }
+
+    #[test]
     fn identifiers_are_quoted_in_each_dialect() {
         assert_eq!(
             IdentifierDialect::Ansi.quote("a\"b").as_deref(),
@@ -1036,7 +1250,14 @@ mod tests {
     fn pushdown_only_accepts_null_checks_on_known_columns() {
         let schema = Arc::new(Schema::new(vec![Field::new("a\"b", DataType::Int64, true)]));
         let known = col(Column::from_name("a\"b"));
-        let translate = |filter: Expr| filter_sql(IdentifierDialect::Ansi, &schema, &filter);
+        let translate = |filter: Expr| {
+            filter_sql(
+                IdentifierDialect::Ansi,
+                DriverEngine::Other,
+                &schema,
+                &filter,
+            )
+        };
         assert_eq!(
             translate(known.clone().is_null()).as_deref(),
             Some("\"a\"\"b\" IS NULL")
@@ -1104,6 +1325,7 @@ mod tests {
             "fixture".into(),
             Instant::now() + Duration::from_millis(25),
             workers.clone(),
+            None,
             |_| {
                 panic!("a fifth worker ran while all permits were occupied");
             },
@@ -1133,6 +1355,7 @@ mod tests {
             "fixture".into(),
             Instant::now() + Duration::from_secs(1),
             Arc::new(Semaphore::new(SOURCE_WORKERS)),
+            None,
             move |sender| {
                 let batch = RecordBatch::new_empty(Arc::new(Schema::empty()));
                 for _ in 0..BATCH_QUEUE {
@@ -1152,6 +1375,52 @@ mod tests {
         let error = stream.next().await.unwrap().unwrap_err();
         assert!(error.to_string().contains("source operation timed out"));
         assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn deadline_and_dropped_stream_attempt_driver_cancellation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Probe(Arc<AtomicUsize>);
+        impl adbc_core::CancelHandle for Probe {
+            fn try_cancel(&self) -> adbc_core::error::Result<()> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        for drop_stream in [false, true] {
+            let count = Arc::new(AtomicUsize::new(0));
+            let state = Arc::new(Mutex::new(Cancellation {
+                cancelled: false,
+                handle: Some(Box::new(Probe(count.clone()))),
+            }));
+            let (started, started_rx) = oneshot::channel();
+            let (release, release_rx) = std::sync::mpsc::channel();
+            let stream = stream_batches(
+                "fixture".into(),
+                Instant::now() + Duration::from_millis(100),
+                Arc::new(Semaphore::new(1)),
+                Some(state),
+                move |_| {
+                    let _ = started.send(());
+                    let _ = release_rx.recv();
+                    Ok(())
+                },
+            );
+            let mut stream = Some(Box::pin(stream));
+            timeout(TEST_TIMEOUT, started_rx).await.unwrap().unwrap();
+            if drop_stream {
+                drop(stream.take());
+            }
+            timeout(TEST_TIMEOUT, async {
+                while count.load(Ordering::SeqCst) == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            release.send(()).unwrap();
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+        }
     }
 
     #[test]
@@ -1180,6 +1449,7 @@ mod tests {
                 options: BTreeMap::new(),
                 connection_options: BTreeMap::new(),
                 timeout,
+                max_pool_size: 4,
             },
             Arc::new(Semaphore::new(SOURCE_WORKERS)),
             &budget,
@@ -1193,5 +1463,36 @@ mod tests {
             .set_sql_query("CREATE TABLE rejected (id INTEGER)")
             .unwrap();
         assert!(statement.execute_update().is_err());
+        drop(statement);
+        drop(connection);
+        let runtime = Arc::new(runtime);
+        let partition = AdbcPartition {
+            runtime: runtime.clone(),
+            sql: "SELECT 1 AS value".into(),
+            schema: Arc::new(Schema::new(vec![Field::new(
+                "value",
+                DataType::Int64,
+                true,
+            )])),
+            empty_projection: false,
+        };
+        let scan = |partition: &AdbcPartition| {
+            let (sender, _receiver) = mpsc::channel(BATCH_QUEUE);
+            partition.read_batches(
+                Instant::now() + timeout,
+                sender,
+                Arc::new(Mutex::new(Cancellation::default())),
+            )
+        };
+        scan(&partition).unwrap();
+        assert_eq!(runtime.idle.lock().unwrap().len(), 1);
+        scan(&partition).unwrap();
+        assert_eq!(runtime.idle.lock().unwrap().len(), 1);
+        let invalid = AdbcPartition {
+            sql: "SELECT invalid FROM missing_table".into(),
+            ..partition
+        };
+        assert!(scan(&invalid).is_err());
+        assert!(runtime.idle.lock().unwrap().is_empty());
     }
 }
