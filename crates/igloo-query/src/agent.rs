@@ -420,7 +420,8 @@ impl AgentSession {
 
     pub fn capabilities(&self) -> Value {
         json!({"ok": true, "contract_version": "1", "engine": "igloo", "version": env!("CARGO_PKG_VERSION"),
-            "demo": self.demo, "ontology_loaded": self.engine.ontology().is_some(), "semantic_tools": ["igloo_ontology_graph", "igloo_query_entity", "igloo_traverse"], "read_only": true, "sql_dialect": "DataFusion 55",
+            "demo": self.demo, "ontology_loaded": self.engine.ontology().is_some(), "semantic_tools": ["igloo_ontology_graph", "igloo_query_entity", "igloo_traverse"], "read_only": true, "read_only_scope": "main and configured sources", "sql_dialect": "DataFusion 54",
+            "branching": {"available": self.demo, "scope": "demo sample_events only; process-local and non-durable", "supported_writes": ["literal INSERT", "event UPDATE by id", "DELETE by id"], "configured_sources": false},
             "max_rows": MAX_ROWS, "default_max_rows": 100, "max_timeout_ms": MAX_TIMEOUT_MS,
             "default_timeout_ms": DEFAULT_TIMEOUT_MS, "max_response_bytes": MAX_RESPONSE_BYTES,
             "max_sql_bytes": MAX_SQL_BYTES, "cache": "bypass", "int64_encoding": "decimal_string",
@@ -523,7 +524,7 @@ impl AgentSession {
                 Self::plan_in_context(&ctx, &request.sql).await?
             } else { self.plan(&request.sql).await? };
             if explain {
-                return bounded(json!({"ok": true, "plan": df.logical_plan().display_indent_schema().to_string(), "executed": false, "demo": self.demo}));
+                return bounded(json!({"ok": true, "plan": df.logical_plan().display_indent_schema().to_string(), "executed": false, "demo": self.demo, "result_row_bound": max_rows, "cost_estimate": null, "cost_note": "Upstream cost and scan rows are not estimated."}));
             }
             self.execute_bounded(df, max_rows, started).await
         }).await.map_err(|_| AgentError::new("timeout", "Query exceeded its time budget.", "Use filters, fewer columns, or an aggregate; upstream PostgreSQL work may continue."))?
