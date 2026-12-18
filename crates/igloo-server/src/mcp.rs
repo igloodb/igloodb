@@ -440,6 +440,28 @@ mod branch_tests {
                 }))
                 .await
         }
+        assert_ne!(
+            query(
+                &service,
+                "CREATE TABLE branch_copy AS SELECT * FROM sample_events",
+                Some("first")
+            )
+            .await
+            .is_error,
+            Some(true)
+        );
+        assert_ne!(
+            query(&service, "SELECT * FROM branch_copy", Some("first"))
+                .await
+                .is_error,
+            Some(true)
+        );
+        assert_eq!(
+            query(&service, "SELECT * FROM branch_copy", None)
+                .await
+                .is_error,
+            Some(true)
+        );
         let read = "SELECT id FROM sample_events ORDER BY id";
         let before = query(&service, read, None)
             .await
