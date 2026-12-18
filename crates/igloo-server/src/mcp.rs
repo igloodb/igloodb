@@ -392,4 +392,88 @@ mod branch_tests {
             .await;
         assert_ne!(dropped.is_error, Some(true));
     }
+    #[tokio::test]
+    async fn branch_mcp_mutations_do_not_change_main_or_second_branch() {
+        let session = AgentSession::demo_with_ontology_path(None).await.unwrap();
+        let service = IglooMcp::new(session);
+        for name in ["first", "second"] {
+            let response = service
+                .igloo_branch_create(Parameters(BranchCreateRequest {
+                    name: name.to_owned(),
+                    from: None,
+                    ttl_seconds: None,
+                    max_bytes: None,
+                }))
+                .await;
+            assert_ne!(response.is_error, Some(true));
+        }
+        async fn query(service: &IglooMcp, sql: &str, branch: Option<&str>) -> CallToolResult {
+            service
+                .igloo_query(Parameters(QueryRequest {
+                    sql: sql.to_owned(),
+                    max_rows: None,
+                    timeout_ms: None,
+                    branch: branch.map(str::to_owned),
+                }))
+                .await
+        }
+        let read = "SELECT id FROM sample_events ORDER BY id";
+        let before = query(&service, read, None)
+            .await
+            .structured_content
+            .unwrap()["rows"]
+            .clone();
+        for sql in [
+            "INSERT INTO sample_events VALUES (5, 'safe', 7)",
+            "DELETE FROM sample_events WHERE id = 1",
+        ] {
+            assert_ne!(
+                query(&service, sql, Some("first")).await.is_error,
+                Some(true)
+            );
+        }
+        let changed = query(&service, read, Some("first"))
+            .await
+            .structured_content
+            .unwrap()["rows"]
+            .clone();
+        assert_ne!(changed, before);
+        assert_eq!(
+            query(&service, read, None)
+                .await
+                .structured_content
+                .unwrap()["rows"],
+            before
+        );
+        assert_eq!(
+            query(&service, read, Some("second"))
+                .await
+                .structured_content
+                .unwrap()["rows"],
+            before
+        );
+        let diff = service
+            .igloo_branch_diff(Parameters(BranchDiffRequest {
+                branch: "first".into(),
+                table: None,
+                sample_limit: None,
+            }))
+            .await;
+        assert_ne!(diff.is_error, Some(true));
+        let proposal = service
+            .igloo_branch_propose_merge(Parameters(BranchRequest {
+                branch: "first".into(),
+            }))
+            .await;
+        assert_eq!(proposal.is_error, Some(true));
+        assert_ne!(
+            service
+                .igloo_branch_drop(Parameters(BranchRequest {
+                    branch: "first".into()
+                }))
+                .await
+                .is_error,
+            Some(true)
+        );
+    }
 }
