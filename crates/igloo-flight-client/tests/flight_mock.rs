@@ -18,6 +18,18 @@ use tonic::{Request, Response, Status};
 struct Mock {
     queries: Arc<Mutex<Vec<String>>>,
 }
+fn authenticate<T>(request: &Request<T>) -> Result<(), Status> {
+    if request
+        .metadata()
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        == Some("Bearer test-secret")
+    {
+        Ok(())
+    } else {
+        Err(Status::unauthenticated("test-secret rejected"))
+    }
+}
 fn schema() -> Schema {
     Schema::new(vec![
         Field::new("n", DataType::Int64, false),
@@ -52,16 +64,18 @@ impl FlightSqlService for Mock {
     async fn get_flight_info_tables(
         &self,
         query: CommandGetTables,
-        _request: Request<FlightDescriptor>,
+        request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
+        authenticate(&request)?;
         let ticket = Ticket::new(query.as_any().encode_to_vec());
         Ok(Response::new(info(ticket, 1)))
     }
     async fn do_get_tables(
         &self,
         query: CommandGetTables,
-        _request: Request<Ticket>,
+        request: Request<Ticket>,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
+        authenticate(&request)?;
         let mut builder: arrow_flight::sql::metadata::GetTablesBuilder = query.into();
         builder
             .append("", "public", "numbers", "TABLE", &schema())
@@ -71,8 +85,9 @@ impl FlightSqlService for Mock {
     async fn get_flight_info_statement(
         &self,
         query: CommandStatementQuery,
-        _request: Request<FlightDescriptor>,
+        request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
+        authenticate(&request)?;
         self.queries.lock().unwrap().push(query.query);
         let ticket = Ticket::new(
             TicketStatementQuery {
@@ -86,8 +101,9 @@ impl FlightSqlService for Mock {
     async fn do_get_statement(
         &self,
         _query: TicketStatementQuery,
-        _request: Request<Ticket>,
+        request: Request<Ticket>,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
+        authenticate(&request)?;
         let full = self
             .queries
             .lock()
@@ -123,12 +139,25 @@ async fn discovers_tables_and_streams_partitions_with_local_filter() {
             .unwrap();
     });
     let ctx = datafusion::prelude::SessionContext::new();
+    let rejected = register_source(
+        &ctx,
+        FlightSqlSourceSettings {
+            name: "remote".into(),
+            endpoint: format!("http://{address}"),
+            bearer_token: Some("wrong-token".into()),
+            tls: None,
+            dialect: SqlDialect::Ansi,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(!rejected.to_string().contains("test-secret"));
     register_source(
         &ctx,
         FlightSqlSourceSettings {
             name: "remote".into(),
             endpoint: format!("http://{address}"),
-            bearer_token: None,
+            bearer_token: Some("test-secret".into()),
             tls: None,
             dialect: SqlDialect::Ansi,
         },

@@ -63,4 +63,24 @@ class ProducerTest {
       }
     }
   }
+  @Test void enforcesArrowAllocatorBudget() throws Exception {
+    String url = "jdbc:h2:mem:flightmemory;DB_CLOSE_DELAY=-1";
+    try (var connection = DriverManager.getConnection(url, "", ""); var stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE metrics(item_no INTEGER)");
+      stmt.execute("INSERT INTO metrics SELECT X FROM SYSTEM_RANGE(1, 2048)");
+    }
+    try (var networkAllocator = new RootAllocator(32 * 1024 * 1024);
+         var producerAllocator = new RootAllocator(1024);
+         var producer = new Main.Producer(url, 4096, producerAllocator, Location.forGrpcInsecure("127.0.0.1", 0));
+         var server = org.apache.arrow.flight.FlightServer.builder(networkAllocator, Location.forGrpcInsecure("127.0.0.1", 0), producer).build().start();
+         var client = org.apache.arrow.flight.FlightClient.builder(networkAllocator, Location.forGrpcInsecure("127.0.0.1", server.getPort())).build();
+         var sql = new org.apache.arrow.flight.sql.FlightSqlClient(client)) {
+      var results = sql.execute("SELECT item_no FROM metrics");
+      assertThrows(RuntimeException.class, () -> {
+        try (var stream = client.getStream(results.getEndpoints().get(0).getTicket())) {
+          while (stream.next()) { /* consume until budget failure */ }
+        }
+      });
+    }
+  }
 }
