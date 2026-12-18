@@ -274,6 +274,35 @@ impl DataFusionEngine {
         Self::register_postgres_sources(&ctx, &config.postgres_sources, true).await?;
         crate::adbc_source::register(&ctx, &config.adbc_sources).await?;
         for source in &config.flight_sql_sources {
+            let read_pem = |path: &Option<std::path::PathBuf>| -> Result<Option<Vec<u8>>> {
+                path.as_ref()
+                    .map(|p| {
+                        std::fs::read(p).map_err(|_| {
+                            IglooError::Config(
+                                "Flight SQL TLS credential file could not be read".into(),
+                            )
+                        })
+                    })
+                    .transpose()
+            };
+            let tls = if source.endpoint.starts_with("https://") {
+                Some(igloo_flight_client::FlightSqlTlsSettings {
+                    ca_pem: read_pem(&source.tls_ca_file)?,
+                    client_cert_pem: read_pem(&source.tls_client_cert_file)?,
+                    client_key_pem: read_pem(&source.tls_client_key_file)?,
+                    domain_name: source.tls_domain_name.clone(),
+                })
+            } else if source.tls_ca_file.is_some()
+                || source.tls_client_cert_file.is_some()
+                || source.tls_client_key_file.is_some()
+                || source.tls_domain_name.is_some()
+            {
+                return Err(IglooError::Config(
+                    "Flight SQL TLS settings require an https endpoint".into(),
+                ));
+            } else {
+                None
+            };
             let settings = igloo_flight_client::FlightSqlSourceSettings {
                 name: source.name.clone(),
                 endpoint: source.endpoint.clone(),
@@ -282,7 +311,7 @@ impl DataFusionEngine {
                     source.name.to_ascii_uppercase()
                 ))
                 .ok(),
-                tls: None,
+                tls,
                 dialect: igloo_adbc::pushdown::SqlDialect::Ansi,
             };
             igloo_flight_client::register_source(&ctx, settings).await?;

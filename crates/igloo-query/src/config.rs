@@ -235,6 +235,10 @@ pub struct ParquetCacheConfig {
 pub struct FlightSqlSource {
     pub name: String,
     pub endpoint: String,
+    pub tls_ca_file: Option<PathBuf>,
+    pub tls_client_cert_file: Option<PathBuf>,
+    pub tls_client_key_file: Option<PathBuf>,
+    pub tls_domain_name: Option<String>,
 }
 
 impl std::fmt::Debug for FlightSqlSource {
