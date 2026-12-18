@@ -101,6 +101,9 @@ impl BranchManager {
         }
         if meta.name.is_empty()
             || meta.name == "main"
+            || meta.name == "."
+            || meta.name == ".."
+            || meta.parent != "main"
             || meta.name.contains(['/', '\\'])
             || meta.max_bytes == 0
             || meta
@@ -953,7 +956,16 @@ impl datafusion::datasource::TableProvider for FederatedOverlayTableProvider {
         filters: &[datafusion::logical_expr::Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
-        self.manager.get(&self.branch).await?;
+        let branches = self.manager.branches.lock().await;
+        let meta = branches.get(&self.branch).ok_or_else(invalid)?;
+        if meta.created_at_epoch_s.saturating_add(meta.ttl_seconds) <= now()? {
+            return Err(invalid());
+        }
+        if !matches!(meta.mode, BranchMode::FederatedOverlay) {
+            return Err(DataFusionError::NotImplemented(
+                "Iceberg branch references require a branch-aware base provider".into(),
+            ));
+        }
         let changes = self
             .manager
             .store
