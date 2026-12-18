@@ -105,6 +105,40 @@ mod tests {
     use datafusion::prelude::{col, lit};
 
     #[test]
+    fn escapes_identifier_delimiters_by_dialect() {
+        use datafusion::common::Column;
+        let expression = |name| col(Column::from_name(name)).is_null();
+        for dialect in [
+            SqlDialect::Ansi,
+            SqlDialect::Postgres,
+            SqlDialect::Snowflake,
+        ] {
+            assert_eq!(
+                translate_filter(&expression("a\"b"), dialect).as_deref(),
+                Some("(\"a\"\"b\" IS NULL)")
+            );
+        }
+        for dialect in [SqlDialect::Mysql, SqlDialect::Databricks] {
+            assert_eq!(
+                translate_filter(&expression("a`b"), dialect).as_deref(),
+                Some("(`a``b` IS NULL)")
+            );
+        }
+        assert_eq!(
+            translate_filter(&expression("a]b"), SqlDialect::Mssql).as_deref(),
+            Some("([a]]b] IS NULL)")
+        );
+        assert_eq!(
+            translate_filter(&expression("a`b"), SqlDialect::BigQuery),
+            None
+        );
+        assert_eq!(
+            translate_filter(&expression("name"), SqlDialect::BigQuery).as_deref(),
+            Some("(`name` IS NULL)")
+        );
+    }
+
+    #[test]
     fn quotes_all_dialects_and_rejects_unsafe_strings() {
         for dialect in [
             SqlDialect::Ansi,

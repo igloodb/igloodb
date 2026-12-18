@@ -208,6 +208,8 @@ struct Runtime {
     database: ManagedDatabase,
     workers: Arc<Semaphore>,
     idle: Mutex<Vec<ManagedConnection>>,
+    #[cfg(test)]
+    connection_attempts: std::sync::atomic::AtomicUsize,
 }
 
 impl Runtime {
@@ -318,6 +320,8 @@ impl Runtime {
             database,
             workers,
             idle: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            connection_attempts: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -344,6 +348,9 @@ impl Runtime {
     }
 
     fn connection(&self, budget: &WorkBudget<'_>) -> Result<ManagedConnection> {
+        #[cfg(test)]
+        self.connection_attempts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let options = self.config.connection_options.iter().map(|(key, value)| {
             (
                 OptionConnection::from(key.as_str()),
@@ -1486,13 +1493,33 @@ mod tests {
         };
         scan(&partition).unwrap();
         assert_eq!(runtime.idle.lock().unwrap().len(), 1);
+        let attempts = runtime
+            .connection_attempts
+            .load(std::sync::atomic::Ordering::SeqCst);
         scan(&partition).unwrap();
         assert_eq!(runtime.idle.lock().unwrap().len(), 1);
+        assert_eq!(
+            runtime
+                .connection_attempts
+                .load(std::sync::atomic::Ordering::SeqCst),
+            attempts,
+            "second scan must reuse the existing connection"
+        );
         let invalid = AdbcPartition {
+            runtime: runtime.clone(),
+            schema: partition.schema.clone(),
             sql: "SELECT invalid FROM missing_table".into(),
-            ..partition
+            empty_projection: false,
         };
         assert!(scan(&invalid).is_err());
         assert!(runtime.idle.lock().unwrap().is_empty());
+        scan(&partition).unwrap();
+        assert_eq!(
+            runtime
+                .connection_attempts
+                .load(std::sync::atomic::Ordering::SeqCst),
+            attempts + 1,
+            "eviction must require a new physical connection"
+        );
     }
 }
