@@ -59,7 +59,7 @@ public final class Main {
     public void close() { try { result.close(); } catch (Exception ignored) {} try { statement.close(); } catch (Exception ignored) {} try { connection.close(); } catch (Exception ignored) {} }
   }
 
-  private static final class Producer extends NoOpFlightSqlProducer implements AutoCloseable {
+  static final class Producer extends NoOpFlightSqlProducer implements AutoCloseable {
     private final String url; private final int batchSize; private final RootAllocator allocator; private final Location location;
     private final ConcurrentHashMap<String, Pending> pending = new ConcurrentHashMap<>();
     private final java.util.concurrent.ScheduledExecutorService cleaner = Executors.newSingleThreadScheduledExecutor();
