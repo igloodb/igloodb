@@ -201,6 +201,141 @@ impl BranchManager {
         Ok(expected_revision + 1)
     }
 
+    /// Insert rows into an already materialized branch table.
+    pub async fn insert_batches(
+        &self,
+        branch: &str,
+        table: &str,
+        revision: usize,
+        rows: datafusion::arrow::record_batch::RecordBatch,
+    ) -> Result<usize> {
+        self.mutate(branch, table, revision, Some(rows), None, false)
+            .await
+    }
+    /// Delete rows by exact UTF-8 primary keys.
+    pub async fn delete_keys(
+        &self,
+        branch: &str,
+        table: &str,
+        revision: usize,
+        keys: Vec<String>,
+    ) -> Result<usize> {
+        self.mutate(branch, table, revision, None, Some(keys), false)
+            .await
+    }
+    /// Replace rows identified by their unchanged primary keys.
+    pub async fn update_rows(
+        &self,
+        branch: &str,
+        table: &str,
+        revision: usize,
+        rows: datafusion::arrow::record_batch::RecordBatch,
+    ) -> Result<usize> {
+        self.mutate(branch, table, revision, Some(rows), None, true)
+            .await
+    }
+    async fn mutate(
+        &self,
+        branch: &str,
+        table: &str,
+        revision: usize,
+        rows: Option<datafusion::arrow::record_batch::RecordBatch>,
+        delete: Option<Vec<String>>,
+        update: bool,
+    ) -> Result<usize> {
+        use datafusion::arrow::array::{Array, BooleanArray, StringArray};
+        let lock = self.table_lock(branch, table).await;
+        let _guard = lock.lock().await;
+        let branches = self.branches.lock().await;
+        let meta = branches.get(branch).ok_or_else(invalid)?;
+        if meta.created_at_epoch_s.saturating_add(meta.ttl_seconds) <= now()?
+            || !matches!(meta.mode, BranchMode::FederatedOverlay)
+        {
+            return Err(invalid());
+        }
+        let policies = self.table_keys.lock().await;
+        let key = policies
+            .get(&(branch.to_owned(), table.to_owned()))
+            .ok_or_else(invalid)?;
+        let changes = self.store.load_ordered(branch, table).await?;
+        if changes.len() != revision {
+            return Err(DataFusionError::Execution(
+                "branch revision conflict".into(),
+            ));
+        }
+        let current = match changes.last() {
+            Some(igloo_storage::overlay::OrderedMutation::Initialize { after, .. })
+            | Some(igloo_storage::overlay::OrderedMutation::Replace { after }) => after,
+            _ => return Err(invalid()),
+        };
+        if changes.iter().skip(1).any(|change| {
+            !matches!(
+                change,
+                igloo_storage::overlay::OrderedMutation::Replace { .. }
+            )
+        }) {
+            return Err(invalid());
+        }
+        let schema = current.schema();
+        let index = schema.index_of(key).map_err(|_| invalid())?;
+        let existing = current
+            .column(index)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(invalid)?;
+        if existing.null_count() != 0 {
+            return Err(invalid());
+        }
+        let mut affected: std::collections::HashSet<String> =
+            delete.unwrap_or_default().into_iter().collect();
+        if let Some(ref batch) = rows {
+            if batch.schema() != schema {
+                return Err(invalid());
+            }
+            let input = batch
+                .column(index)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .ok_or_else(invalid)?;
+            if input.null_count() != 0 {
+                return Err(invalid());
+            }
+            let input_keys: std::collections::HashSet<String> =
+                input.iter().flatten().map(str::to_owned).collect();
+            if input_keys.len() != input.len() || input_keys.contains("") {
+                return Err(invalid());
+            }
+            if update {
+                affected = input_keys;
+            }
+        }
+        let current_keys: std::collections::HashSet<_> =
+            existing.iter().flatten().map(str::to_owned).collect();
+        if update && !affected.is_subset(&current_keys) {
+            return Err(invalid());
+        }
+        let mask: BooleanArray = existing
+            .iter()
+            .map(|value| Some(value.is_some_and(|v| !affected.contains(v))))
+            .collect();
+        let kept = datafusion::arrow::compute::filter_record_batch(current, &mask)?;
+        let mut batches = vec![kept];
+        if let Some(batch) = rows {
+            batches.push(batch);
+        }
+        let after = datafusion::arrow::compute::concat_batches(&schema, &batches)?;
+        TrustedMemorySnapshot::try_new(schema, vec![after.clone()], key.clone())?;
+        self.store
+            .append_ordered(
+                branch,
+                table,
+                igloo_storage::overlay::OrderedMutation::Replace { after },
+                meta.max_bytes,
+            )
+            .await?;
+        Ok(revision + 1)
+    }
+
     /// Computes net key insertions and deletions from materialized snapshots.
     pub async fn compute_branch_diff(&self, branch: &str) -> Result<BranchDiff> {
         use datafusion::arrow::array::{Array, StringArray};
@@ -365,6 +500,89 @@ mod tests {
         datatypes::{DataType, Field, Schema},
         record_batch::RecordBatch,
     };
+    #[tokio::test]
+    async fn mutations_change_only_materialized_branch_rows() {
+        use igloo_storage::overlay::ObjectStoreOverlayStore;
+        use object_store::{memory::InMemory, path::Path};
+        let manager = BranchManager::new(Arc::new(ObjectStoreOverlayStore::new(
+            Arc::new(InMemory::new()),
+            Path::from("test"),
+        )));
+        manager
+            .create(BranchMeta {
+                name: "b".into(),
+                parent: "main".into(),
+                created_at_epoch_s: now().unwrap(),
+                ttl_seconds: 3600,
+                max_bytes: 1_000_000,
+                mode: BranchMode::FederatedOverlay,
+            })
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("value", DataType::Utf8, false),
+        ]));
+        let batch = |id, value| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(StringArray::from(vec![id])),
+                    Arc::new(StringArray::from(vec![value])),
+                ],
+            )
+            .unwrap()
+        };
+        let original = batch("a", "old");
+        let before =
+            TrustedMemorySnapshot::try_new(schema.clone(), vec![original.clone()], "id".into())
+                .unwrap();
+        manager
+            .commit_first_snapshot("b", "t", &before, &before)
+            .await
+            .unwrap();
+        let r = manager
+            .insert_batches("b", "t", 1, batch("b", "new"))
+            .await
+            .unwrap();
+        let r = manager
+            .update_rows("b", "t", r, batch("a", "updated"))
+            .await
+            .unwrap();
+        let r = manager
+            .delete_keys("b", "t", r, vec!["b".into()])
+            .await
+            .unwrap();
+        assert!(manager
+            .delete_keys("b", "t", r - 1, vec!["a".into()])
+            .await
+            .is_err());
+        let changes = manager.store.load_ordered("b", "t").await.unwrap();
+        let Some(igloo_storage::overlay::OrderedMutation::Replace { after }) = changes.last()
+        else {
+            panic!("expected snapshot");
+        };
+        assert_eq!(after.num_rows(), 1);
+        assert_eq!(
+            after
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .value(0),
+            "updated"
+        );
+        assert_eq!(
+            original
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .value(0),
+            "old"
+        );
+    }
+
     #[tokio::test]
     async fn expired_branch_is_reclaimed() {
         use igloo_storage::overlay::ObjectStoreOverlayStore;

@@ -120,12 +120,18 @@ fn encode(batches: &[RecordBatch]) -> Result<Bytes> {
     Ok(Bytes::from(writer.into_inner().map_err(fail)?))
 }
 fn decode(bytes: Bytes) -> Result<Vec<RecordBatch>> {
-    ParquetRecordBatchReaderBuilder::try_new(bytes)
-        .map_err(fail)?
+    let builder = ParquetRecordBatchReaderBuilder::try_new(bytes).map_err(fail)?;
+    let schema = builder.schema().clone();
+    let batches: Vec<_> = builder
         .build()
         .map_err(fail)?
         .map(|b| b.map_err(fail))
-        .collect()
+        .collect::<Result<_>>()?;
+    if batches.is_empty() {
+        Ok(vec![RecordBatch::new_empty(schema)])
+    } else {
+        Ok(batches)
+    }
 }
 impl ObjectStoreOverlayStore {
     pub fn new(store: Arc<dyn ObjectStore>, prefix: Path) -> Self {
@@ -194,8 +200,7 @@ impl OverlayStore for ObjectStoreOverlayStore {
         let table = self.table_path(branch_id, table_key)?;
         let prefix = table.join("ordered");
         if let OrderedMutation::Initialize { before, after } = &mutation {
-            if before.schema() != after.schema() || before.num_rows() == 0 || after.num_rows() == 0
-            {
+            if before.schema() != after.schema() {
                 return Err(DataFusionError::Execution(
                     "snapshot schema mismatch".into(),
                 ));
@@ -244,9 +249,8 @@ impl OverlayStore for ObjectStoreOverlayStore {
                 f.location
                     .filename()
                     .is_some_and(|n| n.ends_with("_init.bin"))
-            }) || after.num_rows() == 0
-            {
-                return Err(fail("snapshot is not initialized or is empty"));
+            }) {
+                return Err(fail("snapshot is not initialized"));
             }
             let data = encode(std::slice::from_ref(after))?;
             if self
@@ -560,6 +564,39 @@ impl OverlayStore for ObjectStoreOverlayStore {
 mod tests {
     use super::*;
     use object_store::memory::InMemory;
+
+    #[tokio::test]
+    async fn empty_snapshots_round_trip() {
+        let storage = ObjectStoreOverlayStore::new(Arc::new(InMemory::new()), Path::from("test"));
+        let schema = Arc::new(Schema::new(vec![Field::new("key", DataType::Utf8, false)]));
+        let empty = RecordBatch::new_empty(schema);
+        storage
+            .append_ordered(
+                "b",
+                "t",
+                OrderedMutation::Initialize {
+                    before: empty.clone(),
+                    after: empty.clone(),
+                },
+                u64::MAX,
+            )
+            .await
+            .unwrap();
+        storage
+            .append_ordered(
+                "b",
+                "t",
+                OrderedMutation::Replace { after: empty },
+                u64::MAX,
+            )
+            .await
+            .unwrap();
+        let events = storage.load_ordered("b", "t").await.unwrap();
+        assert!(
+            matches!(&events[0], OrderedMutation::Initialize { before, after } if before.num_rows() == 0 && after.num_rows() == 0)
+        );
+        assert!(matches!(&events[1], OrderedMutation::Replace { after } if after.num_rows() == 0));
+    }
 
     #[tokio::test]
     async fn initialize_commits_both_states_atomically() {
