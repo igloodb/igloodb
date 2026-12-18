@@ -117,20 +117,21 @@ pub async fn get_tables(
         .map_err(|_| DataFusionError::Execution("Flight SQL table discovery failed".into()))
 }
 
-fn endpoint_settings(
+fn endpoint_candidates(
     settings: &FlightSqlSourceSettings,
     locations: &[arrow_flight::Location],
-) -> Result<FlightSqlSourceSettings> {
-    if locations.is_empty()
-        || locations
-            .iter()
-            .any(|location| location.uri == "arrow-flight-reuse-connection://?")
-    {
-        return Ok(settings.clone());
+) -> Result<Vec<FlightSqlSourceSettings>> {
+    if locations.is_empty() {
+        return Ok(vec![settings.clone()]);
     }
     let source = url::Url::parse(&settings.endpoint)
         .map_err(|_| DataFusionError::Execution("Invalid Flight SQL source endpoint".into()))?;
+    let mut candidates = Vec::new();
     for location in locations {
+        if location.uri == "arrow-flight-reuse-connection://?" {
+            candidates.push(settings.clone());
+            continue;
+        }
         let normalized = if let Some(rest) = location.uri.strip_prefix("grpc+tcp://") {
             format!("http://{rest}")
         } else if let Some(rest) = location.uri.strip_prefix("grpc+tls://") {
@@ -165,10 +166,32 @@ fn endpoint_settings(
         }
         let mut selected = settings.clone();
         selected.endpoint = target.to_string();
-        return Ok(selected);
+        candidates.push(selected);
+    }
+    if candidates.is_empty() {
+        Err(DataFusionError::Execution(
+            "No safe Flight SQL endpoint location".into(),
+        ))
+    } else {
+        Ok(candidates)
+    }
+}
+
+async fn open_ticket(
+    candidates: &[FlightSqlSourceSettings],
+    ticket: arrow_flight::Ticket,
+) -> Result<arrow_flight::decode::FlightRecordBatchStream> {
+    for candidate in candidates {
+        let mut client = match connect(candidate).await {
+            Ok(client) => client,
+            Err(_) => continue,
+        };
+        if let Ok(stream) = client.do_get(ticket.clone()).await {
+            return Ok(stream);
+        }
     }
     Err(DataFusionError::Execution(
-        "No safe Flight SQL endpoint location".into(),
+        "Flight SQL stream request failed at all safe locations".into(),
     ))
 }
 
@@ -180,15 +203,12 @@ pub async fn collect_local_endpoints(
     use futures::{future::try_join_all, TryStreamExt};
     let mut tasks = Vec::with_capacity(info.endpoint.len());
     for endpoint in info.endpoint {
-        let selected = endpoint_settings(settings, &endpoint.location)?;
+        let selected = endpoint_candidates(settings, &endpoint.location)?;
         let ticket = endpoint.ticket.ok_or_else(|| {
             DataFusionError::Execution("Flight SQL endpoint has no ticket".into())
         })?;
         tasks.push(async move {
-            let mut client = connect(&selected).await?;
-            let stream = client.do_get(ticket).await.map_err(|_| {
-                DataFusionError::Execution("Flight SQL stream request failed".into())
-            })?;
+            let stream = open_ticket(&selected, ticket).await?;
             stream
                 .try_collect()
                 .await
@@ -321,13 +341,19 @@ mod tests {
             dialect: SqlDialect::Ansi,
         };
         let location = |uri: &str| arrow_flight::Location { uri: uri.into() };
-        assert!(endpoint_settings(&settings, &[location("grpc+tls://other.example:443")]).is_err());
         assert!(
-            endpoint_settings(&settings, &[location("grpc+tcp://source.example:443")]).is_err()
+            endpoint_candidates(&settings, &[location("grpc+tls://other.example:443")]).is_err()
         );
-        assert!(endpoint_settings(&settings, &[location("grpc+tls://source.example:443")]).is_ok());
+        assert!(
+            endpoint_candidates(&settings, &[location("grpc+tcp://source.example:443")]).is_err()
+        );
+        assert!(
+            endpoint_candidates(&settings, &[location("grpc+tls://source.example:443")]).is_ok()
+        );
         settings.bearer_token = None;
-        assert!(endpoint_settings(&settings, &[location("grpc+tls://other.example:443")]).is_ok());
+        assert!(
+            endpoint_candidates(&settings, &[location("grpc+tls://other.example:443")]).is_ok()
+        );
     }
 
     #[test]
@@ -436,7 +462,7 @@ impl datafusion::catalog::TableProvider for FlightSqlTableProvider {
             .map_err(|_| DataFusionError::Execution("Flight SQL query planning failed".into()))?;
         let mut partitions: Vec<std::sync::Arc<dyn PartitionStream>> = Vec::new();
         for endpoint in info.endpoint {
-            let selected = endpoint_settings(&self.settings, &endpoint.location)?;
+            let selected = endpoint_candidates(&self.settings, &endpoint.location)?;
             let ticket = endpoint.ticket.ok_or_else(|| {
                 DataFusionError::Execution("Flight SQL endpoint has no ticket".into())
             })?;
@@ -461,7 +487,7 @@ impl datafusion::catalog::TableProvider for FlightSqlTableProvider {
 
 #[derive(Clone)]
 struct FlightPartition {
-    settings: FlightSqlSourceSettings,
+    settings: Vec<FlightSqlSourceSettings>,
     ticket: arrow_flight::Ticket,
     schema: arrow::datatypes::SchemaRef,
     indices: Vec<usize>,
@@ -486,10 +512,7 @@ impl datafusion::physical_plan::streaming::PartitionStream for FlightPartition {
         use futures::{stream, TryStreamExt};
         let partition = self.clone();
         let stream = stream::once(async move {
-            let mut client = connect(&partition.settings).await?;
-            let batches = client.do_get(partition.ticket).await.map_err(|_| {
-                DataFusionError::Execution("Flight SQL stream request failed".into())
-            })?;
+            let batches = open_ticket(&partition.settings, partition.ticket).await?;
             Ok::<_, DataFusionError>(
                 batches
                     .map_err(|_| DataFusionError::Execution("Flight SQL stream failed".into()))

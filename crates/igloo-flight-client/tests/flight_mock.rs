@@ -17,8 +17,12 @@ use tonic::{Request, Response, Status};
 #[derive(Clone, Default)]
 struct Mock {
     queries: Arc<Mutex<Vec<String>>>,
+    auth_disabled: bool,
 }
-fn authenticate<T>(request: &Request<T>) -> Result<(), Status> {
+fn authenticate<T>(disabled: bool, request: &Request<T>) -> Result<(), Status> {
+    if disabled {
+        return Ok(());
+    }
     if request
         .metadata()
         .get("authorization")
@@ -66,7 +70,7 @@ impl FlightSqlService for Mock {
         query: CommandGetTables,
         request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
-        authenticate(&request)?;
+        authenticate(self.auth_disabled, &request)?;
         let ticket = Ticket::new(query.as_any().encode_to_vec());
         Ok(Response::new(info(ticket, 1)))
     }
@@ -75,7 +79,7 @@ impl FlightSqlService for Mock {
         query: CommandGetTables,
         request: Request<Ticket>,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
-        authenticate(&request)?;
+        authenticate(self.auth_disabled, &request)?;
         let mut builder: arrow_flight::sql::metadata::GetTablesBuilder = query.into();
         builder
             .append("", "public", "numbers", "TABLE", &schema())
@@ -87,7 +91,7 @@ impl FlightSqlService for Mock {
         query: CommandStatementQuery,
         request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
-        authenticate(&request)?;
+        authenticate(self.auth_disabled, &request)?;
         self.queries.lock().unwrap().push(query.query);
         let ticket = Ticket::new(
             TicketStatementQuery {
@@ -103,7 +107,7 @@ impl FlightSqlService for Mock {
         _query: TicketStatementQuery,
         request: Request<Ticket>,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
-        authenticate(&request)?;
+        authenticate(self.auth_disabled, &request)?;
         let full = self
             .queries
             .lock()
@@ -261,5 +265,52 @@ async fn mutual_tls_requires_valid_client_identity() {
     )
     .await
     .is_err());
+    server.abort();
+}
+
+#[tokio::test]
+async fn retries_safe_endpoint_locations_before_streaming() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(FlightServiceServer::new(Mock {
+                auth_disabled: true,
+                ..Default::default()
+            }))
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+            .await
+            .unwrap();
+    });
+    let settings = FlightSqlSourceSettings {
+        name: "source".into(),
+        endpoint: format!("http://{address}"),
+        bearer_token: None,
+        tls: None,
+        dialect: SqlDialect::Ansi,
+    };
+    let query = CommandGetTables {
+        include_schema: true,
+        ..Default::default()
+    };
+    let info = FlightInfo {
+        endpoint: vec![FlightEndpoint {
+            ticket: Some(Ticket::new(query.as_any().encode_to_vec())),
+            location: vec![
+                arrow_flight::Location {
+                    uri: "grpc+tcp://127.0.0.1:1".into(),
+                },
+                arrow_flight::Location {
+                    uri: format!("grpc+tcp://{address}"),
+                },
+            ],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let batches = igloo_flight_client::collect_local_endpoints(&settings, info)
+        .await
+        .unwrap();
+    assert_eq!(batches[0][0].num_rows(), 1);
     server.abort();
 }
