@@ -11,6 +11,8 @@ edition = "2021"
 rust-version = "1.95"
 
 [workspace.dependencies]
+igloo-flight-client = { version = "0.1.0", path = "crates/igloo-flight-client" }
+igloo-branch = { version = "0.1.0", path = "crates/igloo-branch" }
 igloo-ontology = { version = "0.1.0", path = "crates/igloo-ontology" }
 igloo-query = { version = "0.1.0", path = "crates/igloo-query" }
 igloo-adbc = { version = "0.1.0", path = "crates/igloo-adbc" }

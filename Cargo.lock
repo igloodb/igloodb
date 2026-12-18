@@ -3076,6 +3076,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "igloo-branch"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "igloo-cli"
 version = "0.1.0"
 dependencies = [
@@ -3090,6 +3097,10 @@ dependencies = [
  "tokio-postgres",
  "uuid",
 ]
+
+[[package]]
+name = "igloo-flight-client"
+version = "0.1.0"
 
 [[package]]
 name = "igloo-ontology"
