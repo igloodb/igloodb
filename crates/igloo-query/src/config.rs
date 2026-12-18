@@ -500,9 +500,15 @@ impl Config {
         }
         for source in &self.flight_sql_sources {
             validate_source_name(&source.name)?;
-            if source.endpoint.trim().is_empty() {
+            if !(source.endpoint.starts_with("https://") || source.endpoint.starts_with("http://"))
+            {
                 return Err(IglooError::Config(
-                    "Flight SQL endpoint must not be empty".into(),
+                    "Flight SQL endpoint must use http or https".into(),
+                ));
+            }
+            if source.tls_client_cert_file.is_some() != source.tls_client_key_file.is_some() {
+                return Err(IglooError::Config(
+                    "Flight SQL client certificate and key must be supplied together".into(),
                 ));
             }
         }
