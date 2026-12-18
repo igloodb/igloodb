@@ -307,6 +307,7 @@ for snapshot, expected in ((2, [(2, None), (3, None)]), (3, [(3, None)])):
         uri,
         warehouse: None,
         allow_local_storage: true,
+        storage_type: None,
         token: None,
         tables: vec![igloo::config::IcebergTable {
             namespace: "demo".into(),
@@ -613,6 +614,7 @@ else:
         uri,
         warehouse: None,
         allow_local_storage: true,
+        storage_type: None,
         token: None,
         tables: vec![igloo::config::IcebergTable {
             namespace: "demo".into(),

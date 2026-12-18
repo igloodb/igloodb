@@ -34,11 +34,20 @@ pub async fn register(ctx: &SessionContext, sources: &[IcebergSource]) -> Result
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| IglooError::Config("could not initialize Iceberg HTTP client".into()))?;
+        let factory: Arc<dyn iceberg::io::StorageFactory> = match source.storage_type.as_deref() {
+            Some("s3") => Arc::new(iceberg_storage_opendal::OpenDalStorageFactory::S3 {
+                customized_credential_load: None,
+            }),
+            Some("gcs") => Arc::new(iceberg_storage_opendal::OpenDalStorageFactory::Gcs),
+            Some("adls") => Arc::new(iceberg_storage_opendal::OpenDalStorageFactory::Azdls),
+            None if source.allow_local_storage => Arc::new(iceberg::io::LocalFsStorageFactory),
+            _ => return Err(IglooError::Config("invalid Iceberg storage type".into())),
+        };
         let catalog = tokio::time::timeout(
             std::time::Duration::from_secs(30),
             RestCatalogBuilder::default()
                 .with_client(client)
-                .with_storage_factory(Arc::new(iceberg::io::LocalFsStorageFactory))
+                .with_storage_factory(factory)
                 .load(&source.name, props),
         )
         .await
@@ -197,4 +206,38 @@ impl datafusion::physical_plan::ExecutionPlan for SafeScan {
             ),
         ))
     }
+}
+
+/// Reload a table and pin it to its current snapshot or a named branch reference.
+pub async fn refresh_table_snapshot(
+    catalog: &dyn Catalog,
+    ident: &TableIdent,
+    branch: Option<&str>,
+) -> Result<Arc<dyn datafusion::datasource::TableProvider>> {
+    let loaded = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        catalog.load_table(ident),
+    )
+    .await
+    .map_err(|_| IglooError::Config("Iceberg table load timed out".into()))?
+    .map_err(|_| IglooError::Config("could not load allowlisted Iceberg table".into()))?;
+    let snapshot_id = match branch {
+        Some(name) => Some(
+            loaded
+                .metadata()
+                .snapshot_for_ref(name)
+                .ok_or_else(|| IglooError::Config("Iceberg branch not found".into()))?
+                .snapshot_id(),
+        ),
+        None => loaded.metadata().current_snapshot_id(),
+    };
+    let provider = match snapshot_id {
+        Some(id) => IcebergStaticTableProvider::try_new_from_table_snapshot(loaded, id).await,
+        None => IcebergStaticTableProvider::try_new_from_table(loaded).await,
+    }
+    .map_err(|_| IglooError::Config("could not initialize Iceberg table snapshot".into()))?;
+    Ok(Arc::new(IcebergSnapshotTable {
+        provider,
+        snapshot_id,
+    }))
 }
