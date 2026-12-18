@@ -704,6 +704,35 @@ pub struct TrustedMemorySnapshot {
     key_column: String,
 }
 impl TrustedMemorySnapshot {
+    /// Materialize a read-only provider into an owned snapshot with a memory budget.
+    /// The provider can change while it is scanned; this does not promise a
+    /// transaction or a shared snapshot across sources. A single source batch
+    /// may temporarily exceed the budget before it can be inspected.
+    pub async fn capture(
+        base: Arc<dyn datafusion::datasource::TableProvider>,
+        state: &dyn datafusion::catalog::Session,
+        key_column: String,
+        max_bytes: usize,
+    ) -> Result<Self> {
+        use futures::TryStreamExt;
+        let schema = base.schema();
+        let plan = base.scan(state, None, &[], None).await?;
+        let mut stream = datafusion::physical_plan::execute_stream(plan, state.task_ctx())?;
+        let mut batches = Vec::new();
+        let mut used = 0usize;
+        while let Some(batch) = stream.try_next().await? {
+            used = used
+                .checked_add(batch.get_array_memory_size())
+                .ok_or_else(invalid)?;
+            if used > max_bytes {
+                return Err(DataFusionError::Execution(
+                    "branch snapshot memory budget exceeded".into(),
+                ));
+            }
+            batches.push(batch);
+        }
+        Self::try_new(schema, batches, key_column)
+    }
     pub fn try_new(
         schema: datafusion::arrow::datatypes::SchemaRef,
         batches: Vec<datafusion::arrow::record_batch::RecordBatch>,
@@ -753,6 +782,45 @@ mod tests {
         datatypes::{DataType, Field, Schema},
         record_batch::RecordBatch,
     };
+    #[tokio::test]
+    async fn capture_validates_keys_and_budget() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(StringArray::from(vec!["a", "b"]))],
+        )
+        .unwrap();
+        let base = Arc::new(
+            datafusion::datasource::MemTable::try_new(schema.clone(), vec![vec![batch.clone()]])
+                .unwrap(),
+        );
+        let ctx = datafusion::prelude::SessionContext::new();
+        let state = ctx.state();
+        let snapshot =
+            TrustedMemorySnapshot::capture(base.clone(), &state, "id".into(), usize::MAX)
+                .await
+                .unwrap();
+        assert_eq!(
+            snapshot
+                .batches()
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum::<usize>(),
+            2
+        );
+        assert!(TrustedMemorySnapshot::capture(base, &state, "id".into(), 0)
+            .await
+            .is_err());
+        let duplicates = Arc::new(
+            datafusion::datasource::MemTable::try_new(schema, vec![vec![batch.clone(), batch]])
+                .unwrap(),
+        );
+        assert!(
+            TrustedMemorySnapshot::capture(duplicates, &state, "id".into(), usize::MAX)
+                .await
+                .is_err()
+        );
+    }
     #[tokio::test]
     async fn mutations_change_only_materialized_branch_rows() {
         use igloo_storage::overlay::ObjectStoreOverlayStore;

@@ -3081,6 +3081,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "datafusion",
+ "futures",
  "igloo-storage",
  "object_store 0.13.2",
  "serde_json",
