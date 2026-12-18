@@ -273,6 +273,20 @@ impl DataFusionEngine {
         }
         Self::register_postgres_sources(&ctx, &config.postgres_sources, true).await?;
         crate::adbc_source::register(&ctx, &config.adbc_sources).await?;
+        for source in &config.flight_sql_sources {
+            let settings = igloo_flight_client::FlightSqlSourceSettings {
+                name: source.name.clone(),
+                endpoint: source.endpoint.clone(),
+                bearer_token: std::env::var(format!(
+                    "IGLOO_FLIGHT_{}_TOKEN",
+                    source.name.to_ascii_uppercase()
+                ))
+                .ok(),
+                tls: None,
+                dialect: igloo_adbc::pushdown::SqlDialect::Ansi,
+            };
+            igloo_flight_client::register_source(&ctx, settings).await?;
+        }
         for source in &config.parquet_sources {
             if ctx.catalog(&source.name).is_some() {
                 return Err(IglooError::Config(format!(

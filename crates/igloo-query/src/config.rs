@@ -64,6 +64,8 @@ struct FileConfig {
     parquet_sources: Vec<ParquetSource>,
     #[serde(default)]
     iceberg_sources: Vec<IcebergSource>,
+    #[serde(default)]
+    flight_sql_sources: Vec<FlightSqlSource>,
     listen_addr: Option<String>,
     observability_addr: Option<String>,
     parquet_cache_dir: Option<String>,
@@ -227,6 +229,23 @@ pub struct ParquetCacheConfig {
     pub max_bytes: u64,
 }
 
+/// Flight SQL source, with credentials supplied through environment variables.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FlightSqlSource {
+    pub name: String,
+    pub endpoint: String,
+}
+
+impl std::fmt::Debug for FlightSqlSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FlightSqlSource")
+            .field("name", &self.name)
+            .field("endpoint", &"[REDACTED]")
+            .finish()
+    }
+}
+
 /// Fully-resolved application configuration.
 #[derive(Debug)]
 pub struct Config {
@@ -246,6 +265,7 @@ pub struct Config {
     /// Named local Parquet snapshots with inferred Arrow schemas.
     pub parquet_sources: Vec<ParquetSource>,
     pub iceberg_sources: Vec<IcebergSource>,
+    pub flight_sql_sources: Vec<FlightSqlSource>,
     /// Address for the pgwire server (`igloo serve`). Optional because the
     /// demo mode doesn't need it; serve mode fails fast when it is absent.
     pub listen_addr: Option<String>,
@@ -309,6 +329,7 @@ impl Config {
             mut adbc_sources,
             parquet_sources,
             mut iceberg_sources,
+            flight_sql_sources,
             listen_addr: file_listen_addr,
             observability_addr: file_observability_addr,
             parquet_cache_dir: file_parquet_cache_dir,
@@ -321,8 +342,10 @@ impl Config {
 
         let parquet_path = env("IGLOO_PARQUET_PATH").or(file_parquet_path);
         let cdc_path = env("IGLOO_CDC_PATH").or(file_cdc_path);
-        let has_other_sources =
-            !adbc_sources.is_empty() || !parquet_sources.is_empty() || !iceberg_sources.is_empty();
+        let has_other_sources = !adbc_sources.is_empty()
+            || !parquet_sources.is_empty()
+            || !iceberg_sources.is_empty()
+            || !flight_sql_sources.is_empty();
         for source in &mut iceberg_sources {
             source.token = env(&format!(
                 "IGLOO_ICEBERG_{}_TOKEN",
@@ -397,6 +420,7 @@ impl Config {
             adbc_sources,
             parquet_sources,
             iceberg_sources,
+            flight_sql_sources,
             listen_addr,
             observability_addr,
             parquet_cache,
@@ -451,6 +475,11 @@ impl Config {
                     .map(|source| source.name.as_str()),
             )
             .chain(
+                self.flight_sql_sources
+                    .iter()
+                    .map(|source| source.name.as_str()),
+            )
+            .chain(
                 self.iceberg_sources
                     .iter()
                     .map(|source| source.name.as_str()),
@@ -464,6 +493,14 @@ impl Config {
         }
         for source in &self.iceberg_sources {
             source.validate()?;
+        }
+        for source in &self.flight_sql_sources {
+            validate_source_name(&source.name)?;
+            if source.endpoint.trim().is_empty() {
+                return Err(IglooError::Config(
+                    "Flight SQL endpoint must not be empty".into(),
+                ));
+            }
         }
         for source in &self.parquet_sources {
             source.validate()?;
@@ -507,6 +544,7 @@ impl Config {
             && self.adbc_sources.is_empty()
             && self.parquet_sources.is_empty()
             && self.iceberg_sources.is_empty()
+            && self.flight_sql_sources.is_empty()
         {
             return Err(IglooError::Config(
                 "at least one source must be configured \
@@ -795,6 +833,7 @@ mod tests {
             adbc_sources: Vec::new(),
             parquet_sources: Vec::new(),
             iceberg_sources: Vec::new(),
+            flight_sql_sources: Vec::new(),
             listen_addr: None,
             observability_addr: None,
             parquet_cache_dir: None,
@@ -996,6 +1035,22 @@ mod tests {
         });
         let err = bad_env.unwrap_err().to_string();
         assert!(err.contains("IGLOO_CACHE_TTL_SECONDS"), "got: {err}");
+    }
+
+    #[test]
+    fn flight_source_config_suppresses_ambient_postgres_and_redacts_endpoint() {
+        let file = parse_file_config(
+            "[[flight_sql_sources]]\nname = \"flight\"\nendpoint = \"https://example.test\"",
+            "test.toml",
+        )
+        .unwrap();
+        let config = Config::from_sources(file, |key| {
+            (key == "DATABASE_URL").then(|| "postgres://unexpected".into())
+        })
+        .unwrap();
+        assert!(config.postgres_sources.is_empty());
+        assert_eq!(config.flight_sql_sources.len(), 1);
+        assert!(!format!("{:?}", config.flight_sql_sources[0]).contains("example.test"));
     }
 
     // --- single-source (flat) form ------------------------------------------

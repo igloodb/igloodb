@@ -3143,6 +3143,7 @@ dependencies = [
  "iceberg-catalog-rest",
  "iceberg-datafusion",
  "igloo-adbc",
+ "igloo-flight-client",
  "igloo-ontology",
  "igloo-storage",
  "log",
