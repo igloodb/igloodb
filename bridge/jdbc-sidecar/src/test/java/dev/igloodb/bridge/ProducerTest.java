@@ -83,4 +83,27 @@ class ProducerTest {
       });
     }
   }
+  @Test void bearerTokenIsRequiredForEveryFlightCall() throws Exception {
+    String url = "jdbc:h2:mem:flightauth;DB_CLOSE_DELAY=-1";
+    try (var connection = DriverManager.getConnection(url, "", ""); var stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE metrics(item_no INTEGER)");
+      stmt.execute("INSERT INTO metrics VALUES (7)");
+    }
+    try (var allocator = new RootAllocator(32 * 1024 * 1024);
+         var producer = new Main.Producer(url, 64, allocator, Location.forGrpcInsecure("127.0.0.1", 0));
+         var server = org.apache.arrow.flight.FlightServer.builder(allocator, Location.forGrpcInsecure("127.0.0.1", 0), producer).headerAuthenticator(Main.bearerAuthenticator("test-secret")).build().start();
+         var client = org.apache.arrow.flight.FlightClient.builder(allocator, Location.forGrpcInsecure("127.0.0.1", server.getPort())).build();
+         var sql = new org.apache.arrow.flight.sql.FlightSqlClient(client)) {
+      assertThrows(RuntimeException.class, () -> sql.execute("SELECT item_no FROM metrics"));
+      var wrong = new org.apache.arrow.flight.grpc.CredentialCallOption(new org.apache.arrow.flight.auth2.BearerCredentialWriter("wrong"));
+      assertThrows(RuntimeException.class, () -> sql.execute("SELECT item_no FROM metrics", wrong));
+      var token = new org.apache.arrow.flight.grpc.CredentialCallOption(new org.apache.arrow.flight.auth2.BearerCredentialWriter("test-secret"));
+      var results = sql.execute("SELECT item_no FROM metrics", token);
+      assertThrows(RuntimeException.class, () -> { try (var stream = client.getStream(results.getEndpoints().get(0).getTicket())) { stream.next(); } });
+      try (var stream = client.getStream(results.getEndpoints().get(0).getTicket(), token)) {
+        assertTrue(stream.next());
+        assertEquals(7, ((org.apache.arrow.vector.IntVector) stream.getRoot().getVector(0)).get(0));
+      }
+    }
+  }
 }

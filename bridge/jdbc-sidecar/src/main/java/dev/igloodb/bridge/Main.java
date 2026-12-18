@@ -47,12 +47,34 @@ public final class Main {
     int batchSize = Integer.parseInt(env("FETCH_BATCH_SIZE", "65536"));
     long memory = Long.parseLong(env("ARROW_MEMORY_BYTES", "268435456"));
     if (batchSize < 1 || memory < 1) throw new IllegalArgumentException("Invalid limits");
-    Location location = Location.forGrpcInsecure(env("FLIGHT_HOST", "127.0.0.1"), Integer.parseInt(env("FLIGHT_PORT", "32010")));
+    String host = env("FLIGHT_HOST", "127.0.0.1");
+    String token = System.getenv("FLIGHT_BEARER_TOKEN");
+    String cert = System.getenv("FLIGHT_TLS_CERT"), key = System.getenv("FLIGHT_TLS_KEY"), ca = System.getenv("FLIGHT_TLS_CA");
+    if ((cert == null) != (key == null) || (ca != null && cert == null)) throw new IllegalArgumentException("TLS certificate and key must be configured together; mTLS requires TLS");
+    if (token != null && token.isBlank()) throw new IllegalArgumentException("Empty bearer token");
+    boolean local = host.equals("127.0.0.1") || host.equals("::1") || host.equals("localhost");
+    if (!local && (cert == null || token == null)) throw new IllegalArgumentException("Non-loopback Flight requires TLS and a bearer token");
+    int port = Integer.parseInt(env("FLIGHT_PORT", "32010"));
+    Location location = cert == null ? Location.forGrpcInsecure(host, port) : Location.forGrpcTls(host, port);
     try (RootAllocator allocator = new RootAllocator(memory);
-         Producer producer = new Producer(url, batchSize, allocator, location);
-         FlightServer server = FlightServer.builder(allocator, location, producer).build().start()) {
-      server.awaitTermination();
+         Producer producer = new Producer(url, batchSize, allocator, location)) {
+      var builder = FlightServer.builder(allocator, location, producer);
+      if (token != null) builder.headerAuthenticator(bearerAuthenticator(token));
+      if (cert != null) builder.useTls(new java.io.File(cert), new java.io.File(key));
+      if (ca != null) builder.useMTlsClientVerification(new java.io.File(ca));
+      try (FlightServer server = builder.build().start()) { server.awaitTermination(); }
     }
+  }
+
+  static org.apache.arrow.flight.auth2.CallHeaderAuthenticator bearerAuthenticator(String token) {
+    byte[] expected = ("Bearer " + token).getBytes(StandardCharsets.UTF_8);
+    return headers -> {
+      var values = headers.getAll("authorization").iterator();
+      if (!values.hasNext()) throw CallStatus.UNAUTHENTICATED.withDescription("Authentication required").toRuntimeException();
+      String value = values.next();
+      if (values.hasNext() || !java.security.MessageDigest.isEqual(expected, value.getBytes(StandardCharsets.UTF_8))) throw CallStatus.UNAUTHENTICATED.withDescription("Authentication required").toRuntimeException();
+      return () -> "team";
+    };
   }
 
   private record Pending(Connection connection, Statement statement, ResultSet result, long created) implements AutoCloseable {
