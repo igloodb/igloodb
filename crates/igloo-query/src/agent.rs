@@ -119,7 +119,7 @@ impl From<datafusion::error::DataFusionError> for AgentError {
 pub struct QueryRequest {
     /// One SELECT, WITH ... SELECT, or VALUES statement. No writes or file exports.
     pub sql: String,
-    /// Access a demo branch; only literal INSERT and primary-key UPDATE/DELETE are supported.
+    /// Access a demo branch; only restricted CTAS, literal INSERT and primary-key UPDATE/DELETE are supported.
     pub branch: Option<String>,
     /// Maximum returned rows, from 1 to 1000. Defaults to 100.
     pub max_rows: Option<usize>,
@@ -330,7 +330,7 @@ impl AgentSession {
             ));
         }
         Ok(
-            json!({"ok":true,"name":name,"scope":"demo snapshot; literal INSERT and primary-key UPDATE/DELETE are available"}),
+            json!({"ok":true,"name":name,"scope":"demo snapshot; restricted CTAS, literal INSERT and primary-key UPDATE/DELETE are available"}),
         )
     }
 
@@ -420,7 +420,8 @@ impl AgentSession {
 
     pub fn capabilities(&self) -> Value {
         json!({"ok": true, "contract_version": "1", "engine": "igloo", "version": env!("CARGO_PKG_VERSION"),
-            "demo": self.demo, "ontology_loaded": self.engine.ontology().is_some(), "semantic_tools": ["igloo_ontology_graph", "igloo_query_entity", "igloo_traverse"], "read_only": true, "sql_dialect": "DataFusion 55",
+            "demo": self.demo, "ontology_loaded": self.engine.ontology().is_some(), "semantic_tools": ["igloo_ontology_graph", "igloo_query_entity", "igloo_traverse"], "read_only": true, "read_only_scope": "main and configured sources", "sql_dialect": "DataFusion 54",
+            "branching": {"available": self.demo, "scope": "demo sample_events only; process-local and non-durable", "supported_writes": ["CTAS copy of sample_events", "literal INSERT", "event UPDATE by id", "DELETE by id"], "configured_sources": false},
             "max_rows": MAX_ROWS, "default_max_rows": 100, "max_timeout_ms": MAX_TIMEOUT_MS,
             "default_timeout_ms": DEFAULT_TIMEOUT_MS, "max_response_bytes": MAX_RESPONSE_BYTES,
             "max_sql_bytes": MAX_SQL_BYTES, "cache": "bypass", "int64_encoding": "decimal_string",
@@ -483,6 +484,13 @@ impl AgentSession {
         tokio::time::timeout(Duration::from_millis(timeout_ms), async {
             let _permit = self.gate.acquire().await.map_err(|_| AgentError::new("unavailable", "Query service is unavailable.", "Try again later."))?;
             if let Some(branch) = &request.branch {
+                if let Some(table) = demo_ctas_table(&request.sql) {
+                    if explain { return bounded(json!({"ok":true,"plan":"isolated demo branch materialized table","executed":false,"demo":true})); }
+                    let manager = self.branch_manager()?;
+                    let (_, snapshot) = manager.snapshot_view(branch, "sample_events").await.map_err(|_| AgentError::new("branch_error", "Branch snapshot unavailable.", "Check branch name and expiry."))?;
+                    manager.create_table_from_snapshot(branch, &table, &snapshot).await.map_err(|_| AgentError::new("branch_error", "Could not create branch table.", "Check table name and quota."))?;
+                    return bounded(json!({"ok":true,"branch":branch,"executed":true,"operation":"create_table","table":table}));
+                }
                 if let Some((id, event)) = demo_update_event(&request.sql) {
                     if explain { return bounded(json!({"ok":true,"plan":"isolated demo branch key update","executed":false,"demo":true})); }
                     let manager = self.branch_manager()?;
@@ -520,10 +528,16 @@ impl AgentSession {
                 let ctx = SessionContext::new();
                 let table = datafusion::datasource::MemTable::try_new(snapshot.schema().clone(), vec![snapshot.batches().to_vec()])?;
                 ctx.register_table("sample_events", Arc::new(table))?;
+                for name in self.branch_manager()?.branch_tables(branch).await.map_err(|_| AgentError::new("branch_error", "Branch catalog unavailable.", "Check branch name and expiry."))? {
+                    if name == "sample_events" { continue; }
+                    let (_, table_snapshot) = self.branch_manager()?.snapshot_view(branch, &name).await.map_err(|_| AgentError::new("branch_error", "Branch table unavailable.", "Check branch name and expiry."))?;
+                    let table = datafusion::datasource::MemTable::try_new(table_snapshot.schema().clone(), vec![table_snapshot.batches().to_vec()])?;
+                    ctx.register_table(name, Arc::new(table))?;
+                }
                 Self::plan_in_context(&ctx, &request.sql).await?
             } else { self.plan(&request.sql).await? };
             if explain {
-                return bounded(json!({"ok": true, "plan": df.logical_plan().display_indent_schema().to_string(), "executed": false, "demo": self.demo}));
+                return bounded(json!({"ok": true, "plan": df.logical_plan().display_indent_schema().to_string(), "executed": false, "demo": self.demo, "result_row_bound": max_rows, "cost_estimate": null, "cost_note": "Upstream cost and scan rows are not estimated."}));
             }
             self.execute_bounded(df, max_rows, started).await
         }).await.map_err(|_| AgentError::new("timeout", "Query exceeded its time budget.", "Use filters, fewer columns, or an aggregate; upstream PostgreSQL work may continue."))?
@@ -917,6 +931,27 @@ impl AgentSession {
         };
         bounded(json!({"ok": true, "tables": page, "next_cursor": cursor, "demo": self.demo}))
     }
+}
+
+/// Accept a plain demo snapshot copy under a new, unqualified table name.
+fn demo_ctas_table(sql: &str) -> Option<String> {
+    if sql.is_empty() || sql.len() > MAX_SQL_BYTES {
+        return None;
+    }
+    let statements = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
+    let [Statement::CreateTable(create)] = statements.as_slice() else {
+        return None;
+    };
+    let query = create.query.as_ref()?;
+    let name = create.name.to_string();
+    if name == "sample_events"
+        || crate::config::validate_source_name(&name).is_err()
+        || query.to_string() != "SELECT * FROM sample_events"
+        || statements[0].to_string() != format!("CREATE TABLE {name} AS {query}")
+    {
+        return None;
+    }
+    Some(name)
 }
 
 /// Update only the event literal of a demo row selected by its integer key.
@@ -1459,6 +1494,89 @@ mod tests {
             session
                 .query(
                     req("UPDATE sample_events SET id = 7 WHERE id = 1", Some("one")),
+                    false
+                )
+                .await
+                .unwrap_err()
+                .code,
+            "read_only_violation"
+        );
+    }
+
+    #[tokio::test]
+    async fn demo_branch_ctas_is_isolated() {
+        let session = AgentSession::demo().unwrap();
+        session
+            .branch_create("one".into(), None, None, None)
+            .await
+            .unwrap();
+        session
+            .branch_create("two".into(), None, None, None)
+            .await
+            .unwrap();
+        let req = |sql: &str, branch: Option<&str>| QueryRequest {
+            sql: sql.into(),
+            branch: branch.map(str::to_owned),
+            max_rows: None,
+            timeout_ms: None,
+        };
+        session
+            .query(
+                req(
+                    "CREATE TABLE copied AS SELECT * FROM sample_events",
+                    Some("one"),
+                ),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            session
+                .query(req("SELECT count(*) AS n FROM copied", Some("one")), false)
+                .await
+                .unwrap()["rows"][0]["n"],
+            "4"
+        );
+        assert!(session
+            .query(req("SELECT * FROM copied", Some("two")), false)
+            .await
+            .is_err());
+        assert!(session
+            .query(req("SELECT * FROM copied", None), false)
+            .await
+            .is_err());
+        assert_eq!(
+            session
+                .query(
+                    req(
+                        "CREATE TABLE sample_events AS SELECT * FROM sample_events",
+                        Some("one")
+                    ),
+                    false
+                )
+                .await
+                .unwrap_err()
+                .code,
+            "read_only_violation"
+        );
+        assert_eq!(
+            session
+                .query(
+                    req(
+                        "CREATE EXTERNAL TABLE copied AS SELECT * FROM sample_events",
+                        Some("one")
+                    ),
+                    false
+                )
+                .await
+                .unwrap_err()
+                .code,
+            "invalid_sql"
+        );
+        assert_eq!(
+            session
+                .query(
+                    req("CREATE TABLE copied AS SELECT * FROM sample_events", None),
                     false
                 )
                 .await
