@@ -365,3 +365,31 @@ pub async fn serve_http(
     })?;
     Ok(())
 }
+
+#[cfg(test)]
+mod branch_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn branch_tools_create_list_and_drop_in_one_session() {
+        let session = AgentSession::demo_with_ontology_path(None).await.unwrap();
+        let service = IglooMcp::new(session);
+        let created = service
+            .igloo_branch_create(Parameters(BranchCreateRequest {
+                name: "mcp-test".to_string(),
+                from: None,
+                ttl_seconds: None,
+                max_bytes: None,
+            }))
+            .await;
+        assert_ne!(created.is_error, Some(true));
+        let listed = service.igloo_branch_list().await;
+        assert_ne!(listed.is_error, Some(true));
+        let dropped = service
+            .igloo_branch_drop(Parameters(BranchRequest {
+                branch: "mcp-test".to_string(),
+            }))
+            .await;
+        assert_ne!(dropped.is_error, Some(true));
+    }
+}
