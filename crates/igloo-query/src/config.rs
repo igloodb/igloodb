@@ -96,18 +96,23 @@ pub struct IcebergSource {
     /// Trust this catalog to provide local file paths.
     #[serde(default)]
     pub allow_local_storage: bool,
+    /// Remote storage backend: s3, gcs, or adls.
+    #[serde(default)]
+    pub storage_type: Option<String>,
     pub tables: Vec<IcebergTable>,
     #[serde(skip)]
     pub token: Option<Secret>,
 }
 
 impl IcebergSource {
-    /// Validates the trusted local catalog and its explicit table allowlist.
+    /// Validates the trusted catalog and its explicit table allowlist.
     pub fn validate(&self) -> Result<()> {
         validate_source_name(&self.name)?;
-        if !self.allow_local_storage {
+        if !self.allow_local_storage
+            && !matches!(self.storage_type.as_deref(), Some("s3" | "gcs" | "adls"))
+        {
             return Err(IglooError::Config(
-                "Iceberg local storage requires allow_local_storage = true".into(),
+                "Iceberg requires allow_local_storage = true or a remote storage_type".into(),
             ));
         }
         if self.tables.is_empty()
@@ -122,18 +127,20 @@ impl IcebergSource {
         }
         let uri = url::Url::parse(&self.uri)
             .map_err(|_| IglooError::Config("invalid Iceberg catalog URI".into()))?;
-        if !matches!(uri.scheme(), "http" | "https")
-            || !matches!(
-                uri.host_str(),
-                Some("localhost" | "127.0.0.1" | "::1" | "[::1]")
-            )
+        if !(uri.scheme() == "https"
+            || (uri.scheme() == "http"
+                && matches!(
+                    uri.host_str(),
+                    Some("localhost" | "127.0.0.1" | "::1" | "[::1]")
+                )))
+            || uri.host_str().is_none()
             || !uri.username().is_empty()
             || uri.password().is_some()
             || uri.query().is_some()
             || uri.fragment().is_some()
         {
             return Err(IglooError::Config(
-                "Iceberg REST catalog must use a loopback URI".into(),
+                "Iceberg REST catalog must use HTTPS or a loopback HTTP URI".into(),
             ));
         }
         Ok(())
@@ -1382,6 +1389,10 @@ mod tests {
             "name = \"lake\"\nallow_local_storage = true",
         );
         assert!(super::Config::from_toml(&opted_in, |_| None).is_ok());
+        let remote = base
+            .replace("name = \"lake\"", "name = \"lake\"\nstorage_type = \"s3\"")
+            .replace("http://127.0.0.1:8181", "https://catalog.example.com");
+        assert!(super::Config::from_toml(&remote, |_| None).is_ok());
         for uri in [
             "http://example.com",
             "file:///tmp/catalog",
