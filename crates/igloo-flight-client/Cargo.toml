@@ -14,3 +14,8 @@ arrow.workspace = true
 futures.workspace = true
 async-trait.workspace = true
 url.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["net", "sync"] }
+tokio-stream.workspace = true
+prost.workspace = true

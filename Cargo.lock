@@ -3108,6 +3108,9 @@ dependencies = [
  "datafusion",
  "futures",
  "igloo-adbc",
+ "prost",
+ "tokio",
+ "tokio-stream",
  "tonic",
  "url",
 ]
