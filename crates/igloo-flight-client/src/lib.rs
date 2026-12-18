@@ -422,6 +422,26 @@ fn quote_identifier(dialect: SqlDialect, name: &str) -> Result<String> {
     })
 }
 
+// Flight SQL transports SQL NULL as Arrow null. Only direct column null
+// predicates rely solely on that mapping; comparisons can differ across sources.
+fn null_filter_sql(
+    schema: &arrow::datatypes::SchemaRef,
+    expr: &datafusion::logical_expr::Expr,
+    dialect: SqlDialect,
+) -> Option<String> {
+    use datafusion::logical_expr::Expr;
+    let column = match expr {
+        Expr::IsNull(inner) | Expr::IsNotNull(inner) => inner.as_ref(),
+        _ => return None,
+    };
+    let Expr::Column(column) = column else {
+        return None;
+    };
+    schema.field_with_name(&column.name).ok()?;
+    quote_identifier(dialect, &column.name).ok()?;
+    igloo_adbc::pushdown::translate_filter(expr, dialect)
+}
+
 #[async_trait::async_trait]
 impl datafusion::catalog::TableProvider for FlightSqlTableProvider {
     fn schema(&self) -> arrow::datatypes::SchemaRef {
@@ -431,11 +451,28 @@ impl datafusion::catalog::TableProvider for FlightSqlTableProvider {
         datafusion::logical_expr::TableType::Base
     }
 
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&datafusion::logical_expr::Expr],
+    ) -> Result<Vec<datafusion::logical_expr::TableProviderFilterPushDown>> {
+        use datafusion::logical_expr::TableProviderFilterPushDown;
+        Ok(filters
+            .iter()
+            .map(|filter| {
+                if null_filter_sql(&self.schema, filter, self.settings.dialect).is_some() {
+                    TableProviderFilterPushDown::Inexact
+                } else {
+                    TableProviderFilterPushDown::Unsupported
+                }
+            })
+            .collect())
+    }
+
     async fn scan(
         &self,
         _state: &dyn datafusion::catalog::Session,
         projection: Option<&Vec<usize>>,
-        _filters: &[datafusion::logical_expr::Expr],
+        filters: &[datafusion::logical_expr::Expr],
         _limit: Option<usize>,
     ) -> Result<std::sync::Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
         use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
@@ -464,9 +501,18 @@ impl datafusion::catalog::TableProvider for FlightSqlTableProvider {
                 .join(", ");
             (columns, schema.clone(), (0..indices.len()).collect())
         };
+        let mut sql = format!("SELECT {columns} FROM {relation}");
+        let predicates = filters
+            .iter()
+            .filter_map(|filter| null_filter_sql(&self.schema, filter, self.settings.dialect))
+            .collect::<Vec<_>>();
+        if !predicates.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&predicates.join(" AND "));
+        }
         let mut client = connect(&self.settings).await?;
         let info = client
-            .execute(format!("SELECT {columns} FROM {relation}"), None)
+            .execute(sql, None)
             .await
             .map_err(|_| DataFusionError::Execution("Flight SQL query planning failed".into()))?;
         let mut partitions: Vec<std::sync::Arc<dyn PartitionStream>> = Vec::new();

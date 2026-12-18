@@ -36,7 +36,7 @@ fn authenticate<T>(disabled: bool, request: &Request<T>) -> Result<(), Status> {
 }
 fn schema() -> Schema {
     Schema::new(vec![
-        Field::new("n", DataType::Int64, false),
+        Field::new("n", DataType::Int64, true),
         Field::new("unused", DataType::Int64, false),
     ])
 }
@@ -108,21 +108,24 @@ impl FlightSqlService for Mock {
         request: Request<Ticket>,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
         authenticate(self.auth_disabled, &request)?;
-        let full = self
-            .queries
-            .lock()
-            .unwrap()
-            .last()
-            .unwrap()
-            .contains("SELECT *");
+        let query = self.queries.lock().unwrap().last().unwrap().clone();
+        let full = query.contains("SELECT *");
         let projected = if full {
             schema()
         } else {
-            Schema::new(vec![Field::new("n", DataType::Int64, false)])
+            Schema::new(vec![Field::new("n", DataType::Int64, true)])
         };
-        let mut arrays = vec![Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef];
+        let values = if query.contains("IS NOT NULL") {
+            vec![Some(1), Some(2)]
+        } else if query.contains("IS NULL") {
+            vec![None]
+        } else {
+            vec![Some(1), None, Some(2)]
+        };
+        let len = values.len();
+        let mut arrays = vec![Arc::new(Int64Array::from(values)) as ArrayRef];
         if full {
-            arrays.push(Arc::new(Int64Array::from(vec![10, 20])) as ArrayRef);
+            arrays.push(Arc::new(Int64Array::from(vec![10_i64; len])) as ArrayRef);
         }
         let batch = RecordBatch::try_new(Arc::new(projected), arrays).unwrap();
         stream_batch(batch)
@@ -189,12 +192,48 @@ async fn discovers_tables_and_streams_partitions_with_local_filter() {
         .unwrap();
     assert_eq!(
         datafusion::scalar::ScalarValue::try_from_array(count[0].column(0), 0).unwrap(),
-        datafusion::scalar::ScalarValue::Int64(Some(4))
+        datafusion::scalar::ScalarValue::Int64(Some(6))
     );
     assert_eq!(
         mock.queries.lock().unwrap().last().unwrap(),
         "SELECT * FROM \"public\".\"numbers\""
     );
+    let nulls = ctx
+        .sql("SELECT n FROM remote.public.numbers WHERE n IS NULL")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(nulls.iter().map(|batch| batch.num_rows()).sum::<usize>(), 2);
+    assert!(mock
+        .queries
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .contains("IS NULL"));
+    let not_nulls = ctx
+        .sql("SELECT n FROM remote.public.numbers WHERE n IS NOT NULL")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        not_nulls
+            .iter()
+            .map(|batch| batch.num_rows())
+            .sum::<usize>(),
+        4
+    );
+    assert!(mock
+        .queries
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .contains("IS NOT NULL"));
     server.abort();
 }
 
