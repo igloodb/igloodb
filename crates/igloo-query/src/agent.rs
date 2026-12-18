@@ -119,7 +119,7 @@ impl From<datafusion::error::DataFusionError> for AgentError {
 pub struct QueryRequest {
     /// One SELECT, WITH ... SELECT, or VALUES statement. No writes or file exports.
     pub sql: String,
-    /// Read from a demo branch; branch writes are not available.
+    /// Access a demo branch; only literal INSERT and primary-key DELETE are supported.
     pub branch: Option<String>,
     /// Maximum returned rows, from 1 to 1000. Defaults to 100.
     pub max_rows: Option<usize>,
@@ -330,7 +330,7 @@ impl AgentSession {
             ));
         }
         Ok(
-            json!({"ok":true,"name":name,"scope":"demo read-only snapshot; branch writes are unavailable"}),
+            json!({"ok":true,"name":name,"scope":"demo snapshot; literal INSERT and primary-key DELETE are available"}),
         )
     }
 
@@ -482,6 +482,23 @@ impl AgentSession {
         let started = Instant::now();
         tokio::time::timeout(Duration::from_millis(timeout_ms), async {
             let _permit = self.gate.acquire().await.map_err(|_| AgentError::new("unavailable", "Query service is unavailable.", "Try again later."))?;
+            if let Some(branch) = &request.branch {
+                if let Some((ids, events, accounts)) = demo_insert_values(&request.sql) {
+                    if explain { return bounded(json!({"ok":true,"plan":"isolated demo branch literal insertion","executed":false,"demo":true})); }
+                    let manager = self.branch_manager()?;
+                    let (revision, snapshot) = manager.snapshot_view(branch, "sample_events").await.map_err(|_| AgentError::new("branch_error", "Branch snapshot unavailable.", "Check branch name and expiry."))?;
+                    let batch = RecordBatch::try_new(snapshot.schema().clone(), vec![Arc::new(Int64Array::from(ids)), Arc::new(StringArray::from(events)), Arc::new(Int64Array::from(accounts))]).map_err(crate::errors::IglooError::from)?;
+                    manager.insert_batches(branch, "sample_events", revision, batch).await.map_err(|_| AgentError::new("branch_error", "Branch insert failed.", "Check unique keys and quota."))?;
+                    return bounded(json!({"ok":true,"branch":branch,"executed":true,"operation":"insert"}));
+                }
+                if let Some(id) = demo_delete_key(&request.sql)? {
+                    if explain { return bounded(json!({"ok":true,"plan":"isolated demo branch key deletion","executed":false,"demo":true})); }
+                    let manager = self.branch_manager()?;
+                    let (revision, _) = manager.snapshot_view(branch, "sample_events").await.map_err(|_| AgentError::new("branch_error", "Branch snapshot unavailable.", "Check branch name and expiry."))?;
+                    manager.delete_keys(branch, "sample_events", revision, vec![format!("i:{id}")]).await.map_err(|_| AgentError::new("branch_error", "Branch delete failed.", "Check key and retry."))?;
+                    return bounded(json!({"ok":true,"branch":branch,"executed":true,"operation":"delete"}));
+                }
+            }
             let df = if let Some(branch) = &request.branch {
                 let (_, snapshot) = self.branch_manager()?.snapshot_view(branch, "sample_events").await.map_err(|_| AgentError::new("branch_error", "Branch snapshot unavailable.", "Check branch name and expiry."))?;
                 let ctx = SessionContext::new();
@@ -886,6 +903,99 @@ impl AgentSession {
     }
 }
 
+/// Accept only literal VALUES for the fixed demo schema; no SQL expression is evaluated.
+fn demo_insert_values(sql: &str) -> Option<(Vec<i64>, Vec<Option<String>>, Vec<i64>)> {
+    use datafusion::sql::sqlparser::ast::{Expr, SetExpr, Value as SqlValue};
+    if sql.is_empty() || sql.len() > MAX_SQL_BYTES {
+        return None;
+    }
+    let statements = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
+    let [Statement::Insert(insert)] = statements.as_slice() else {
+        return None;
+    };
+    let source = insert.source.as_ref()?;
+    let SetExpr::Values(values) = source.body.as_ref() else {
+        return None;
+    };
+    if source.to_string() != values.to_string()
+        || statements[0].to_string() != format!("INSERT INTO sample_events {values}")
+        || values.rows.is_empty()
+    {
+        return None;
+    }
+    let parse_int = |expr: &Expr| -> Option<i64> {
+        let Expr::Value(v) = expr else {
+            return None;
+        };
+        let SqlValue::Number(n, _) = &v.value else {
+            return None;
+        };
+        n.to_string().parse().ok()
+    };
+    let mut ids = Vec::new();
+    let mut events = Vec::new();
+    let mut accounts = Vec::new();
+    for row in &values.rows {
+        if row.len() != 3 {
+            return None;
+        }
+        ids.push(parse_int(&row[0])?);
+        accounts.push(parse_int(&row[2])?);
+        let Expr::Value(event) = &row[1] else {
+            return None;
+        };
+        events.push(match &event.value {
+            SqlValue::SingleQuotedString(s) => Some(s.clone()),
+            SqlValue::Null => None,
+            _ => return None,
+        });
+    }
+    Some((ids, events, accounts))
+}
+
+/// Only an exact demo-table primary-key deletion is accepted; all other SQL
+/// continues through the read-only planner.
+fn demo_delete_key(sql: &str) -> Result<Option<i64>, AgentError> {
+    use datafusion::sql::sqlparser::ast::{BinaryOperator, Expr, Value as SqlValue};
+    if sql.trim().is_empty() || sql.len() > MAX_SQL_BYTES {
+        return Ok(None);
+    }
+    let Ok(statements) = Parser::parse_sql(&GenericDialect {}, sql) else {
+        return Ok(None);
+    };
+    let [Statement::Delete(delete)] = statements.as_slice() else {
+        return Ok(None);
+    };
+    if delete.from.to_string() != "FROM sample_events"
+        || !delete.tables.is_empty()
+        || delete.using.is_some()
+        || delete.returning.is_some()
+        || delete.output.is_some()
+        || !delete.order_by.is_empty()
+        || delete.limit.is_some()
+    {
+        return Ok(None);
+    }
+    let Some(Expr::BinaryOp {
+        left,
+        op: BinaryOperator::Eq,
+        right,
+    }) = &delete.selection
+    else {
+        return Ok(None);
+    };
+    let (Expr::Identifier(column), Expr::Value(value)) = (left.as_ref(), right.as_ref()) else {
+        return Ok(None);
+    };
+    if column.value != "id" || column.quote_style.is_some() {
+        return Ok(None);
+    }
+    let SqlValue::Number(number, _) = &value.value else {
+        return Ok(None);
+    };
+    Ok(number.to_string().parse::<i64>().ok())
+}
+
 fn validate_limits(rows: usize, timeout: u64) -> Result<(), AgentError> {
     if !(1..=MAX_ROWS).contains(&rows) || !(1..=MAX_TIMEOUT_MS).contains(&timeout) {
         return Err(invalid_semantic(
@@ -1102,7 +1212,7 @@ mod tests {
         assert!(created["scope"]
             .as_str()
             .unwrap()
-            .contains("writes are unavailable"));
+            .contains("primary-key DELETE"));
         assert_eq!(
             session.branch_list().await.unwrap()["branches"][0]["name"],
             "trial"
@@ -1128,6 +1238,119 @@ mod tests {
         );
         session.branch_drop("trial").await.unwrap();
         assert_eq!(session.branch_list().await.unwrap()["branches"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn demo_branch_delete_is_isolated() {
+        let session = AgentSession::demo().unwrap();
+        session
+            .branch_create("one".into(), None, None, None)
+            .await
+            .unwrap();
+        session
+            .branch_create("two".into(), None, None, None)
+            .await
+            .unwrap();
+        let req = |sql: &str, branch: Option<&str>| QueryRequest {
+            sql: sql.into(),
+            branch: branch.map(str::to_owned),
+            max_rows: None,
+            timeout_ms: None,
+        };
+        session
+            .query(
+                req("DELETE FROM sample_events WHERE id = 1", Some("one")),
+                false,
+            )
+            .await
+            .unwrap();
+        for (branch, expected) in [(Some("one"), "3"), (Some("two"), "4"), (None, "4")] {
+            assert_eq!(
+                session
+                    .query(
+                        req("SELECT count(*) AS n FROM sample_events", branch),
+                        false
+                    )
+                    .await
+                    .unwrap()["rows"][0]["n"],
+                expected
+            );
+        }
+        assert_eq!(
+            session
+                .query(req("DELETE FROM sample_events WHERE id = 1", None), false)
+                .await
+                .unwrap_err()
+                .code,
+            "read_only_violation"
+        );
+        assert_eq!(
+            session
+                .query(
+                    req(
+                        "DELETE FROM sample_events WHERE id = 2; SELECT 1",
+                        Some("one")
+                    ),
+                    false
+                )
+                .await
+                .unwrap_err()
+                .code,
+            "read_only_violation"
+        );
+    }
+
+    #[tokio::test]
+    async fn demo_branch_insert_is_isolated() {
+        let session = AgentSession::demo().unwrap();
+        session
+            .branch_create("one".into(), None, None, None)
+            .await
+            .unwrap();
+        session
+            .branch_create("two".into(), None, None, None)
+            .await
+            .unwrap();
+        let req = |sql: &str, branch: Option<&str>| QueryRequest {
+            sql: sql.into(),
+            branch: branch.map(str::to_owned),
+            max_rows: None,
+            timeout_ms: None,
+        };
+        session
+            .query(
+                req(
+                    "INSERT INTO sample_events VALUES (5, 'safe', 7)",
+                    Some("one"),
+                ),
+                false,
+            )
+            .await
+            .unwrap();
+        for (branch, expected) in [(Some("one"), "5"), (Some("two"), "4"), (None, "4")] {
+            assert_eq!(
+                session
+                    .query(
+                        req("SELECT count(*) AS n FROM sample_events", branch),
+                        false
+                    )
+                    .await
+                    .unwrap()["rows"][0]["n"],
+                expected
+            );
+        }
+        assert_eq!(session.query(req("INSERT INTO sample_events VALUES (6, 'bad', 7); DELETE FROM sample_events WHERE id=1", Some("one")), false).await.unwrap_err().code, "read_only_violation");
+        assert_eq!(
+            session
+                .query(
+                    req("INSERT INTO sample_events VALUES (6, 'bad', 7)", None),
+                    false
+                )
+                .await
+                .unwrap_err()
+                .code,
+            "read_only_violation"
+        );
     }
 
     #[tokio::test]
