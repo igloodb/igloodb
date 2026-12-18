@@ -19,7 +19,10 @@ struct Mock {
     queries: Arc<Mutex<Vec<String>>>,
 }
 fn schema() -> Schema {
-    Schema::new(vec![Field::new("n", DataType::Int64, false)])
+    Schema::new(vec![
+        Field::new("n", DataType::Int64, false),
+        Field::new("unused", DataType::Int64, false),
+    ])
 }
 fn info(ticket: Ticket, count: usize) -> FlightInfo {
     FlightInfo {
@@ -85,11 +88,23 @@ impl FlightSqlService for Mock {
         _query: TicketStatementQuery,
         _request: Request<Ticket>,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
-        let batch = RecordBatch::try_new(
-            Arc::new(schema()),
-            vec![Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef],
-        )
-        .unwrap();
+        let full = self
+            .queries
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .contains("SELECT *");
+        let projected = if full {
+            schema()
+        } else {
+            Schema::new(vec![Field::new("n", DataType::Int64, false)])
+        };
+        let mut arrays = vec![Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef];
+        if full {
+            arrays.push(Arc::new(Int64Array::from(vec![10, 20])) as ArrayRef);
+        }
+        let batch = RecordBatch::try_new(Arc::new(projected), arrays).unwrap();
         stream_batch(batch)
     }
 }
@@ -130,7 +145,22 @@ async fn discovers_tables_and_streams_partitions_with_local_filter() {
     assert_eq!(results.iter().map(|b| b.num_rows()).sum::<usize>(), 2);
     assert_eq!(
         mock.queries.lock().unwrap().as_slice(),
-        &["SELECT * FROM \"public\".\"numbers\""]
+        &["SELECT \"n\" FROM \"public\".\"numbers\""]
+    );
+    let count = ctx
+        .sql("SELECT COUNT(*) AS total FROM remote.public.numbers")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        datafusion::scalar::ScalarValue::try_from_array(count[0].column(0), 0).unwrap(),
+        datafusion::scalar::ScalarValue::Int64(Some(4))
+    );
+    assert_eq!(
+        mock.queries.lock().unwrap().last().unwrap(),
+        "SELECT * FROM \"public\".\"numbers\""
     );
     server.abort();
 }

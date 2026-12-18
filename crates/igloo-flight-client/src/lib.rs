@@ -413,15 +413,27 @@ impl datafusion::catalog::TableProvider for FlightSqlTableProvider {
             .map(|part| quote_identifier(self.settings.dialect, part))
             .collect::<Result<Vec<_>>>()?
             .join(".");
-        let mut client = connect(&self.settings).await?;
-        let info = client
-            .execute(format!("SELECT * FROM {relation}"), None)
-            .await
-            .map_err(|_| DataFusionError::Execution("Flight SQL query planning failed".into()))?;
         let indices = projection
             .cloned()
             .unwrap_or_else(|| (0..self.schema.fields().len()).collect());
         let schema = std::sync::Arc::new(self.schema.project(&indices)?);
+        // A zero-column SELECT is not portable. Preserve row counts by reading the
+        // original columns and applying the empty projection locally.
+        let (columns, source_schema, source_indices) = if indices.is_empty() {
+            ("*".to_string(), self.schema.clone(), indices.clone())
+        } else {
+            let columns = indices
+                .iter()
+                .map(|&i| quote_identifier(self.settings.dialect, self.schema.field(i).name()))
+                .collect::<Result<Vec<_>>>()?
+                .join(", ");
+            (columns, schema.clone(), (0..indices.len()).collect())
+        };
+        let mut client = connect(&self.settings).await?;
+        let info = client
+            .execute(format!("SELECT {columns} FROM {relation}"), None)
+            .await
+            .map_err(|_| DataFusionError::Execution("Flight SQL query planning failed".into()))?;
         let mut partitions: Vec<std::sync::Arc<dyn PartitionStream>> = Vec::new();
         for endpoint in info.endpoint {
             let selected = endpoint_settings(&self.settings, &endpoint.location)?;
@@ -432,8 +444,8 @@ impl datafusion::catalog::TableProvider for FlightSqlTableProvider {
                 settings: selected,
                 ticket,
                 schema: schema.clone(),
-                indices: indices.clone(),
-                base_schema: self.schema.clone(),
+                indices: source_indices.clone(),
+                base_schema: source_schema.clone(),
             }));
         }
         Ok(std::sync::Arc::new(StreamingTableExec::try_new(
