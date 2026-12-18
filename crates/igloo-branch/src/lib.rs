@@ -1159,3 +1159,174 @@ impl datafusion::datasource::TableProvider for FederatedOverlayTableProvider {
         )
     }
 }
+
+/// A read-only provider whose implementor attests the immutable Iceberg snapshot ID.
+pub trait IcebergRefProvider: datafusion::datasource::TableProvider {
+    fn snapshot_id(&self) -> i64;
+}
+
+/// Zero-copy metadata binding to an already pinned Iceberg snapshot provider.
+pub struct IcebergRefTableProvider {
+    base: Arc<dyn IcebergRefProvider>,
+    manager: Arc<BranchManager>,
+    branch: String,
+}
+impl IcebergRefTableProvider {
+    pub fn new(
+        base: Arc<dyn IcebergRefProvider>,
+        manager: Arc<BranchManager>,
+        branch: String,
+    ) -> Self {
+        Self {
+            base,
+            manager,
+            branch,
+        }
+    }
+}
+impl std::fmt::Debug for IcebergRefTableProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IcebergRefTableProvider")
+            .finish_non_exhaustive()
+    }
+}
+#[async_trait::async_trait]
+impl datafusion::datasource::TableProvider for IcebergRefTableProvider {
+    fn schema(&self) -> datafusion::arrow::datatypes::SchemaRef {
+        self.base.schema()
+    }
+    fn table_type(&self) -> datafusion::datasource::TableType {
+        datafusion::datasource::TableType::Base
+    }
+    async fn scan(
+        &self,
+        state: &dyn datafusion::catalog::Session,
+        projection: Option<&Vec<usize>>,
+        filters: &[datafusion::logical_expr::Expr],
+        limit: Option<usize>,
+    ) -> Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        let branches = self.manager.branches.lock().await;
+        let meta = branches.get(&self.branch).ok_or_else(invalid)?;
+        if meta.created_at_epoch_s.saturating_add(meta.ttl_seconds) <= now()? {
+            return Err(invalid());
+        }
+        match meta.mode {
+            BranchMode::IcebergRef { snapshot_id } if snapshot_id == self.base.snapshot_id() => {
+                self.base.scan(state, projection, filters, limit).await
+            }
+            _ => Err(DataFusionError::Execution(
+                "Iceberg branch snapshot mismatch".into(),
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod iceberg_ref_tests {
+    use super::*;
+    use datafusion::{
+        arrow::{
+            array::StringArray,
+            datatypes::{DataType, Field, Schema},
+            record_batch::RecordBatch,
+        },
+        datasource::{MemTable, TableProvider, TableType},
+        prelude::SessionContext,
+    };
+    use igloo_storage::overlay::ObjectStoreOverlayStore;
+    use object_store::{memory::InMemory, path::Path};
+    #[derive(Debug)]
+    struct Pinned {
+        table: MemTable,
+        id: i64,
+    }
+    #[async_trait::async_trait]
+    impl TableProvider for Pinned {
+        fn schema(&self) -> datafusion::arrow::datatypes::SchemaRef {
+            self.table.schema()
+        }
+        fn table_type(&self) -> TableType {
+            TableType::Base
+        }
+        async fn scan(
+            &self,
+            state: &dyn datafusion::catalog::Session,
+            projection: Option<&Vec<usize>>,
+            filters: &[datafusion::logical_expr::Expr],
+            limit: Option<usize>,
+        ) -> Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+            self.table.scan(state, projection, filters, limit).await
+        }
+    }
+    impl IcebergRefProvider for Pinned {
+        fn snapshot_id(&self) -> i64 {
+            self.id
+        }
+    }
+    #[tokio::test]
+    async fn validates_pinned_snapshot_before_delegating() {
+        let manager = BranchManager::new(Arc::new(ObjectStoreOverlayStore::new(
+            Arc::new(InMemory::new()),
+            Path::from("test"),
+        )));
+        manager
+            .create(BranchMeta {
+                name: "ice".into(),
+                parent: "main".into(),
+                created_at_epoch_s: now().unwrap(),
+                ttl_seconds: 3600,
+                max_bytes: 10_000,
+                mode: BranchMode::IcebergRef { snapshot_id: 42 },
+            })
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(StringArray::from(vec!["value"]))],
+        )
+        .unwrap();
+        let make = |id| {
+            Arc::new(Pinned {
+                table: MemTable::try_new(schema.clone(), vec![vec![batch.clone()]]).unwrap(),
+                id,
+            })
+        };
+        let ctx = SessionContext::new();
+        ctx.register_table(
+            "right",
+            Arc::new(IcebergRefTableProvider::new(
+                make(42),
+                manager.clone(),
+                "ice".into(),
+            )),
+        )
+        .unwrap();
+        ctx.register_table(
+            "wrong",
+            Arc::new(IcebergRefTableProvider::new(
+                make(43),
+                manager,
+                "ice".into(),
+            )),
+        )
+        .unwrap();
+        assert_eq!(
+            ctx.sql("SELECT * FROM right")
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap()[0]
+                .num_rows(),
+            1
+        );
+        assert!(ctx
+            .sql("SELECT * FROM wrong")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .is_err());
+    }
+}

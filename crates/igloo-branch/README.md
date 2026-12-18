@@ -18,9 +18,10 @@ count against the quota until branch deletion.
 An unchanged branch delegates reads to its base provider. Once materialized,
 reads use the stored branch snapshot. This is not a cross-source snapshot and
 cannot guarantee consistency for an arbitrary changing external provider.
-Unsupported keys, unrecognized operations, non-main parents and Iceberg-ref
-scans fail closed. Iceberg-ref metadata alone does not create a usable Iceberg
-branch. Metadata is not durable across process restarts; existing overlay data
+Unsupported keys, unrecognized operations and non-main parents fail closed.
+`IcebergRefTableProvider` delegates only to a trusted `IcebergRefProvider`
+whose attested snapshot ID matches the branch metadata; no Iceberg catalog
+ref is created or promoted. The real Iceberg provider adapter is not yet wired. Metadata is not durable across process restarts; existing overlay data
 prevents reusing a branch name with nonempty storage. An out-of-runtime manager
 uses lazy expiration unless background cleanup is explicitly started in a Tokio
 runtime.
