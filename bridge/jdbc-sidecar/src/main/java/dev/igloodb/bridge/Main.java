@@ -77,13 +77,14 @@ public final class Main {
     };
   }
 
-  private record Pending(Connection connection, Statement statement, ResultSet result, long created) implements AutoCloseable {
-    public void close() { try { result.close(); } catch (Exception ignored) {} try { statement.close(); } catch (Exception ignored) {} try { connection.close(); } catch (Exception ignored) {} }
+  private record Pending(Connection connection, Statement statement, ResultSet result, long created, java.util.concurrent.Semaphore slots) implements AutoCloseable {
+    public void close() { try { result.close(); } catch (Exception ignored) {} try { statement.close(); } catch (Exception ignored) {} try { connection.close(); } catch (Exception ignored) {} slots.release(); }
   }
 
   static final class Producer extends NoOpFlightSqlProducer implements AutoCloseable {
     private final String url; private final int batchSize; private final RootAllocator allocator; private final Location location;
     private final ConcurrentHashMap<String, Pending> pending = new ConcurrentHashMap<>();
+    private final java.util.concurrent.Semaphore slots = new java.util.concurrent.Semaphore(128);
     private final java.util.concurrent.ScheduledExecutorService cleaner = Executors.newSingleThreadScheduledExecutor();
     Producer(String url, int batchSize, RootAllocator allocator, Location location) {
       this.url = url; this.batchSize = batchSize; this.allocator = allocator; this.location = location;
@@ -146,13 +147,14 @@ public final class Main {
       } catch (Exception failure) { listener.error(CallStatus.INTERNAL.withDescription("JDBC table discovery failed").toRuntimeException()); }
     }
     @Override public FlightInfo getFlightInfoStatement(CommandStatementQuery command, CallContext context, FlightDescriptor descriptor) {
-      Connection connection = null; Statement statement = null; ResultSet result = null;
+      Connection connection = null; Statement statement = null; ResultSet result = null; boolean reserved = false;
       try {
         String sql = command.getQuery();
         if (java.util.regex.Pattern.compile("\\b(insert|update|delete|merge|into|call|copy|execute|create|drop|alter|grant|revoke)\\b", java.util.regex.Pattern.CASE_INSENSITIVE).matcher(sql).find()) throw CallStatus.INVALID_ARGUMENT.withDescription("Potential write rejected").toRuntimeException();
         var statements = CCJSqlParserUtil.parseStatements(sql).getStatements();
         if (statements.size() != 1 || !(statements.get(0) instanceof Select)) throw CallStatus.INVALID_ARGUMENT.withDescription("Only one SELECT is accepted").toRuntimeException();
-        if (pending.size() >= 128) throw CallStatus.RESOURCE_EXHAUSTED.withDescription("Too many pending queries").toRuntimeException();
+        if (!slots.tryAcquire()) throw CallStatus.RESOURCE_EXHAUSTED.withDescription("Too many pending queries").toRuntimeException();
+        reserved = true;
         connection = open(); statement = connection.createStatement(ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY); statement.setFetchSize(batchSize);
         result = statement.executeQuery(command.getQuery());
         Schema schema = JdbcToArrowUtils.jdbcToArrowSchema(result.getMetaData(), JdbcToArrowUtils.getUtcCalendar());
@@ -160,10 +162,11 @@ public final class Main {
         TicketStatementQuery query = TicketStatementQuery.newBuilder().setStatementHandle(ByteString.copyFrom(handle, StandardCharsets.UTF_8)).build();
         Ticket ticket = new Ticket(Any.pack(query).toByteArray());
         FlightInfo info = new FlightInfo(schema, descriptor, List.of(new FlightEndpoint(ticket, location)), -1, -1);
-        pending.put(handle, new Pending(connection, statement, result, System.nanoTime()));
+        pending.put(handle, new Pending(connection, statement, result, System.nanoTime(), slots));
+        reserved = false;
         return info;
       } catch (Exception failure) {
-        if (result != null) try { result.close(); } catch (Exception ignored) {} if (statement != null) try { statement.close(); } catch (Exception ignored) {} if (connection != null) try { connection.close(); } catch (Exception ignored) {}
+        if (result != null) try { result.close(); } catch (Exception ignored) {} if (statement != null) try { statement.close(); } catch (Exception ignored) {} if (connection != null) try { connection.close(); } catch (Exception ignored) {} if (reserved) slots.release();
         throw CallStatus.INTERNAL.withDescription("JDBC query failed").toRuntimeException();
       }
     }
