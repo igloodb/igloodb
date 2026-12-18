@@ -32,6 +32,8 @@ class ProducerTest {
       assertNotNull(producer.getFlightInfoStatement(select, null, descriptor));
       var delete = CommandStatementQuery.newBuilder().setQuery("DELETE FROM sample").build();
       assertThrows(RuntimeException.class, () -> producer.getFlightInfoStatement(delete, null, descriptor));
+      var selectInto = CommandStatementQuery.newBuilder().setQuery("SELECT * INTO copy FROM sample").build();
+      assertThrows(RuntimeException.class, () -> producer.getFlightInfoStatement(selectInto, null, descriptor));
     }
     try (var connection = DriverManager.getConnection(url, "", ""); var stmt = connection.createStatement(); var rows = stmt.executeQuery("SELECT COUNT(*) FROM sample")) {
       assertTrue(rows.next()); assertEquals(1, rows.getInt(1));

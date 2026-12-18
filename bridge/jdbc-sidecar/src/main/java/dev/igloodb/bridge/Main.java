@@ -126,7 +126,9 @@ public final class Main {
     @Override public FlightInfo getFlightInfoStatement(CommandStatementQuery command, CallContext context, FlightDescriptor descriptor) {
       Connection connection = null; Statement statement = null; ResultSet result = null;
       try {
-        var statements = CCJSqlParserUtil.parseStatements(command.getQuery()).getStatements();
+        String sql = command.getQuery();
+        if (java.util.regex.Pattern.compile("\\b(insert|update|delete|merge|into|call|copy|execute|create|drop|alter|grant|revoke)\\b", java.util.regex.Pattern.CASE_INSENSITIVE).matcher(sql).find()) throw CallStatus.INVALID_ARGUMENT.withDescription("Potential write rejected").toRuntimeException();
+        var statements = CCJSqlParserUtil.parseStatements(sql).getStatements();
         if (statements.size() != 1 || !(statements.get(0) instanceof Select)) throw CallStatus.INVALID_ARGUMENT.withDescription("Only one SELECT is accepted").toRuntimeException();
         if (pending.size() >= 128) throw CallStatus.RESOURCE_EXHAUSTED.withDescription("Too many pending queries").toRuntimeException();
         connection = open(); statement = connection.createStatement(ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY); statement.setFetchSize(batchSize);
