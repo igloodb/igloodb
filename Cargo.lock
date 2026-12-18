@@ -3079,7 +3079,12 @@ dependencies = [
 name = "igloo-branch"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "datafusion",
+ "igloo-storage",
+ "object_store 0.13.2",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -3143,6 +3148,8 @@ dependencies = [
  "iceberg-catalog-rest",
  "iceberg-datafusion",
  "igloo-adbc",
+ "igloo-branch",
+ "igloo-flight-client",
  "igloo-ontology",
  "igloo-storage",
  "log",
