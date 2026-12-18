@@ -195,6 +195,7 @@ pub struct AgentSession {
     gate: Semaphore,
     pub demo: bool,
     branches: Option<Arc<igloo_branch::BranchManager>>,
+    demo_snapshot: Option<RecordBatch>,
 }
 
 impl AgentSession {
@@ -229,24 +230,27 @@ impl AgentSession {
     }
 
     pub fn new(engine: DataFusionEngine, demo: bool) -> Self {
-        let branches = demo.then(|| {
-            let store = object_store::memory::InMemory::new();
-            let overlay = igloo_storage::overlay::ObjectStoreOverlayStore::new(
-                Arc::new(store),
-                object_store::path::Path::from("branches"),
-            );
-            let manager = igloo_branch::BranchManager::new(Arc::new(overlay));
-            if tokio::runtime::Handle::try_current().is_ok() {
-                let _ = manager.start_gc(std::time::Duration::from_secs(60));
-            }
-            manager
-        });
         Self {
             engine,
             gate: Semaphore::new(1),
             demo,
-            branches,
+            branches: None,
+            demo_snapshot: None,
         }
+    }
+
+    fn enable_demo_branches(&mut self, snapshot: RecordBatch) {
+        let store = object_store::memory::InMemory::new();
+        let overlay = igloo_storage::overlay::ObjectStoreOverlayStore::new(
+            Arc::new(store),
+            object_store::path::Path::from("branches"),
+        );
+        let manager = igloo_branch::BranchManager::new(Arc::new(overlay));
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let _ = manager.start_gc(std::time::Duration::from_secs(60));
+        }
+        self.branches = Some(manager);
+        self.demo_snapshot = Some(snapshot);
     }
 
     fn branch_manager(&self) -> Result<&Arc<igloo_branch::BranchManager>, AgentError> {
@@ -301,21 +305,16 @@ impl AgentSession {
             )
         })?;
         let initialize = async {
-            let batches = self
-                .engine
-                .ctx
-                .table("sample_events")
-                .await?
-                .collect()
-                .await?;
-            let schema = batches
-                .first()
-                .ok_or_else(|| {
-                    datafusion::error::DataFusionError::Execution("demo snapshot empty".into())
-                })?
-                .schema();
-            let snapshot =
-                igloo_branch::TrustedMemorySnapshot::try_new(schema, batches, "id".into())?;
+            let batch = self.demo_snapshot.clone().ok_or_else(|| {
+                datafusion::error::DataFusionError::Execution(
+                    "trusted demo snapshot unavailable".into(),
+                )
+            })?;
+            let snapshot = igloo_branch::TrustedMemorySnapshot::try_new(
+                batch.schema(),
+                vec![batch],
+                "id".into(),
+            )?;
             manager
                 .commit_first_snapshot(&name, "sample_events", &snapshot, &snapshot)
                 .await
@@ -397,8 +396,10 @@ impl AgentSession {
             ],
         )
         .map_err(crate::errors::IglooError::from)?;
-        ctx.register_batch("sample_events", batch)?;
-        Ok(Self::new(DataFusionEngine { ctx }, true))
+        ctx.register_batch("sample_events", batch.clone())?;
+        let mut session = Self::new(DataFusionEngine { ctx }, true);
+        session.enable_demo_branches(batch);
+        Ok(session)
     }
 
     pub async fn demo_with_ontology() -> Result<Self, AgentError> {
@@ -421,7 +422,7 @@ impl AgentSession {
     pub fn capabilities(&self) -> Value {
         json!({"ok": true, "contract_version": "1", "engine": "igloo", "version": env!("CARGO_PKG_VERSION"),
             "demo": self.demo, "ontology_loaded": self.engine.ontology().is_some(), "semantic_tools": ["igloo_ontology_graph", "igloo_query_entity", "igloo_traverse"], "read_only": true, "read_only_scope": "main and configured sources", "sql_dialect": "DataFusion 54",
-            "branching": {"available": self.demo, "scope": "demo sample_events only; process-local and non-durable", "supported_writes": ["CTAS copy of sample_events", "literal INSERT", "event UPDATE by id", "DELETE by id"], "configured_sources": false},
+            "branching": {"available": self.branches.is_some(), "scope": "demo sample_events only; process-local and non-durable", "supported_writes": ["CTAS copy of sample_events", "literal INSERT", "event UPDATE by id", "DELETE by id"], "configured_sources": false},
             "max_rows": MAX_ROWS, "default_max_rows": 100, "max_timeout_ms": MAX_TIMEOUT_MS,
             "default_timeout_ms": DEFAULT_TIMEOUT_MS, "max_response_bytes": MAX_RESPONSE_BYTES,
             "max_sql_bytes": MAX_SQL_BYTES, "cache": "bypass", "int64_encoding": "decimal_string",
@@ -1585,6 +1586,44 @@ mod tests {
                 .unwrap_err()
                 .code,
             "read_only_violation"
+        );
+    }
+
+    #[tokio::test]
+    async fn branch_initialization_requires_private_demo_snapshot() {
+        let forged = AgentSession::new(
+            DataFusionEngine {
+                ctx: SessionContext::new(),
+            },
+            true,
+        );
+        assert_eq!(
+            forged
+                .branch_create("bad".into(), None, None, None)
+                .await
+                .unwrap_err()
+                .code,
+            "branch_unavailable"
+        );
+        let session = AgentSession::demo().unwrap();
+        session
+            .engine
+            .ctx
+            .deregister_table("sample_events")
+            .unwrap();
+        session
+            .branch_create("safe".into(), None, None, None)
+            .await
+            .unwrap();
+        let request = QueryRequest {
+            sql: "SELECT count(*) AS n FROM sample_events".into(),
+            branch: Some("safe".into()),
+            max_rows: None,
+            timeout_ms: None,
+        };
+        assert_eq!(
+            session.query(request, false).await.unwrap()["rows"][0]["n"],
+            "4"
         );
     }
 
