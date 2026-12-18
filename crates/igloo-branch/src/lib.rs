@@ -723,6 +723,11 @@ impl TrustedMemorySnapshot {
         while let Some(batch) = stream.try_next().await? {
             used = used
                 .checked_add(batch.get_array_memory_size())
+                .and_then(|n| {
+                    n.checked_add(std::mem::size_of::<
+                        datafusion::arrow::record_batch::RecordBatch,
+                    >())
+                })
                 .ok_or_else(invalid)?;
             if used > max_bytes {
                 return Err(DataFusionError::Execution(
@@ -1347,6 +1352,9 @@ impl datafusion::datasource::TableProvider for FederatedOverlayTableProvider {
             .store
             .load_ordered(&self.branch, &self.table)
             .await?;
+        // The branch existence check and overlay read are complete. Do not
+        // hold the global registry lock while a remote provider plans a scan.
+        drop(branches);
         if changes.is_empty() {
             return self.base.scan(state, projection, filters, limit).await;
         }
