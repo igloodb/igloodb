@@ -4,4 +4,4 @@ This draft sidecar executes Flight SQL statement queries using a separately supp
 
 Use database credentials that have **only read privileges**, including on callable functions. JDBC read-only mode and SQL parsing are defense in depth; drivers may ignore read-only mode and SELECT expressions can invoke side-effecting functions. Do not expose this unauthenticated plaintext service to an untrusted network. Source errors are redacted.
 
-This is not yet an operational connector: catalog and table metadata endpoints are unimplemented, so Igloo source registration cannot use it. Driver-specific behavior, timeout/cancellation and this Docker image have not been verified. Do not deploy it.
+This is not yet an operational connector: catalog and table metadata discovery, driver-specific behavior, timeout/cancellation and this Docker image have not been verified. Do not deploy it.
