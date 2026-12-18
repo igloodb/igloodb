@@ -70,6 +70,9 @@ pub async fn connect(
     };
     let mut endpoint = Endpoint::from_shared(settings.endpoint.clone()).map_err(|_| error())?;
     if let Some(tls) = &settings.tls {
+        if rustls::crypto::CryptoProvider::get_default().is_none() {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+        }
         let mut config = ClientTlsConfig::new().with_native_roots();
         if let Some(ca) = &tls.ca_pem {
             config = config.ca_certificate(Certificate::from_pem(ca));

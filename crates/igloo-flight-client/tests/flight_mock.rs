@@ -239,6 +239,7 @@ async fn discovers_tables_and_streams_partitions_with_local_filter() {
 
 #[tokio::test]
 async fn mutual_tls_requires_valid_client_identity() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     use rcgen::{
         BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
         KeyUsagePurpose,

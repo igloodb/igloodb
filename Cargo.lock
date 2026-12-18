@@ -3110,6 +3110,7 @@ dependencies = [
  "igloo-adbc",
  "prost",
  "rcgen",
+ "rustls",
  "tokio",
  "tokio-stream",
  "tonic",
