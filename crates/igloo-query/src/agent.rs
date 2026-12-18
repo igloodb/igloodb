@@ -192,6 +192,7 @@ pub struct AgentSession {
     pub engine: DataFusionEngine,
     gate: Semaphore,
     pub demo: bool,
+    branches: Option<Arc<igloo_branch::BranchManager>>,
 }
 
 impl AgentSession {
@@ -226,11 +227,118 @@ impl AgentSession {
     }
 
     pub fn new(engine: DataFusionEngine, demo: bool) -> Self {
+        let branches = demo.then(|| {
+            let store = object_store::memory::InMemory::new();
+            let overlay = igloo_storage::overlay::ObjectStoreOverlayStore::new(
+                Arc::new(store),
+                object_store::path::Path::from("branches"),
+            );
+            let manager = igloo_branch::BranchManager::new(Arc::new(overlay));
+            if tokio::runtime::Handle::try_current().is_ok() {
+                let _ = manager.start_gc(std::time::Duration::from_secs(60));
+            }
+            manager
+        });
         Self {
             engine,
             gate: Semaphore::new(1),
             demo,
+            branches,
         }
+    }
+
+    fn branch_manager(&self) -> Result<&Arc<igloo_branch::BranchManager>, AgentError> {
+        self.branches.as_ref().ok_or_else(|| {
+            AgentError::new(
+                "branch_unavailable",
+                "Branching is available only for the in-memory demo.",
+                "Use --demo or query main read-only.",
+            )
+        })
+    }
+
+    pub async fn branch_create(
+        &self,
+        name: String,
+        from: Option<String>,
+        ttl_seconds: Option<u64>,
+        max_bytes: Option<u64>,
+    ) -> Result<Value, AgentError> {
+        let manager = self.branch_manager()?;
+        let parent = from.unwrap_or_else(|| "main".into());
+        if parent != "main" {
+            return Err(AgentError::new(
+                "invalid_request",
+                "Only main can be used as a branch parent.",
+                "Omit from or choose main.",
+            ));
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| {
+                AgentError::new(
+                    "unavailable",
+                    "System clock unavailable.",
+                    "Check system time.",
+                )
+            })?
+            .as_secs();
+        let meta = igloo_branch::BranchMeta {
+            name: name.clone(),
+            parent,
+            created_at_epoch_s: now,
+            ttl_seconds: ttl_seconds.unwrap_or(86400),
+            max_bytes: max_bytes.unwrap_or(64 * 1024 * 1024),
+            mode: igloo_branch::BranchMode::FederatedOverlay,
+        };
+        manager.create(meta).await.map_err(|_| {
+            AgentError::new(
+                "branch_error",
+                "Could not create branch.",
+                "Check name, TTL, quota and existing branches.",
+            )
+        })?;
+        Ok(json!({"ok":true,"name":name,"scope":"demo metadata only; branch SQL is unavailable"}))
+    }
+
+    pub async fn branch_list(&self) -> Result<Value, AgentError> {
+        let branches = self.branch_manager()?.list().await.map_err(|_| {
+            AgentError::new("branch_error", "Could not list branches.", "Try again.")
+        })?;
+        Ok(
+            json!({"ok":true,"branches":branches.iter().map(|b| json!({"name":b.name,"parent":b.parent,"created_at_epoch_s":b.created_at_epoch_s,"ttl_seconds":b.ttl_seconds,"max_bytes":b.max_bytes})).collect::<Vec<_>>() }),
+        )
+    }
+
+    pub async fn branch_diff(&self, branch: &str) -> Result<Value, AgentError> {
+        let diff = self
+            .branch_manager()?
+            .compute_branch_diff(branch)
+            .await
+            .map_err(|_| {
+                AgentError::new(
+                    "branch_error",
+                    "Could not inspect branch.",
+                    "Check that the branch exists and has not expired.",
+                )
+            })?;
+        Ok(
+            json!({"ok":true,"branch":diff.branch,"base":diff.base,"tables":diff.tables.iter().map(|t| json!({"table":t.table,"inserted_rows":t.inserted_rows,"deleted_rows":t.deleted_rows,"schema_changes":t.schema_changes,"sample_rows":t.sample_rows})).collect::<Vec<_>>() }),
+        )
+    }
+
+    pub async fn branch_drop(&self, branch: &str) -> Result<Value, AgentError> {
+        self.branch_manager()?
+            .drop_branch(branch)
+            .await
+            .map_err(|_| {
+                AgentError::new(
+                    "branch_error",
+                    "Could not drop branch.",
+                    "Check that the branch exists and has not expired.",
+                )
+            })?;
+        Ok(json!({"ok":true,"branch":branch}))
     }
 
     /// In-memory fixture: no files, credentials, config, PostgreSQL, or model required.

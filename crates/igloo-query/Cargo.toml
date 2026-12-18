@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+igloo-branch.workspace = true
 igloo-flight-client.workspace = true
 igloo-adbc.workspace = true
 igloo-storage.workspace = true
