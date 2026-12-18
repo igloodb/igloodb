@@ -42,6 +42,7 @@ use std::{
 use tokio::sync::Mutex;
 
 type TableLockMap = HashMap<(String, String), Arc<Mutex<()>>>;
+type LocalTableMap = HashMap<(String, String), (datafusion::arrow::datatypes::SchemaRef, String)>;
 
 /// A process-local registry. One manager must exclusively own a given store prefix.
 pub struct BranchManager {
@@ -49,6 +50,7 @@ pub struct BranchManager {
     branches: Mutex<HashMap<String, BranchMeta>>,
     table_locks: Mutex<TableLockMap>,
     table_keys: Mutex<HashMap<(String, String), String>>,
+    local_tables: Mutex<LocalTableMap>,
 }
 
 fn now() -> Result<u64> {
@@ -68,6 +70,7 @@ impl BranchManager {
             branches: Mutex::new(HashMap::new()),
             table_locks: Mutex::new(HashMap::new()),
             table_keys: Mutex::new(HashMap::new()),
+            local_tables: Mutex::new(HashMap::new()),
         });
         if tokio::runtime::Handle::try_current().is_ok() {
             let _ = manager.start_gc(Duration::from_secs(60));
@@ -210,6 +213,81 @@ impl BranchManager {
             )
             .await?;
         Ok(expected_revision + 1)
+    }
+
+    /// Atomically registers a branch-local table with its initial snapshot.
+    /// The caller must first reject conflicts with visible base catalog names.
+    pub async fn create_table_from_snapshot(
+        &self,
+        branch: &str,
+        table: &str,
+        snapshot: &TrustedMemorySnapshot,
+    ) -> Result<()> {
+        let lock = self.table_lock(branch, table).await;
+        let _guard = lock.lock().await;
+        let branches = self.branches.lock().await;
+        let meta = branches.get(branch).ok_or_else(invalid)?;
+        if meta.created_at_epoch_s.saturating_add(meta.ttl_seconds) <= now()?
+            || !matches!(meta.mode, BranchMode::FederatedOverlay)
+        {
+            return Err(invalid());
+        }
+        let mut keys = self.table_keys.lock().await;
+        let mut local = self.local_tables.lock().await;
+        let id = (branch.to_owned(), table.to_owned());
+        if keys.contains_key(&id) || local.contains_key(&id) {
+            return Err(invalid());
+        }
+        let before =
+            datafusion::arrow::record_batch::RecordBatch::new_empty(snapshot.schema.clone());
+        let after =
+            datafusion::arrow::compute::concat_batches(&snapshot.schema, &snapshot.batches)?;
+        self.store
+            .append_ordered(
+                branch,
+                table,
+                igloo_storage::overlay::OrderedMutation::Initialize { before, after },
+                meta.max_bytes,
+            )
+            .await?;
+        keys.insert(id.clone(), snapshot.key_column.clone());
+        local.insert(id, (snapshot.schema.clone(), snapshot.key_column.clone()));
+        Ok(())
+    }
+    /// Returns metadata only for tables created in the specified active branch.
+    pub async fn branch_table_spec(
+        &self,
+        branch: &str,
+        table: &str,
+    ) -> Result<(datafusion::arrow::datatypes::SchemaRef, String)> {
+        let branches = self.branches.lock().await;
+        let meta = branches.get(branch).ok_or_else(invalid)?;
+        if meta.created_at_epoch_s.saturating_add(meta.ttl_seconds) <= now()? {
+            return Err(invalid());
+        }
+        self.local_tables
+            .lock()
+            .await
+            .get(&(branch.to_owned(), table.to_owned()))
+            .cloned()
+            .ok_or_else(invalid)
+    }
+
+    /// Lists branch-local table names without exposing other branches.
+    pub async fn branch_tables(&self, branch: &str) -> Result<Vec<String>> {
+        let branches = self.branches.lock().await;
+        let meta = branches.get(branch).ok_or_else(invalid)?;
+        if meta.created_at_epoch_s.saturating_add(meta.ttl_seconds) <= now()? {
+            return Err(invalid());
+        }
+        let local = self.local_tables.lock().await;
+        let mut tables: Vec<_> = local
+            .keys()
+            .filter(|(name, _)| name == branch)
+            .map(|(_, table)| table.clone())
+            .collect();
+        tables.sort();
+        Ok(tables)
     }
 
     /// Reads the current materialized branch state and its optimistic revision.
@@ -441,6 +519,14 @@ impl BranchManager {
         for name in expired {
             self.store.drop_branch(&name).await?;
             branches.remove(&name);
+            self.table_keys
+                .lock()
+                .await
+                .retain(|(branch, _), _| branch != &name);
+            self.local_tables
+                .lock()
+                .await
+                .retain(|(branch, _), _| branch != &name);
         }
         Ok(())
     }
@@ -466,6 +552,14 @@ impl BranchManager {
         }
         self.store.drop_branch(name).await?;
         branches.remove(name);
+        self.table_keys
+            .lock()
+            .await
+            .retain(|(branch, _), _| branch != name);
+        self.local_tables
+            .lock()
+            .await
+            .retain(|(branch, _), _| branch != name);
         Ok(())
     }
 }
@@ -744,6 +838,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn local_table_catalog_is_branch_scoped_and_quota_safe() {
+        use igloo_storage::overlay::ObjectStoreOverlayStore;
+        use object_store::{memory::InMemory, path::Path};
+        let manager = BranchManager::new(Arc::new(ObjectStoreOverlayStore::new(
+            Arc::new(InMemory::new()),
+            Path::from("test"),
+        )));
+        for (name, quota) in [("one", 1_000_000), ("two", 1)] {
+            manager
+                .create(BranchMeta {
+                    name: name.into(),
+                    parent: "main".into(),
+                    created_at_epoch_s: now().unwrap(),
+                    ttl_seconds: 3600,
+                    max_bytes: quota,
+                    mode: BranchMode::FederatedOverlay,
+                })
+                .await
+                .unwrap();
+        }
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
+        let batch =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(StringArray::from(vec!["a"]))])
+                .unwrap();
+        let snapshot = TrustedMemorySnapshot::try_new(schema, vec![batch], "id".into()).unwrap();
+        assert!(manager
+            .create_table_from_snapshot("two", "t", &snapshot)
+            .await
+            .is_err());
+        assert!(manager.branch_tables("two").await.unwrap().is_empty());
+        manager
+            .create_table_from_snapshot("one", "t", &snapshot)
+            .await
+            .unwrap();
+        assert!(manager
+            .create_table_from_snapshot("one", "t", &snapshot)
+            .await
+            .is_err());
+        assert_eq!(manager.branch_tables("one").await.unwrap(), vec!["t"]);
+        assert!(manager.branch_table_spec("two", "t").await.is_err());
+        assert_eq!(manager.branch_table_spec("one", "t").await.unwrap().1, "id");
+        manager.drop_branch("one").await.unwrap();
+        assert!(manager.branch_table_spec("one", "t").await.is_err());
+    }
+
+    #[tokio::test]
     async fn expired_branch_is_reclaimed() {
         use igloo_storage::overlay::ObjectStoreOverlayStore;
         use object_store::{memory::InMemory, path::Path};
@@ -948,6 +1088,15 @@ mod tests {
                 .unwrap();
             assert_eq!(values.value(0), expected);
         }
+    }
+
+    #[test]
+    fn diff_samples_are_bounded() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
+        let before = RecordBatch::new_empty(schema.clone());
+        let keys: Vec<String> = (0..30).map(|n| format!("key-{n}")).collect();
+        let after = RecordBatch::try_new(schema, vec![Arc::new(StringArray::from(keys))]).unwrap();
+        assert_eq!(changed_row_samples(&before, &after, 0).unwrap().len(), 20);
     }
 
     #[test]
