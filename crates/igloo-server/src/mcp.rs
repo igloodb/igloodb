@@ -10,10 +10,12 @@ use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};
 use rmcp::model::{CallToolResult, Implementation, ServerCapabilities, ServerConfig};
+use rmcp::schemars::{self, JsonSchema};
 use rmcp::transport::streamable_http_server::{
     session::never::NeverSessionManager, StreamableHttpServerConfig, StreamableHttpService,
 };
 use rmcp::{tool, tool_handler, tool_router, ServerHandler, ServiceExt};
+use serde::Deserialize;
 use serde_json::Value;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
@@ -21,6 +23,26 @@ use tokio::sync::Semaphore;
 use igloo_query::agent::{
     AgentError, AgentSession, EntityQueryRequest, QueryRequest, SchemaRequest, TraverseRequest,
 };
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct BranchCreateRequest {
+    pub name: String,
+    pub from: Option<String>,
+    pub ttl_seconds: Option<u64>,
+    pub max_bytes: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct BranchRequest {
+    pub branch: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct BranchDiffRequest {
+    pub branch: String,
+    pub table: Option<String>,
+    pub sample_limit: Option<usize>,
+}
 
 #[derive(Clone)]
 pub struct IglooMcp {
@@ -39,6 +61,75 @@ impl IglooMcp {
             session,
             tool_router: Self::tool_router(),
         }
+    }
+
+    #[tool(description = "Create an isolated branch when branching is available.")]
+    async fn igloo_branch_create(
+        &self,
+        Parameters(request): Parameters<BranchCreateRequest>,
+    ) -> CallToolResult {
+        result(
+            self.session
+                .branch_create(
+                    request.name,
+                    request.from,
+                    request.ttl_seconds,
+                    request.max_bytes,
+                )
+                .await,
+        )
+    }
+
+    #[tool(
+        description = "List available branches.",
+        annotations(read_only_hint = true, destructive_hint = false)
+    )]
+    async fn igloo_branch_list(&self) -> CallToolResult {
+        result(self.session.branch_list().await)
+    }
+
+    #[tool(
+        description = "Inspect an isolated branch diff.",
+        annotations(read_only_hint = true, destructive_hint = false)
+    )]
+    async fn igloo_branch_diff(
+        &self,
+        Parameters(request): Parameters<BranchDiffRequest>,
+    ) -> CallToolResult {
+        if request.table.is_some() || request.sample_limit.is_some() {
+            return result(Err(AgentError::new(
+                "unsupported",
+                "Table and sample filtering are not yet supported.",
+                "Request an unfiltered branch diff.",
+            )));
+        }
+        result(self.session.branch_diff(&request.branch).await)
+    }
+
+    #[tool(
+        description = "Prepare a reviewable branch merge proposal without modifying main.",
+        annotations(read_only_hint = true, destructive_hint = false)
+    )]
+    async fn igloo_branch_propose_merge(
+        &self,
+        Parameters(_request): Parameters<BranchRequest>,
+    ) -> CallToolResult {
+        result(Err(AgentError::new(
+            "unsupported",
+            "Merge proposals are not yet supported.",
+            "Inspect the branch diff instead.",
+        )))
+    }
+
+    #[tool(
+        description = "Drop an isolated branch.",
+        annotations(destructive_hint = true)
+    )]
+    async fn igloo_branch_drop(
+        &self,
+        Parameters(request): Parameters<BranchRequest>,
+    ) -> CallToolResult {
+        result(self.session.branch_drop(&request.branch).await)
     }
 
     #[tool(
