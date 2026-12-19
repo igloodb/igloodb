@@ -36,15 +36,18 @@ async fn sqlite_branch_mutations_are_isolated_from_main_and_source() {
         statement.execute_update().unwrap();
     }
     let original_file = std::fs::read(&path).unwrap();
+    let storage_uri = format!("file://{}", dir.path().join("branch-store").display());
     let config = Config::from_toml(
         &format!(
-        "[[adbc_sources]]\nname = 'local_db'\ndriver = {}\nuri = {}\ntables = ['sample_events']\n[branching]\nenabled = true\nsource_table = 'local_db.public.sample_events'\n",
-        json!(driver_name), json!(path.to_str().unwrap())
+        "[[adbc_sources]]\nname = 'local_db'\ndriver = {}\nuri = {}\ntables = ['sample_events']\n[branching]\nenabled = true\nsource_table = 'local_db.public.sample_events'\nstorage_uri = {}\n",
+        json!(driver_name), json!(path.to_str().unwrap()), json!(storage_uri)
     ),
         |_| None,
     )
     .unwrap();
     let session = AgentSession::from_config(&config).await.unwrap();
+    assert!(session.branch_state_is_durable());
+    assert!(AgentSession::from_config(&config).await.is_err());
     let (server_io, client_io) = tokio::io::duplex(65536);
     let server = tokio::spawn(async move {
         IglooMcp::new(session)
@@ -132,12 +135,15 @@ async fn sqlite_branch_mutations_are_isolated_from_main_and_source() {
     assert_eq!(proposal["main_mutated"], false);
     // The current draft deliberately fails closed until a safe promotion payload exists.
     assert_eq!(proposal["promotion"]["available"], false);
-    call!("igloo_branch_drop", json!({"branch":"trial"}));
-    call!("igloo_branch_drop", json!({"branch":"other"}));
     client.cancel().await.unwrap();
     server.await.unwrap();
     // A fresh source connection verifies that no write reached the SQLite file.
     let session = AgentSession::from_config(&config).await.unwrap();
+    assert!(session.branch_state_is_durable());
+    let recovered = session.query(serde_json::from_value(json!({"sql":"SELECT id, event, account_id FROM sample_events ORDER BY id", "branch":"trial"})).unwrap(), false).await.unwrap();
+    assert_eq!(recovered["rows"], branch["rows"]);
+    session.branch_drop("trial").await.unwrap();
+    session.branch_drop("other").await.unwrap();
     let result = session
         .query(serde_json::from_value(json!({"sql":sql})).unwrap(), false)
         .await

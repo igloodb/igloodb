@@ -481,10 +481,14 @@ impl Config {
                     .source_table
                     .as_ref()
                     .is_none_or(|table| table.trim().is_empty())
-                    || branching.storage_uri.is_some())
+                    || branching.storage_uri.as_ref().is_some_and(|uri| {
+                        url::Url::parse(uri)
+                            .ok()
+                            .is_none_or(|url| url.scheme() != "file" || url.to_file_path().is_err())
+                    }))
         }) {
             return Err(IglooError::Config(
-                "configured-source branching requires source_table and process-local storage"
+                "configured-source branching requires source_table and an optional local file storage URI"
                     .into(),
             ));
         }

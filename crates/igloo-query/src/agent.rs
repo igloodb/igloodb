@@ -199,6 +199,7 @@ pub struct AgentSession {
     branch_source: Option<String>,
     branch_default_ttl: u64,
     branch_max_bytes: u64,
+    branch_store_lock: Option<std::fs::File>,
 }
 
 impl AgentSession {
@@ -221,13 +222,11 @@ impl AgentSession {
 
     pub async fn from_config(config: &Config) -> Result<Self, AgentError> {
         if config.branching.as_ref().is_some_and(|b| {
-            b.enabled
-                && (b.storage_uri.is_some()
-                    || b.source_table.as_ref().is_none_or(|s| s.trim().is_empty()))
+            b.enabled && b.source_table.as_ref().is_none_or(|s| s.trim().is_empty())
         }) {
             return Err(AgentError::new(
                 "configuration_error",
-                "Branching requires a source table and process-local storage.",
+                "Branching requires a source table.",
                 "Check branching configuration.",
             ));
         }
@@ -251,7 +250,44 @@ impl AgentSession {
             .and_then(|b| b.source_table.clone());
         let mut session = Self::new(engine, false);
         if let Some(source) = branch_source {
-            session.enable_branch_manager();
+            if let Some(uri) = config
+                .branching
+                .as_ref()
+                .and_then(|b| b.storage_uri.as_deref())
+            {
+                let err = || {
+                    AgentError::new(
+                        "configuration_error",
+                        "Could not open durable branch storage.",
+                        "Use an exclusive local file URI and check storage permissions.",
+                    )
+                };
+                let url = url::Url::parse(uri).map_err(|_| err())?;
+                if url.scheme() != "file" || url.host_str().is_some_and(|host| host != "localhost")
+                {
+                    return Err(err());
+                }
+                let path = url.to_file_path().map_err(|_| err())?;
+                std::fs::create_dir_all(&path).map_err(|_| err())?;
+                let lock = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(path.join(".igloo-branch.lock"))
+                    .map_err(|_| err())?;
+                lock.try_lock().map_err(|_| err())?;
+                let (store, prefix) = igloo_storage::open_object_store(&url).map_err(|_| err())?;
+                let overlay = igloo_storage::overlay::ObjectStoreOverlayStore::new(store, prefix);
+                session.branches = Some(
+                    igloo_branch::BranchManager::open_durable(Arc::new(overlay))
+                        .await
+                        .map_err(|_| err())?,
+                );
+                session.branch_store_lock = Some(lock);
+            } else {
+                session.enable_branch_manager();
+            }
             session.branch_source = Some(source);
             if let Some(settings) = &config.branching {
                 session.branch_default_ttl = settings.default_ttl_seconds.unwrap_or(86400);
@@ -271,7 +307,12 @@ impl AgentSession {
             branch_source: None,
             branch_default_ttl: 86400,
             branch_max_bytes: 64 * 1024 * 1024,
+            branch_store_lock: None,
         }
+    }
+
+    pub fn branch_state_is_durable(&self) -> bool {
+        self.branch_store_lock.is_some()
     }
 
     fn enable_branch_manager(&mut self) {

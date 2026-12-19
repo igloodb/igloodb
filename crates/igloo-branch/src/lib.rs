@@ -1,6 +1,6 @@
 //! Branch metadata contracts.
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct BranchMeta {
     pub name: String,
     pub parent: String,
@@ -10,7 +10,7 @@ pub struct BranchMeta {
     pub mode: BranchMode,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum BranchMode {
     IcebergRef { snapshot_id: i64 },
     FederatedOverlay,
@@ -42,11 +42,19 @@ use std::{
 use tokio::sync::Mutex;
 
 type TableLockMap = HashMap<(String, String), Arc<Mutex<()>>>;
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct Manifest {
+    meta: BranchMeta,
+    tables: HashMap<String, (String, bool)>,
+}
+
 type LocalTableMap = HashMap<(String, String), (datafusion::arrow::datatypes::SchemaRef, String)>;
 
 /// A process-local registry. One manager must exclusively own a given store prefix.
 pub struct BranchManager {
     store: Arc<dyn OverlayStore>,
+    durable: bool,
+    manifests: Mutex<HashMap<String, Manifest>>,
     branches: Mutex<HashMap<String, BranchMeta>>,
     table_locks: Mutex<TableLockMap>,
     table_keys: Mutex<HashMap<(String, String), String>>,
@@ -67,6 +75,8 @@ impl BranchManager {
     pub fn new(store: Arc<dyn OverlayStore>) -> Arc<Self> {
         let manager = Arc::new(Self {
             store,
+            durable: false,
+            manifests: Mutex::new(HashMap::new()),
             branches: Mutex::new(HashMap::new()),
             table_locks: Mutex::new(HashMap::new()),
             table_keys: Mutex::new(HashMap::new()),
@@ -76,6 +86,121 @@ impl BranchManager {
             let _ = manager.start_gc(Duration::from_secs(60));
         }
         manager
+    }
+    /// Recover a store prefix owned exclusively by this manager. Incomplete or
+    /// inconsistent records fail closed; no source writes are performed.
+    pub async fn open_durable(store: Arc<dyn OverlayStore>) -> Result<Arc<Self>> {
+        let mut branches = HashMap::new();
+        let mut manifests = HashMap::new();
+        let mut keys = HashMap::new();
+        let mut local = HashMap::new();
+        for (name, bytes) in store.load_branch_metadata().await? {
+            let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+            if name != manifest.meta.name
+                || manifest.meta.parent != "main"
+                || manifest.meta.max_bytes == 0
+            {
+                return Err(invalid());
+            }
+            if manifest
+                .meta
+                .created_at_epoch_s
+                .saturating_add(manifest.meta.ttl_seconds)
+                <= now()?
+            {
+                store.drop_branch(&name).await?;
+                continue;
+            }
+            let mut touched = store.touched_tables(&name).await?;
+            touched.sort();
+            let mut expected: Vec<_> = manifest.tables.keys().cloned().collect();
+            expected.sort();
+            if touched != expected {
+                return Err(invalid());
+            }
+            for (table, (key, is_local)) in &manifest.tables {
+                let changes = store.load_ordered(&name, table).await?;
+                let Some(igloo_storage::overlay::OrderedMutation::Initialize { before, .. }) =
+                    changes.first()
+                else {
+                    return Err(invalid());
+                };
+                if changes
+                    .iter()
+                    .skip(1)
+                    .any(|v| !matches!(v, igloo_storage::overlay::OrderedMutation::Replace { .. }))
+                {
+                    return Err(invalid());
+                }
+                let after = match changes.last() {
+                    Some(igloo_storage::overlay::OrderedMutation::Initialize { after, .. })
+                    | Some(igloo_storage::overlay::OrderedMutation::Replace { after }) => after,
+                    _ => return Err(invalid()),
+                };
+                if before.schema() != after.schema() {
+                    return Err(invalid());
+                }
+                TrustedMemorySnapshot::try_new(after.schema(), vec![after.clone()], key.clone())?;
+                let id = (name.clone(), table.clone());
+                keys.insert(id.clone(), key.clone());
+                if *is_local {
+                    local.insert(id, (after.schema(), key.clone()));
+                }
+            }
+            branches.insert(name.clone(), manifest.meta.clone());
+            manifests.insert(name, manifest);
+        }
+        let manager = Arc::new(Self {
+            store,
+            durable: true,
+            manifests: Mutex::new(manifests),
+            branches: Mutex::new(branches),
+            table_locks: Mutex::new(HashMap::new()),
+            table_keys: Mutex::new(keys),
+            local_tables: Mutex::new(local),
+        });
+        let _ = manager.start_gc(Duration::from_secs(60));
+        Ok(manager)
+    }
+    async fn save_manifest(&self, manifest: &Manifest) -> Result<()> {
+        let data = serde_json::to_vec(manifest).map_err(|_| invalid())?;
+        self.store
+            .save_branch_metadata(&manifest.meta.name, data, manifest.meta.max_bytes)
+            .await
+    }
+    async fn record_table_intent(
+        &self,
+        meta: &BranchMeta,
+        table: &str,
+        key: &str,
+        local: bool,
+    ) -> Result<()> {
+        if !self.durable {
+            return Ok(());
+        }
+        let mut manifests = self.manifests.lock().await;
+        let mut manifest = manifests.get(&meta.name).cloned().ok_or_else(invalid)?;
+        if manifest
+            .tables
+            .insert(table.into(), (key.into(), local))
+            .is_some()
+        {
+            return Err(invalid());
+        }
+        self.save_manifest(&manifest).await?;
+        manifests.insert(meta.name.clone(), manifest);
+        Ok(())
+    }
+    async fn rollback_table_intent(&self, meta: &BranchMeta, table: &str) -> Result<()> {
+        if !self.durable {
+            return Ok(());
+        }
+        let mut manifests = self.manifests.lock().await;
+        let mut manifest = manifests.get(&meta.name).cloned().ok_or_else(invalid)?;
+        manifest.tables.remove(table);
+        self.save_manifest(&manifest).await?;
+        manifests.insert(meta.name.clone(), manifest);
+        Ok(())
     }
     /// Serializes all table mutations made through this manager.
     pub async fn table_lock(&self, branch: &str, table: &str) -> Arc<Mutex<()>> {
@@ -122,6 +247,17 @@ impl BranchManager {
         if branches.contains_key(&meta.name) || self.store.branch_bytes(&meta.name).await? != 0 {
             return Err(invalid());
         }
+        if self.durable {
+            let manifest = Manifest {
+                meta: meta.clone(),
+                tables: HashMap::new(),
+            };
+            self.save_manifest(&manifest).await?;
+            self.manifests
+                .lock()
+                .await
+                .insert(meta.name.clone(), manifest);
+        }
         branches.insert(meta.name.clone(), meta);
         Ok(())
     }
@@ -150,7 +286,10 @@ impl BranchManager {
             datafusion::arrow::compute::concat_batches(&before.schema, &before.batches)?;
         let after_batch =
             datafusion::arrow::compute::concat_batches(&after.schema, &after.batches)?;
-        self.store
+        self.record_table_intent(meta, table, &before.key_column, false)
+            .await?;
+        let result = self
+            .store
             .append_ordered(
                 branch,
                 table,
@@ -160,7 +299,11 @@ impl BranchManager {
                 },
                 meta.max_bytes,
             )
-            .await?;
+            .await;
+        if let Err(error) = result {
+            self.rollback_table_intent(meta, table).await?;
+            return Err(error);
+        }
         self.table_keys.lock().await.insert(
             (branch.to_owned(), table.to_owned()),
             before.key_column.clone(),
@@ -242,14 +385,21 @@ impl BranchManager {
             datafusion::arrow::record_batch::RecordBatch::new_empty(snapshot.schema.clone());
         let after =
             datafusion::arrow::compute::concat_batches(&snapshot.schema, &snapshot.batches)?;
-        self.store
+        self.record_table_intent(meta, table, &snapshot.key_column, true)
+            .await?;
+        let result = self
+            .store
             .append_ordered(
                 branch,
                 table,
                 igloo_storage::overlay::OrderedMutation::Initialize { before, after },
                 meta.max_bytes,
             )
-            .await?;
+            .await;
+        if let Err(error) = result {
+            self.rollback_table_intent(meta, table).await?;
+            return Err(error);
+        }
         keys.insert(id.clone(), snapshot.key_column.clone());
         local.insert(id, (snapshot.schema.clone(), snapshot.key_column.clone()));
         Ok(())
@@ -525,6 +675,7 @@ impl BranchManager {
         for name in expired {
             self.store.drop_branch(&name).await?;
             branches.remove(&name);
+            self.manifests.lock().await.remove(&name);
             self.table_keys
                 .lock()
                 .await
@@ -558,6 +709,7 @@ impl BranchManager {
         }
         self.store.drop_branch(name).await?;
         branches.remove(name);
+        self.manifests.lock().await.remove(name);
         self.table_keys
             .lock()
             .await
@@ -826,6 +978,108 @@ mod tests {
                 .is_err()
         );
     }
+    #[tokio::test]
+    async fn durable_failed_snapshot_quota_rolls_back_intent() {
+        use igloo_storage::overlay::ObjectStoreOverlayStore;
+        use object_store::{memory::InMemory, path::Path};
+        let backend = Arc::new(InMemory::new());
+        let store = || {
+            Arc::new(ObjectStoreOverlayStore::new(
+                backend.clone(),
+                Path::from("quota"),
+            ))
+        };
+        let manager = BranchManager::open_durable(store()).await.unwrap();
+        manager
+            .create(BranchMeta {
+                name: "b".into(),
+                parent: "main".into(),
+                created_at_epoch_s: now().unwrap(),
+                ttl_seconds: 3600,
+                max_bytes: 512,
+                mode: BranchMode::FederatedOverlay,
+            })
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(StringArray::from(vec!["one"]))],
+        )
+        .unwrap();
+        let snapshot = TrustedMemorySnapshot::try_new(schema, vec![batch], "id".into()).unwrap();
+        assert!(manager
+            .commit_first_snapshot("b", "source", &snapshot, &snapshot)
+            .await
+            .is_err());
+        drop(manager);
+        let recovered = BranchManager::open_durable(store()).await.unwrap();
+        assert_eq!(recovered.list().await.unwrap().len(), 1);
+        assert!(recovered.snapshot_view("b", "source").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn durable_registry_recovers_snapshots_and_rejects_incomplete_intent() {
+        use igloo_storage::overlay::ObjectStoreOverlayStore;
+        use object_store::{memory::InMemory, path::Path};
+        let backend = Arc::new(InMemory::new());
+        let store = || {
+            Arc::new(ObjectStoreOverlayStore::new(
+                backend.clone(),
+                Path::from("durable"),
+            ))
+        };
+        let manager = BranchManager::open_durable(store()).await.unwrap();
+        manager
+            .create(BranchMeta {
+                name: "b".into(),
+                parent: "main".into(),
+                created_at_epoch_s: now().unwrap(),
+                ttl_seconds: 3600,
+                max_bytes: 1_000_000,
+                mode: BranchMode::FederatedOverlay,
+            })
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(StringArray::from(vec!["one"]))],
+        )
+        .unwrap();
+        let snapshot = TrustedMemorySnapshot::try_new(schema, vec![batch], "id".into()).unwrap();
+        manager
+            .commit_first_snapshot("b", "source", &snapshot, &snapshot)
+            .await
+            .unwrap();
+        manager
+            .create_table_from_snapshot("b", "copy", &snapshot)
+            .await
+            .unwrap();
+        drop(manager);
+        let recovered = BranchManager::open_durable(store()).await.unwrap();
+        assert_eq!(recovered.list().await.unwrap().len(), 1);
+        assert_eq!(
+            recovered
+                .snapshot_view("b", "source")
+                .await
+                .unwrap()
+                .1
+                .batches()[0]
+                .num_rows(),
+            1
+        );
+        assert_eq!(recovered.branch_tables("b").await.unwrap(), vec!["copy"]);
+        let manifest = recovered.manifests.lock().await.get("b").unwrap().clone();
+        let mut broken = manifest;
+        broken
+            .tables
+            .insert("incomplete".into(), ("id".into(), false));
+        recovered.save_manifest(&broken).await.unwrap();
+        drop(recovered);
+        assert!(BranchManager::open_durable(store()).await.is_err());
+    }
+
     #[tokio::test]
     async fn mutations_change_only_materialized_branch_rows() {
         use igloo_storage::overlay::ObjectStoreOverlayStore;
