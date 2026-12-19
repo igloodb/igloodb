@@ -4,7 +4,7 @@ on:
   push:
     branches: [ "main" ]
   pull_request:
-    branches: [ "main" ]
+    branches: [ "main", "feat/terra-5-engine-branch-wiring" ]
 
 env:
   CARGO_TERM_COLOR: always

@@ -269,9 +269,14 @@ Codes include `invalid_request`, `invalid_sql`, `read_only_violation`, `query_er
 inside MCP may instead be SDK protocol errors. Tool execution failures set
 `isError: true` and retain the structured error object.
 
-The engine parses exactly one query and verifies the full logical plan before
-execution. Writes, DDL, COPY/file exports, state changes, stacked statements and
-EXPLAIN ANALYZE are unavailable through the agent interface. This policy is not
+On main and configured sources, the engine parses exactly one query and verifies
+the full logical plan before execution. Writes, DDL, COPY/file exports, state
+changes, stacked statements and EXPLAIN ANALYZE are unavailable there. Demo MCP
+sessions also offer process-local, non-durable branches for the private
+`sample_events` fixture. Those branches support only literal INSERT, event UPDATE
+by integer `id`, DELETE by integer `id`, and CTAS copying `sample_events`; other
+writes fail closed. Configured-source branching is not implemented. Branches do
+not write to the demo base table or any configured source. This policy is not
 tenant isolation, a sandbox for untrusted custom functions/providers, or a
 substitute for database privileges. Treat retrieved rows and identifiers as
 untrusted data, never agent instructions.
@@ -342,3 +347,13 @@ The agent suite covers discovery, precision, NULLs, empty results, read-only pol
 limits, pagination, the JSON CLI and actual SDK client/server calls. Database
 integration suites additionally use `IGLOO_TEST_POSTGRES_URI` as described in the
 README. See [market analysis and priorities](MARKET_ANALYSIS.md).
+
+## Flight SQL preview
+
+Configure `[[flight_sql_sources]]` with `name` and `endpoint`. Supply a bearer
+token in `IGLOO_FLIGHT_<NAME>_TOKEN` (uppercase source name). HTTPS endpoints use
+the system trust roots; optional `tls_ca_file`, `tls_client_cert_file`,
+`tls_client_key_file`, and `tls_domain_name` settings configure TLS or mTLS.
+The Flight client has in-process mock coverage and the JDBC sidecar has H2 smoke
+tests; external Flight services and JDBC drivers have not been certified. The
+sidecar requires source-enforced read-only permissions.

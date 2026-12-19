@@ -151,7 +151,22 @@ fn identifiers_and_inventory_do_not_overstate_coverage() {
     assert!(IdentifierDialect::Ansi.quote("bad\0name").is_err());
     let inventory = igloo::connectors::inventory();
     assert_eq!(inventory["routes"][1]["status"], "experimental");
-    assert_eq!(inventory["routes"][4]["status"], "planned");
+    let routes = inventory["routes"].as_array().unwrap();
+    assert_eq!(
+        routes
+            .iter()
+            .find(|r| r["id"] == "cdc_replication")
+            .unwrap()["status"],
+        "planned"
+    );
+    assert_eq!(
+        routes.iter().find(|r| r["id"] == "flight_sql").unwrap()["status"],
+        "experimental"
+    );
+    assert_eq!(
+        routes.iter().find(|r| r["id"] == "jdbc_sidecar").unwrap()["status"],
+        "experimental"
+    );
     assert!(inventory["adbc_candidates"]["compatibility"]
         .as_str()
         .unwrap()
