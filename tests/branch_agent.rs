@@ -180,6 +180,17 @@ async fn sqlite_branch_mutations_are_isolated_from_main_and_source() {
             false,
         )
         .await;
-    assert!(write.is_err());
+    assert!(write.is_ok());
+    let read = product_session
+        .query(
+            serde_json::from_value(
+                json!({"sql":"SELECT id, name FROM sample_events", "branch":"product"}),
+            )
+            .unwrap(),
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(read["rows"], json!([]));
     assert_eq!(std::fs::read(&path).unwrap(), original_file);
 }

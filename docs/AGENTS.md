@@ -78,21 +78,23 @@ registered tables, not every database object or relationship.
 ### Experimental branch snapshots
 
 This draft supports an opt-in, process-local branch snapshot of one configured
-source table. The table must have a unique, non-null `id` column of Int64 or
-Utf8 type. Configure it with:
+source table. The table must have a unique, non-null key column of Int64 or
+Utf8 type. The default key column is `id`; configure another using `key_column`.
+For example:
 
 ```toml
 [branching]
 enabled = true
 source_table = "local_db.public.sample_events"
+key_column = "id"
 ```
 
 Create a branch with `igloo_branch_create`, then pass its name as `branch` to
 `igloo_query` or `igloo_explain`. Within that branch the snapshot is named
 `sample_events`; qualified access to the configured source is rejected. The
-supported writes on the demo-shaped schema are literal inserts, event updates by
-id and deletes by id. Copies of `sample_events` into a branch-local table work
-for other captured schemas; other writes fail closed. Main and the configured
+supported writes on the demo-shaped schema are literal inserts and event updates
+by id. Deletes by Int64 `id` and copies of `sample_events` into a branch-local
+table also work for other captured schemas; other writes fail closed. Main and the configured
 source stay read-only. Snapshot capture reads the source once but does not
 establish a transaction or shared snapshot across sources. Branches disappear
 when the process exits. Merge proposals report promotion as unavailable; no

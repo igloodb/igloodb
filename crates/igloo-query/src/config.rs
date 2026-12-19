@@ -261,6 +261,8 @@ pub struct BranchingConfig {
     /// Fully qualified source table with a unique, non-null Int64 or Utf8 id.
     /// Its isolated snapshot is exposed as sample_events in branch queries only.
     pub source_table: Option<String>,
+    /// Unique non-null Int64 or Utf8 key; defaults to id.
+    pub key_column: Option<String>,
     pub default_ttl_seconds: Option<u64>,
     pub max_branch_bytes: Option<u64>,
 }
@@ -274,6 +276,7 @@ impl std::fmt::Debug for BranchingConfig {
                 &self.storage_uri.as_ref().map(|_| "[REDACTED]"),
             )
             .field("source_table", &self.source_table)
+            .field("key_column", &self.key_column)
             .field("default_ttl_seconds", &self.default_ttl_seconds)
             .field("max_branch_bytes", &self.max_branch_bytes)
             .finish()
