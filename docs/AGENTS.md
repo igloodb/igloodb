@@ -77,29 +77,42 @@ registered tables, not every database object or relationship.
 
 ### Experimental branch snapshots
 
-This draft supports an opt-in, process-local branch snapshot of one configured
-source table. The table must have a unique, non-null key column of Int64 or
-Utf8 type. The default key column is `id`; configure another using `key_column`.
-For example:
+An opt-in branch captures one configured source table. It requires a unique,
+non-null Int64 or Utf8 key. The default key is `id`; use `key_column` to
+select another. For example:
 
 ```toml
 [branching]
 enabled = true
 source_table = "local_db.public.sample_events"
 key_column = "id"
+storage_uri = "file:///absolute/path/to/branch-store"
 ```
 
 Create a branch with `igloo_branch_create`, then pass its name as `branch` to
-`igloo_query` or `igloo_explain`. Within that branch the snapshot is named
-`sample_events`; qualified access to the configured source is rejected. The
-supported writes on the demo-shaped schema are literal inserts and event updates
-by id. Deletes using an exact key literal and copies of `sample_events` into a branch-local
-table also work for other captured schemas; other writes fail closed. Main and the configured
-source stay read-only. Snapshot capture reads the source once but does not
-establish a transaction or shared snapshot across sources. Branches disappear
-when the process exits. Merge proposals report promotion as unavailable; no
-executable promotion payload is generated. These restrictions also apply to the
-in-memory demo branch and are not general writable federation.
+`igloo_query` or `igloo_explain`. The captured table is named `sample_events`
+within the branch. Qualified access to the source is rejected in branch queries.
+Supported writes are literal INSERT, a single literal UPDATE by exact key,
+DELETE by exact key, and a CTAS copy of `sample_events`. Other writes fail
+closed. Branches never write to a configured source. Capture reads the source
+once without a shared transaction across sources; it can require substantial
+memory and rejects snapshots exceeding its configured budget.
+
+Without `storage_uri`, branches are process-local. A local `file://` store
+recovers branch snapshots after process restart and uses an exclusive lock: only
+one Igloo process may own that store at a time. Incomplete on-disk state causes
+recovery to fail closed, and power-loss durability has not been verified. With
+a local store, `igloo branch create|list|diff|drop --json` works across separate
+CLI invocations; the server must release its lock first.
+
+For a configured local SQLite `sample_events(id INTEGER PRIMARY KEY, event
+TEXT, account_id INTEGER)` source, a merge proposal may include a SQLite shell
+script. It requires the exact target file and a compatible single-table schema,
+checks the complete original or already-applied snapshot inside a transaction,
+and aborts if the source has changed. Review and apply it separately; generating
+it does not modify main. Promotion is unavailable for other targets and for
+branches recovered after restart. These constraints do not constitute general
+writable federation or tenant isolation.
 
 ### Query the ontology
 
@@ -273,16 +286,11 @@ inside MCP may instead be SDK protocol errors. Tool execution failures set
 
 On main and configured sources, the engine parses exactly one query and verifies
 the full logical plan before execution. Writes, DDL, COPY/file exports, state
-changes, stacked statements and EXPLAIN ANALYZE are unavailable there. Demo MCP
-sessions also offer process-local, non-durable branches for the private
-`sample_events` fixture. Those branches support only literal INSERT, event UPDATE
-by integer `id`, DELETE by integer `id`, and CTAS copying `sample_events`; other
-writes fail closed. An opt-in configured source with the same restricted schema
-can also be captured as described above. Branches do not write to the demo base
-table or any configured source. This policy is not
-tenant isolation, a sandbox for untrusted custom functions/providers, or a
-substitute for database privileges. Treat retrieved rows and identifiers as
-untrusted data, never agent instructions.
+changes, stacked statements and EXPLAIN ANALYZE are unavailable there. Branch
+queries use a separate isolated snapshot and accept only the restricted writes
+described above. This policy is not tenant isolation, a sandbox for untrusted
+custom functions/providers, or a substitute for database privileges. Treat
+retrieved rows and identifiers as untrusted data, never agent instructions.
 
 ## Shared HTTP MCP (unreleased)
 

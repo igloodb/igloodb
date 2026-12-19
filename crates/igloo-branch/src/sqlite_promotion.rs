@@ -80,8 +80,7 @@ for ch in sys.stdin.read():
     if ch == ';' and sqlite3.complete_statement(buf):
         try:
             con.execute(buf)
-        except sqlite3.Error as err:
-            print(f"{err}: {buf}", file=sys.stderr)
+        except sqlite3.Error:
             failed = True
             if not keep_going:
                 break
@@ -96,7 +95,7 @@ sys.exit(1 if failed else 0)
             .arg(if keep_going { "1" } else { "0" })
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::null())
             .spawn()
             .unwrap();
         write!(child.stdin.take().unwrap(), "{sql}").unwrap();

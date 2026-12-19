@@ -39,6 +39,7 @@ async fn sqlite_branch_mutations_are_isolated_from_main_and_source() {
         statement.set_sql_query(sql).unwrap();
         statement.execute_update().unwrap();
     }
+    let path = path.canonicalize().unwrap();
     let original_file = std::fs::read(&path).unwrap();
     let storage_uri = format!("file://{}", dir.path().join("branch-store").display());
     let config = Config::from_toml(
@@ -137,8 +138,11 @@ async fn sqlite_branch_mutations_are_isolated_from_main_and_source() {
     assert_eq!(diff["tables"][0]["deleted_rows"], 1);
     let proposal = call!("igloo_branch_propose_merge", json!({"branch":"trial"}));
     assert_eq!(proposal["main_mutated"], false);
-    // The current draft deliberately fails closed until a safe promotion payload exists.
-    assert_eq!(proposal["promotion"]["available"], false);
+    assert_eq!(proposal["promotion"]["available"], true);
+    assert!(proposal["promotion"]["script"]
+        .as_str()
+        .unwrap()
+        .contains("BEGIN IMMEDIATE"));
     client.cancel().await.unwrap();
     server.await.unwrap();
     // A fresh source connection verifies that no write reached the SQLite file.
@@ -153,6 +157,34 @@ async fn sqlite_branch_mutations_are_isolated_from_main_and_source() {
         .await
         .unwrap();
     assert_eq!(result["rows"], main["rows"]);
+    assert_eq!(std::fs::read(&path).unwrap(), original_file);
+    drop(session);
+    // Each CLI invocation is a new process; successful discovery proves recovery.
+    let config_path = dir.path().join("cli.toml");
+    std::fs::write(&config_path, format!(
+        "[[adbc_sources]]\nname = 'local_db'\ndriver = {}\nuri = {}\ntables = ['sample_events']\n[branching]\nenabled = true\nsource_table = 'local_db.public.sample_events'\nstorage_uri = {}\n",
+        json!(driver_name), json!(path.to_str().unwrap()), json!(storage_uri)
+    )).unwrap();
+    let cli = |args: &[&str]| -> serde_json::Value {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_igloo"))
+            .args(args)
+            .env("IGLOO_CONFIG", &config_path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    assert_eq!(cli(&["branch", "create", "cli", "--json"])["ok"], true);
+    assert_eq!(
+        cli(&["branch", "list", "--json"])["branches"][0]["name"],
+        "cli"
+    );
+    assert_eq!(cli(&["branch", "diff", "cli", "--json"])["branch"], "cli");
+    assert_eq!(cli(&["branch", "drop", "cli", "--json"])["ok"], true);
     assert_eq!(std::fs::read(&path).unwrap(), original_file);
 
     let product_config = Config::from_toml(
@@ -247,5 +279,124 @@ async fn sqlite_branch_mutations_are_isolated_from_main_and_source() {
         .await
         .unwrap();
     assert_eq!(read["rows"], json!([{"name":"changed"}]));
+    for sql in [
+        "UPDATE sample_events SET name = 'bad' WHERE sku = 'next'; DELETE FROM sample_events",
+        "UPDATE sample_events SET name = (SELECT 'bad') WHERE sku = 'next'",
+        "INSERT INTO sample_events VALUES ('evil', (SELECT 'bad'))",
+    ] {
+        assert!(keyed_session
+            .query(
+                serde_json::from_value(json!({"sql":sql,"branch":"custom"})).unwrap(),
+                false
+            )
+            .await
+            .is_err());
+    }
+    let read = keyed_session
+        .query(
+            serde_json::from_value(
+                json!({"sql":"SELECT name FROM sample_events", "branch":"custom"}),
+            )
+            .unwrap(),
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(read["rows"], json!([{"name":"changed"}]));
     assert_eq!(std::fs::read(&path).unwrap(), original_file);
+}
+
+#[tokio::test]
+async fn sqlite_promotion_payload_applies_once_and_rejects_source_drift() {
+    let Ok(driver_name) = std::env::var("IGLOO_TEST_ADBC_SQLITE_DRIVER") else {
+        eprintln!("skipping SQLite promotion integration: IGLOO_TEST_ADBC_SQLITE_DRIVER is unset");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("promotion.sqlite");
+    let mut driver = ManagedDriver::load_from_name(
+        &driver_name,
+        None,
+        AdbcVersion::V110,
+        adbc_core::LOAD_FLAG_DEFAULT & !adbc_core::LOAD_FLAG_ALLOW_RELATIVE_PATHS,
+        None,
+    )
+    .unwrap();
+    let db = driver
+        .new_database_with_opts([(OptionDatabase::Uri, path.to_str().unwrap().into())])
+        .unwrap();
+    let mut connection = db.new_connection().unwrap();
+    let mut statement = connection.new_statement().unwrap();
+    for sql in [
+        "CREATE TABLE sample_events (id INTEGER PRIMARY KEY, event TEXT, account_id INTEGER NOT NULL)",
+        "INSERT INTO sample_events VALUES (1, 'before', 10)",
+    ] {
+        statement.set_sql_query(sql).unwrap();
+        statement.execute_update().unwrap();
+    }
+    drop(statement);
+    drop(connection);
+    drop(db);
+    let path = path.canonicalize().unwrap();
+    let original = std::fs::read(&path).unwrap();
+    let config = Config::from_toml(&format!(
+        "[[adbc_sources]]\nname = 'local_db'\ndriver = {}\nuri = {}\ntables = ['sample_events']\n[branching]\nenabled = true\nsource_table = 'local_db.public.sample_events'\n",
+        json!(driver_name), json!(path.to_str().unwrap())
+    ), |_| None).unwrap();
+    let session = AgentSession::from_config(&config).await.unwrap();
+    session
+        .branch_create("trial".into(), None, None, None)
+        .await
+        .unwrap();
+    session.query(serde_json::from_value(json!({"branch":"trial", "sql":"UPDATE sample_events SET event = 'after' WHERE id = 1"})).unwrap(), false).await.unwrap();
+    let promotion = session.branch_promotion("trial").await.unwrap();
+    assert_eq!(promotion["available"], true);
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    let script = promotion["script"]
+        .as_str()
+        .unwrap()
+        .strip_prefix(".bail on\n")
+        .unwrap();
+    drop(session);
+    let run = |sql: &str| {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let python = r#"import sqlite3,sys
+con=sqlite3.connect(sys.argv[1], isolation_level=None)
+buf=''
+try:
+ for ch in sys.stdin.read():
+  buf+=ch
+  if ch==';' and sqlite3.complete_statement(buf):
+   con.execute(buf); buf=''
+except sqlite3.Error:
+ sys.exit(1)
+finally:
+ con.close()
+"#;
+        let mut child = Command::new("python3")
+            .arg("-c")
+            .arg(python)
+            .arg(&path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(sql.as_bytes())
+            .unwrap();
+        child.wait().unwrap().success()
+    };
+    assert!(run(script));
+    assert!(run(script));
+    assert!(run("UPDATE sample_events SET event='external' WHERE id=1;"));
+    assert!(!run(script));
+    let check = std::process::Command::new("python3").arg("-c")
+        .arg("import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute('SELECT event FROM sample_events').fetchone()[0])")
+        .arg(&path).output().unwrap();
+    assert_eq!(String::from_utf8(check.stdout).unwrap().trim(), "external");
 }
