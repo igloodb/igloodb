@@ -75,6 +75,30 @@ catalog can contain aliases of the named PostgreSQL source tables; prefer named
 source catalogs and use `qualified_name` verbatim. Schema discovery exposes
 registered tables, not every database object or relationship.
 
+### Experimental branch snapshots
+
+This draft supports an opt-in, process-local branch snapshot of one configured
+source table. The table must have exactly `id` (Int64), `event` (Utf8), and
+`account_id` (Int64) columns in that order, with unique non-null `id` values
+and non-null `account_id` values. Configure it with:
+
+```toml
+[branching]
+enabled = true
+source_table = "local_db.public.sample_events"
+```
+
+Create a branch with `igloo_branch_create`, then pass its name as `branch` to
+`igloo_query` or `igloo_explain`. Within that branch the snapshot is named
+`sample_events`; qualified access to the configured source is rejected. The
+supported writes are literal inserts, event updates by id, deletes by id, and
+copies of `sample_events` into a branch-local table. Main and the configured
+source stay read-only. Snapshot capture reads the source once but does not
+establish a transaction or shared snapshot across sources. Branches disappear
+when the process exits. Merge proposals report promotion as unavailable; no
+executable promotion payload is generated. These restrictions also apply to the
+in-memory demo branch and are not general writable federation.
+
 ### Query the ontology
 
 Check `ontology_loaded` in `igloo_capabilities`, then use `igloo_ontology_graph`
