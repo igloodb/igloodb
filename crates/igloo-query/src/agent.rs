@@ -399,38 +399,13 @@ impl AgentSession {
                     datafusion::error::DataFusionError::Execution("source unavailable".into())
                 })?;
                 let provider = self.engine.ctx.table_provider(source.as_str()).await?;
-                let schema = provider.schema();
-                let fields = schema.fields();
-                if fields.len() != 3
-                    || fields[0].name() != "id"
-                    || fields[0].data_type() != &DataType::Int64
-                    || fields[1].name() != "event"
-                    || fields[1].data_type() != &DataType::Utf8
-                    || fields[2].name() != "account_id"
-                    || fields[2].data_type() != &DataType::Int64
-                {
-                    return Err(datafusion::error::DataFusionError::Execution(
-                        "branch source schema is unsupported".into(),
-                    ));
-                }
-                let snapshot = igloo_branch::TrustedMemorySnapshot::capture(
+                igloo_branch::TrustedMemorySnapshot::capture(
                     provider,
                     &self.engine.ctx.state(),
                     "id".into(),
                     usize::try_from(capture_budget).unwrap_or(usize::MAX),
                 )
-                .await?;
-                use arrow::array::Array;
-                if snapshot
-                    .batches()
-                    .iter()
-                    .any(|batch| batch.column(2).null_count() > 0)
-                {
-                    return Err(datafusion::error::DataFusionError::Execution(
-                        "null account ids are unsupported".into(),
-                    ));
-                }
-                snapshot
+                .await?
             };
             manager
                 .commit_first_snapshot(&name, "sample_events", &snapshot, &snapshot)
@@ -539,7 +514,7 @@ impl AgentSession {
     pub fn capabilities(&self) -> Value {
         json!({"ok": true, "contract_version": "1", "engine": "igloo", "version": env!("CARGO_PKG_VERSION"),
             "demo": self.demo, "ontology_loaded": self.engine.ontology().is_some(), "semantic_tools": ["igloo_ontology_graph", "igloo_query_entity", "igloo_traverse"], "read_only": true, "read_only_scope": "main and configured sources", "sql_dialect": "DataFusion 54",
-            "branching": {"available": self.branches.is_some(), "scope": "sample_events-shaped snapshot only; process-local and non-durable", "supported_writes": ["CTAS copy of sample_events", "literal INSERT", "event UPDATE by id", "DELETE by id"], "configured_sources": self.branch_source.is_some()},
+            "branching": {"available": self.branches.is_some(), "scope": "single source snapshot with an id key; process-local and non-durable", "supported_writes": ["CTAS copy of sample_events", "literal INSERT, event UPDATE by id, and DELETE by id on demo-shaped schema only"], "configured_sources": self.branch_source.is_some()},
             "max_rows": MAX_ROWS, "default_max_rows": 100, "max_timeout_ms": MAX_TIMEOUT_MS,
             "default_timeout_ms": DEFAULT_TIMEOUT_MS, "max_response_bytes": MAX_RESPONSE_BYTES,
             "max_sql_bytes": MAX_SQL_BYTES, "cache": "bypass", "int64_encoding": "decimal_string",
@@ -602,6 +577,13 @@ impl AgentSession {
         tokio::time::timeout(Duration::from_millis(timeout_ms), async {
             let _permit = self.gate.acquire().await.map_err(|_| AgentError::new("unavailable", "Query service is unavailable.", "Try again later."))?;
             if let Some(branch) = &request.branch {
+                let (_, source_snapshot) = self.branch_manager()?.snapshot_view(branch, "sample_events").await.map_err(|_| AgentError::new("branch_error", "Branch snapshot unavailable.", "Check branch name and expiry."))?;
+                let schema = source_snapshot.schema();
+                let fields = schema.fields();
+                let demo_shape = fields.len() == 3 && fields[0].name() == "id" && fields[0].data_type() == &DataType::Int64
+                    && fields[1].name() == "event" && fields[1].data_type() == &DataType::Utf8
+                    && fields[2].name() == "account_id" && fields[2].data_type() == &DataType::Int64
+                    && source_snapshot.batches().iter().all(|b| b.column(2).null_count() == 0);
                 if let Some(table) = demo_ctas_table(&request.sql) {
                     if explain { return bounded(json!({"ok":true,"plan":"isolated demo branch materialized table","executed":false,"demo":true})); }
                     let manager = self.branch_manager()?;
@@ -609,7 +591,7 @@ impl AgentSession {
                     manager.create_table_from_snapshot(branch, &table, &snapshot).await.map_err(|_| AgentError::new("branch_error", "Could not create branch table.", "Check table name and quota."))?;
                     return bounded(json!({"ok":true,"branch":branch,"executed":true,"operation":"create_table","table":table}));
                 }
-                if let Some((id, event)) = demo_update_event(&request.sql) {
+                if let (true, Some((id, event))) = (demo_shape, demo_update_event(&request.sql)) {
                     if explain { return bounded(json!({"ok":true,"plan":"isolated demo branch key update","executed":false,"demo":true})); }
                     let manager = self.branch_manager()?;
                     let (revision, snapshot) = manager.snapshot_view(branch, "sample_events").await.map_err(|_| AgentError::new("branch_error", "Branch snapshot unavailable.", "Check branch name and expiry."))?;
@@ -625,7 +607,7 @@ impl AgentSession {
                     }
                     return bounded(json!({"ok":true,"branch":branch,"executed":true,"operation":"update","affected_rows":usize::from(account.is_some())}));
                 }
-                if let Some((ids, events, accounts)) = demo_insert_values(&request.sql) {
+                if let (true, Some((ids, events, accounts))) = (demo_shape, demo_insert_values(&request.sql)) {
                     if explain { return bounded(json!({"ok":true,"plan":"isolated demo branch literal insertion","executed":false,"demo":true})); }
                     let manager = self.branch_manager()?;
                     let (revision, snapshot) = manager.snapshot_view(branch, "sample_events").await.map_err(|_| AgentError::new("branch_error", "Branch snapshot unavailable.", "Check branch name and expiry."))?;
@@ -633,7 +615,7 @@ impl AgentSession {
                     manager.insert_batches(branch, "sample_events", revision, batch).await.map_err(|_| AgentError::new("branch_error", "Branch insert failed.", "Check unique keys and quota."))?;
                     return bounded(json!({"ok":true,"branch":branch,"executed":true,"operation":"insert"}));
                 }
-                if let Some(id) = demo_delete_key(&request.sql)? {
+                if let (true, Some(id)) = (demo_shape, demo_delete_key(&request.sql)?) {
                     if explain { return bounded(json!({"ok":true,"plan":"isolated demo branch key deletion","executed":false,"demo":true})); }
                     let manager = self.branch_manager()?;
                     let (revision, _) = manager.snapshot_view(branch, "sample_events").await.map_err(|_| AgentError::new("branch_error", "Branch snapshot unavailable.", "Check branch name and expiry."))?;

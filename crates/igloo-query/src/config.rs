@@ -258,7 +258,7 @@ pub struct BranchingConfig {
     #[serde(default)]
     pub enabled: bool,
     pub storage_uri: Option<String>,
-    /// A fully qualified source table with exactly id Int64, event Utf8 and account_id Int64.
+    /// Fully qualified source table with a unique, non-null Int64 or Utf8 id.
     /// Its isolated snapshot is exposed as sample_events in branch queries only.
     pub source_table: Option<String>,
     pub default_ttl_seconds: Option<u64>,

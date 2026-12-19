@@ -31,6 +31,8 @@ async fn sqlite_branch_mutations_are_isolated_from_main_and_source() {
     for sql in [
         "CREATE TABLE sample_events (id INTEGER PRIMARY KEY, event TEXT, account_id INTEGER)",
         "INSERT INTO sample_events VALUES (1, 'one', 10), (2, 'two', 20)",
+        "CREATE TABLE products (id INTEGER PRIMARY KEY, name TEXT)",
+        "INSERT INTO products VALUES (1, 'chair')",
     ] {
         statement.set_sql_query(sql).unwrap();
         statement.execute_update().unwrap();
@@ -39,7 +41,7 @@ async fn sqlite_branch_mutations_are_isolated_from_main_and_source() {
     let storage_uri = format!("file://{}", dir.path().join("branch-store").display());
     let config = Config::from_toml(
         &format!(
-        "[[adbc_sources]]\nname = 'local_db'\ndriver = {}\nuri = {}\ntables = ['sample_events']\n[branching]\nenabled = true\nsource_table = 'local_db.public.sample_events'\nstorage_uri = {}\n",
+        "[[adbc_sources]]\nname = 'local_db'\ndriver = {}\nuri = {}\ntables = ['sample_events', 'products']\n[branching]\nenabled = true\nsource_table = 'local_db.public.sample_events'\nstorage_uri = {}\n",
         json!(driver_name), json!(path.to_str().unwrap()), json!(storage_uri)
     ),
         |_| None,
@@ -149,5 +151,35 @@ async fn sqlite_branch_mutations_are_isolated_from_main_and_source() {
         .await
         .unwrap();
     assert_eq!(result["rows"], main["rows"]);
+    assert_eq!(std::fs::read(&path).unwrap(), original_file);
+
+    let product_config = Config::from_toml(
+        &format!("[[adbc_sources]]\nname = 'local_db'\ndriver = {}\nuri = {}\ntables = ['products']\n[branching]\nenabled = true\nsource_table = 'local_db.public.products'\n", json!(driver_name), json!(path.to_str().unwrap())), |_| None).unwrap();
+    let product_session = AgentSession::from_config(&product_config).await.unwrap();
+    product_session
+        .branch_create("product".into(), None, None, None)
+        .await
+        .unwrap();
+    let read = product_session
+        .query(
+            serde_json::from_value(
+                json!({"sql":"SELECT id, name FROM sample_events", "branch":"product"}),
+            )
+            .unwrap(),
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(read["rows"], json!([{"id":"1", "name":"chair"}]));
+    let write = product_session
+        .query(
+            serde_json::from_value(
+                json!({"sql":"DELETE FROM sample_events WHERE id = 1", "branch":"product"}),
+            )
+            .unwrap(),
+            false,
+        )
+        .await;
+    assert!(write.is_err());
     assert_eq!(std::fs::read(&path).unwrap(), original_file);
 }
