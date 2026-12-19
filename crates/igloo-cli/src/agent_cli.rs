@@ -15,6 +15,8 @@ Usage:
   igloo explain [--demo] --sql 'SELECT ...'    Logical plan; no query execution
   igloo query|explain|schema [--demo] --json   Read a JSON request from stdin
   igloo schema [--demo]                       Discover tables and typed columns
+  igloo branch create NAME [--from NAME] [--ttl-seconds N] [--max-bytes N] [--json]
+  igloo branch list|diff|drop [NAME] [--json]  Manage branches with durable storage
   igloo capabilities                         JSON limits and contract information
   igloo connectors                           Connector routes and verified coverage
   igloo cdc-check [--source NAME] --publication NAME [--table SCHEMA.TABLE] [--timeout-ms N]
@@ -246,12 +248,32 @@ fn parse_branch_args(args: Vec<String>) -> Result<BranchCommand, AgentError> {
 }
 
 async fn run_branch(args: Vec<String>) -> Result<(), AgentError> {
-    let _command = parse_branch_args(args)?;
-    Err(AgentError::new(
-        "branch_unavailable",
-        "Branch commands require persistent branch state, which is not yet available.",
-        "Use a long-lived demo MCP session for experimental branches.",
-    ))
+    let command = parse_branch_args(args)?;
+    let session = AgentSession::configured().await?;
+    if !session.branch_state_is_durable() {
+        return Err(AgentError::new(
+            "branch_unavailable",
+            "Branch commands require durable branch storage.",
+            "Configure durable branch storage before using branch commands.",
+        ));
+    }
+    let value = match command {
+        BranchCommand::Create {
+            name,
+            from,
+            ttl_seconds,
+            max_bytes,
+        } => {
+            session
+                .branch_create(name, from, ttl_seconds, max_bytes)
+                .await?
+        }
+        BranchCommand::List => session.branch_list().await?,
+        BranchCommand::Diff { name } => session.branch_diff(&name).await?,
+        BranchCommand::Drop { name } => session.branch_drop(&name).await?,
+    };
+    println!("{value}");
+    Ok(())
 }
 
 #[derive(Debug, PartialEq, Eq)]
