@@ -7,10 +7,12 @@ license.workspace = true
 
 [dependencies]
 serde_json.workspace = true
+serde.workspace = true
 igloo-storage.workspace = true
 datafusion.workspace = true
 tokio = { workspace = true, features = ["sync", "time"] }
 async-trait.workspace = true
+futures.workspace = true
 
 [dev-dependencies]
 object_store.workspace = true

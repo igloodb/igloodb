@@ -251,13 +251,18 @@ impl std::fmt::Debug for FlightSqlSource {
     }
 }
 
-/// Branch configuration; configured-source branching is not implemented yet.
+/// Experimental, process-local branching over a selected source table.
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BranchingConfig {
     #[serde(default)]
     pub enabled: bool,
     pub storage_uri: Option<String>,
+    /// Fully qualified source table with a unique, non-null Int64 or Utf8 id.
+    /// Its isolated snapshot is exposed as sample_events in branch queries only.
+    pub source_table: Option<String>,
+    /// Unique non-null Int64 or Utf8 key; defaults to id.
+    pub key_column: Option<String>,
     pub default_ttl_seconds: Option<u64>,
     pub max_branch_bytes: Option<u64>,
 }
@@ -270,6 +275,8 @@ impl std::fmt::Debug for BranchingConfig {
                 "storage_uri",
                 &self.storage_uri.as_ref().map(|_| "[REDACTED]"),
             )
+            .field("source_table", &self.source_table)
+            .field("key_column", &self.key_column)
             .field("default_ttl_seconds", &self.default_ttl_seconds)
             .field("max_branch_bytes", &self.max_branch_bytes)
             .finish()
@@ -471,13 +478,21 @@ impl Config {
     }
 
     fn validate(&self) -> Result<()> {
-        if self
-            .branching
-            .as_ref()
-            .is_some_and(|branching| branching.enabled)
-        {
+        if self.branching.as_ref().is_some_and(|branching| {
+            branching.enabled
+                && (branching
+                    .source_table
+                    .as_ref()
+                    .is_none_or(|table| table.trim().is_empty())
+                    || branching.storage_uri.as_ref().is_some_and(|uri| {
+                        url::Url::parse(uri)
+                            .ok()
+                            .is_none_or(|url| url.scheme() != "file" || url.to_file_path().is_err())
+                    }))
+        }) {
             return Err(IglooError::Config(
-                "configured-source branching is not available; use demo branch support".into(),
+                "configured-source branching requires source_table and an optional local file storage URI"
+                    .into(),
             ));
         }
         if self
@@ -1111,7 +1126,7 @@ mod tests {
         .unwrap();
         assert!(!format!("{:?}", file.branching.as_ref().unwrap()).contains("secret"));
         let error = Config::from_sources(file, no_env).unwrap_err().to_string();
-        assert!(error.contains("branching is not available"), "{error}");
+        assert!(error.contains("requires source_table"), "{error}");
     }
 
     // --- single-source (flat) form ------------------------------------------

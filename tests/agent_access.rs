@@ -173,17 +173,31 @@ async fn mcp_sdk_client_discovers_and_calls_native_tools() {
     });
     let client = ().serve(client_io).await.unwrap();
     let tools = client.list_all_tools().await.unwrap();
-    assert_eq!(tools.len(), 8);
+    assert_eq!(tools.len(), 13);
     for name in [
         "igloo_ontology_graph",
         "igloo_query_entity",
         "igloo_traverse",
+        "igloo_branch_create",
+        "igloo_branch_list",
+        "igloo_branch_diff",
+        "igloo_branch_propose_merge",
+        "igloo_branch_drop",
     ] {
         assert!(tools.iter().any(|tool| tool.name == name));
     }
-    assert!(tools
-        .iter()
-        .all(|tool| tool.annotations.as_ref().unwrap().read_only_hint == Some(true)));
+    for tool in &tools {
+        let may_mutate = matches!(
+            tool.name.as_ref(),
+            "igloo_query" | "igloo_branch_create" | "igloo_branch_drop"
+        );
+        assert_eq!(
+            tool.annotations.as_ref().unwrap().read_only_hint,
+            Some(!may_mutate),
+            "{}",
+            tool.name
+        );
+    }
     let result = client
         .call_tool(
             CallToolRequestParams::new("igloo_query").with_arguments(

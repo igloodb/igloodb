@@ -196,6 +196,13 @@ pub struct AgentSession {
     pub demo: bool,
     branches: Option<Arc<igloo_branch::BranchManager>>,
     demo_snapshot: Option<RecordBatch>,
+    branch_source: Option<String>,
+    branch_key_column: String,
+    promotion_sqlite_path: Option<std::path::PathBuf>,
+    promotion_bindings: std::sync::Mutex<std::collections::HashMap<String, std::path::PathBuf>>,
+    branch_default_ttl: u64,
+    branch_max_bytes: u64,
+    branch_store_lock: Option<std::fs::File>,
 }
 
 impl AgentSession {
@@ -213,7 +220,20 @@ impl AgentSession {
         if path.is_some() {
             config.ontology_path = path;
         }
-        let engine = DataFusionEngine::from_config(&config).await.map_err(|error| {
+        Self::from_config(&config).await
+    }
+
+    pub async fn from_config(config: &Config) -> Result<Self, AgentError> {
+        if config.branching.as_ref().is_some_and(|b| {
+            b.enabled && b.source_table.as_ref().is_none_or(|s| s.trim().is_empty())
+        }) {
+            return Err(AgentError::new(
+                "configuration_error",
+                "Branching requires a source table.",
+                "Check branching configuration.",
+            ));
+        }
+        let engine = DataFusionEngine::from_config(config).await.map_err(|error| {
             if matches!(&error, crate::errors::IglooError::Ontology(_) | crate::errors::IglooError::OntologyFile { .. }) {
                 AgentError::new("ontology_error", error.to_string(), "Check the ontology specification and referenced tables.")
             } else if matches!(&error, crate::errors::IglooError::Connector { .. }) {
@@ -226,7 +246,76 @@ impl AgentSession {
                     "Check configured source paths and credentials. Install the configured ADBC driver with dbc when using an ADBC source.")
             }
         })?;
-        Ok(Self::new(engine, false))
+        let branch_source = config
+            .branching
+            .as_ref()
+            .filter(|b| b.enabled)
+            .and_then(|b| b.source_table.clone());
+        let mut session = Self::new(engine, false);
+        if let Some(source) = branch_source {
+            if let Some(uri) = config
+                .branching
+                .as_ref()
+                .and_then(|b| b.storage_uri.as_deref())
+            {
+                let err = || {
+                    AgentError::new(
+                        "configuration_error",
+                        "Could not open durable branch storage.",
+                        "Use an exclusive local file URI and check storage permissions.",
+                    )
+                };
+                let url = url::Url::parse(uri).map_err(|_| err())?;
+                if url.scheme() != "file" || url.host_str().is_some_and(|host| host != "localhost")
+                {
+                    return Err(err());
+                }
+                let path = url.to_file_path().map_err(|_| err())?;
+                std::fs::create_dir_all(&path).map_err(|_| err())?;
+                let lock = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(path.join(".igloo-branch.lock"))
+                    .map_err(|_| err())?;
+                lock.try_lock().map_err(|_| err())?;
+                let (store, prefix) = igloo_storage::open_object_store(&url).map_err(|_| err())?;
+                let overlay = igloo_storage::overlay::ObjectStoreOverlayStore::new(store, prefix);
+                session.branches = Some(
+                    igloo_branch::BranchManager::open_durable(Arc::new(overlay))
+                        .await
+                        .map_err(|_| err())?,
+                );
+                session.branch_store_lock = Some(lock);
+            } else {
+                session.enable_branch_manager();
+            }
+            session.promotion_sqlite_path = config
+                .adbc_sources
+                .iter()
+                .find(|s| {
+                    s.driver == "sqlite"
+                        && source == format!("{}.public.sample_events", s.name)
+                        && s.options.is_empty()
+                        && s.options_env.is_empty()
+                        && s.connection_options.is_empty()
+                        && s.connection_options_env.is_empty()
+                })
+                .and_then(|s| s.uri.as_ref())
+                .map(|uri| std::path::PathBuf::from(uri.expose()));
+            session.branch_source = Some(source);
+            session.branch_key_column = config
+                .branching
+                .as_ref()
+                .and_then(|b| b.key_column.clone())
+                .unwrap_or_else(|| "id".into());
+            if let Some(settings) = &config.branching {
+                session.branch_default_ttl = settings.default_ttl_seconds.unwrap_or(86400);
+                session.branch_max_bytes = settings.max_branch_bytes.unwrap_or(64 * 1024 * 1024);
+            }
+        }
+        Ok(session)
     }
 
     pub fn new(engine: DataFusionEngine, demo: bool) -> Self {
@@ -236,10 +325,21 @@ impl AgentSession {
             demo,
             branches: None,
             demo_snapshot: None,
+            branch_source: None,
+            branch_key_column: "id".into(),
+            promotion_sqlite_path: None,
+            promotion_bindings: std::sync::Mutex::new(std::collections::HashMap::new()),
+            branch_default_ttl: 86400,
+            branch_max_bytes: 64 * 1024 * 1024,
+            branch_store_lock: None,
         }
     }
 
-    fn enable_demo_branches(&mut self, snapshot: RecordBatch) {
+    pub fn branch_state_is_durable(&self) -> bool {
+        self.branch_store_lock.is_some()
+    }
+
+    fn enable_branch_manager(&mut self) {
         let store = object_store::memory::InMemory::new();
         let overlay = igloo_storage::overlay::ObjectStoreOverlayStore::new(
             Arc::new(store),
@@ -250,6 +350,10 @@ impl AgentSession {
             let _ = manager.start_gc(std::time::Duration::from_secs(60));
         }
         self.branches = Some(manager);
+    }
+
+    fn enable_demo_branches(&mut self, snapshot: RecordBatch) {
+        self.enable_branch_manager();
         self.demo_snapshot = Some(snapshot);
     }
 
@@ -257,7 +361,7 @@ impl AgentSession {
         self.branches.as_ref().ok_or_else(|| {
             AgentError::new(
                 "branch_unavailable",
-                "Branching is available only for the in-memory demo.",
+                "Branching is not enabled for this session.",
                 "Use --demo or query main read-only.",
             )
         })
@@ -289,12 +393,15 @@ impl AgentSession {
                 )
             })?
             .as_secs();
+        let capture_budget = max_bytes
+            .unwrap_or(self.branch_max_bytes)
+            .min(self.branch_max_bytes);
         let meta = igloo_branch::BranchMeta {
             name: name.clone(),
             parent,
             created_at_epoch_s: now,
-            ttl_seconds: ttl_seconds.unwrap_or(86400),
-            max_bytes: max_bytes.unwrap_or(64 * 1024 * 1024),
+            ttl_seconds: ttl_seconds.unwrap_or(self.branch_default_ttl),
+            max_bytes: capture_budget,
             mode: igloo_branch::BranchMode::FederatedOverlay,
         };
         manager.create(meta).await.map_err(|_| {
@@ -305,16 +412,25 @@ impl AgentSession {
             )
         })?;
         let initialize = async {
-            let batch = self.demo_snapshot.clone().ok_or_else(|| {
-                datafusion::error::DataFusionError::Execution(
-                    "trusted demo snapshot unavailable".into(),
+            let snapshot = if let Some(batch) = self.demo_snapshot.clone() {
+                igloo_branch::TrustedMemorySnapshot::try_new(
+                    batch.schema(),
+                    vec![batch],
+                    "id".into(),
+                )?
+            } else {
+                let source = self.branch_source.as_ref().ok_or_else(|| {
+                    datafusion::error::DataFusionError::Execution("source unavailable".into())
+                })?;
+                let provider = self.engine.ctx.table_provider(source.as_str()).await?;
+                igloo_branch::TrustedMemorySnapshot::capture(
+                    provider,
+                    &self.engine.ctx.state(),
+                    self.branch_key_column.clone(),
+                    usize::try_from(capture_budget).unwrap_or(usize::MAX),
                 )
-            })?;
-            let snapshot = igloo_branch::TrustedMemorySnapshot::try_new(
-                batch.schema(),
-                vec![batch],
-                "id".into(),
-            )?;
+                .await?
+            };
             manager
                 .commit_first_snapshot(&name, "sample_events", &snapshot, &snapshot)
                 .await
@@ -324,12 +440,23 @@ impl AgentSession {
             let _ = manager.drop_branch(&name).await;
             return Err(AgentError::new(
                 "branch_error",
-                "Could not initialize demo branch.",
+                "Could not initialize branch snapshot.",
                 "Try again.",
             ));
         }
+        if let Ok(mut bindings) = self.promotion_bindings.lock() {
+            bindings.remove(&name);
+            if let Some(path) = self
+                .promotion_sqlite_path
+                .as_ref()
+                .filter(|p| p.is_absolute())
+                .and_then(|p| p.canonicalize().ok().filter(|canonical| *canonical == *p))
+            {
+                bindings.insert(name.clone(), path);
+            }
+        }
         Ok(
-            json!({"ok":true,"name":name,"scope":"demo snapshot; restricted CTAS, literal INSERT and primary-key UPDATE/DELETE are available"}),
+            json!({"ok":true,"name":name,"scope":"single source snapshot; restricted CTAS and literal INSERT, UPDATE and DELETE by key", "durable":self.branch_state_is_durable()}),
         )
     }
 
@@ -359,6 +486,72 @@ impl AgentSession {
         )
     }
 
+    pub async fn branch_review_export(&self, branch: &str) -> Result<Value, AgentError> {
+        self.branch_manager()?
+            .review_export(branch)
+            .await
+            .map_err(|_| {
+                AgentError::new(
+                    "branch_error",
+                    "Could not export complete branch snapshots for review.",
+                    "Check the branch and export size limit.",
+                )
+            })
+    }
+
+    pub async fn branch_promotion(&self, branch: &str) -> Result<Value, AgentError> {
+        let Some(path) = &self.promotion_sqlite_path else {
+            return Ok(
+                json!({"available": false, "reason": "No verified SQLite target is configured."}),
+            );
+        };
+        let binding = self
+            .promotion_bindings
+            .lock()
+            .ok()
+            .and_then(|m| m.get(branch).cloned());
+        let current = path.canonicalize().ok();
+        if binding.is_none() || binding != current {
+            return Ok(
+                json!({"available": false, "reason": "Branch target binding is missing or changed."}),
+            );
+        }
+        let export = self.branch_review_export(branch).await?;
+        let tables = export["tables"].as_array().ok_or_else(|| {
+            AgentError::new("branch_error", "Invalid branch export.", "Inspect branch.")
+        })?;
+        if tables.len() != 1
+            || tables[0]["table"] != "sample_events"
+            || tables[0]["key_column"] != "id"
+        {
+            return Ok(
+                json!({"available": false, "reason": "Only the configured SQLite sample_events table is supported."}),
+            );
+        }
+        let script = match igloo_branch::sqlite_promotion::checked_script(
+            path,
+            &tables[0]["before"],
+            &tables[0]["after"],
+        ) {
+            Ok(script) => script,
+            Err(_) => {
+                return Ok(
+                    json!({"available": false, "reason": "SQLite target or branch snapshot is unsupported."}),
+                )
+            }
+        };
+        let target = path.canonicalize().map_err(|_| {
+            AgentError::new(
+                "branch_error",
+                "SQLite target unavailable.",
+                "Check source configuration.",
+            )
+        })?;
+        bounded(
+            json!({"available":true,"format":"sqlite3-shell", "target":target.to_string_lossy(), "script":format!(".bail on\n{script}"), "instructions":"Use a fresh sqlite3 process on target; stop on errors. Closing the connection rolls back an incomplete transaction."}),
+        )
+    }
+
     pub async fn branch_drop(&self, branch: &str) -> Result<Value, AgentError> {
         self.branch_manager()?
             .drop_branch(branch)
@@ -370,6 +563,9 @@ impl AgentSession {
                     "Check that the branch exists and has not expired.",
                 )
             })?;
+        if let Ok(mut bindings) = self.promotion_bindings.lock() {
+            bindings.remove(branch);
+        }
         Ok(json!({"ok":true,"branch":branch}))
     }
 
@@ -422,7 +618,7 @@ impl AgentSession {
     pub fn capabilities(&self) -> Value {
         json!({"ok": true, "contract_version": "1", "engine": "igloo", "version": env!("CARGO_PKG_VERSION"),
             "demo": self.demo, "ontology_loaded": self.engine.ontology().is_some(), "semantic_tools": ["igloo_ontology_graph", "igloo_query_entity", "igloo_traverse"], "read_only": true, "read_only_scope": "main and configured sources", "sql_dialect": "DataFusion 54",
-            "branching": {"available": self.branches.is_some(), "scope": "demo sample_events only; process-local and non-durable", "supported_writes": ["CTAS copy of sample_events", "literal INSERT", "event UPDATE by id", "DELETE by id"], "configured_sources": false},
+            "branching": {"available": self.branches.is_some(), "scope": "one source snapshot, exposed as sample_events; unique Int64 or Utf8 key", "durable": self.branch_state_is_durable(), "durability_scope": "local file store with exclusive process lock; no verified power-loss durability", "supported_writes": ["CTAS copy of sample_events", "literal INSERT", "single literal UPDATE by key", "DELETE by key"], "configured_sources": self.branch_source.is_some()},
             "max_rows": MAX_ROWS, "default_max_rows": 100, "max_timeout_ms": MAX_TIMEOUT_MS,
             "default_timeout_ms": DEFAULT_TIMEOUT_MS, "max_response_bytes": MAX_RESPONSE_BYTES,
             "max_sql_bytes": MAX_SQL_BYTES, "cache": "bypass", "int64_encoding": "decimal_string",
@@ -485,15 +681,55 @@ impl AgentSession {
         tokio::time::timeout(Duration::from_millis(timeout_ms), async {
             let _permit = self.gate.acquire().await.map_err(|_| AgentError::new("unavailable", "Query service is unavailable.", "Try again later."))?;
             if let Some(branch) = &request.branch {
+                let (_, source_snapshot) = self.branch_manager()?.snapshot_view(branch, "sample_events").await.map_err(|_| AgentError::new("branch_error", "Branch snapshot unavailable.", "Check branch name and expiry."))?;
+                let schema = source_snapshot.schema();
+                let fields = schema.fields();
+                let demo_shape = source_snapshot.key_column() == "id" && fields.len() == 3 && fields[0].name() == "id" && fields[0].data_type() == &DataType::Int64
+                    && fields[1].name() == "event" && fields[1].data_type() == &DataType::Utf8
+                    && fields[2].name() == "account_id" && fields[2].data_type() == &DataType::Int64
+                    && source_snapshot.batches().iter().all(|b| b.column(2).null_count() == 0);
                 if let Some(table) = demo_ctas_table(&request.sql) {
-                    if explain { return bounded(json!({"ok":true,"plan":"isolated demo branch materialized table","executed":false,"demo":true})); }
+                    if explain { return bounded(json!({"ok":true,"plan":"isolated branch materialized table","executed":false,"demo":self.demo})); }
                     let manager = self.branch_manager()?;
                     let (_, snapshot) = manager.snapshot_view(branch, "sample_events").await.map_err(|_| AgentError::new("branch_error", "Branch snapshot unavailable.", "Check branch name and expiry."))?;
                     manager.create_table_from_snapshot(branch, &table, &snapshot).await.map_err(|_| AgentError::new("branch_error", "Could not create branch table.", "Check table name and quota."))?;
                     return bounded(json!({"ok":true,"branch":branch,"executed":true,"operation":"create_table","table":table}));
                 }
-                if let Some((id, event)) = demo_update_event(&request.sql) {
-                    if explain { return bounded(json!({"ok":true,"plan":"isolated demo branch key update","executed":false,"demo":true})); }
+                if !demo_shape {
+                    if let Some(sql) = branch_update_literal(&request.sql, source_snapshot.key_column(), schema) {
+                        if explain { return bounded(json!({"ok":true,"plan":"isolated branch literal update", "executed":false})); }
+                        let manager = self.branch_manager()?;
+                        let (revision, snapshot) = manager.snapshot_view(branch, "sample_events").await.map_err(|_| AgentError::new("branch_error", "Branch snapshot unavailable.", "Check branch name and expiry."))?;
+                        let ctx = SessionContext::new();
+                        let table = datafusion::datasource::MemTable::try_new(snapshot.schema().clone(), vec![snapshot.batches().to_vec()])?;
+                        ctx.register_table("sample_events", Arc::new(table))?;
+                        let plan = ctx.state().create_logical_plan(&sql).await?;
+                        let datafusion::logical_expr::LogicalPlan::Dml(ref dml) = plan else {
+                            return Err(AgentError::new("read_only_violation", "Invalid branch mutation plan.", "Use a supported isolated update."));
+                        };
+                        if dml.table_name.table() != "sample_events" || dml.op != datafusion::logical_expr::dml::WriteOp::Update
+                            || SQLOptions::new().with_allow_ddl(false).with_allow_dml(false).with_allow_statements(false).verify_plan(dml.input.as_ref()).is_err()
+                        {
+                            return Err(AgentError::new("read_only_violation", "Invalid branch mutation plan.", "Use a supported isolated update."));
+                        }
+                        ctx.execute_logical_plan(plan).await?.collect().await?;
+                        let batches = ctx.sql("SELECT * FROM sample_events").await?.collect().await?;
+                        let updated = igloo_branch::TrustedMemorySnapshot::try_new(snapshot.schema().clone(), batches, snapshot.key_column().to_owned()).map_err(|_| AgentError::new("branch_error", "Branch update produced an invalid snapshot.", "Check keys and values."))?;
+                        manager.commit_snapshot(branch, "sample_events", revision, &updated).await.map_err(|_| AgentError::new("branch_error", "Branch update failed.", "Check quota and retry after conflicts."))?;
+                        return bounded(json!({"ok":true,"branch":branch,"executed":true,"operation":"update"}));
+                    }
+                }
+                if !demo_shape {
+                    if let Some(batch) = branch_insert_literals(&request.sql, source_snapshot.schema()).await? {
+                        if explain { return bounded(json!({"ok":true,"plan":"isolated branch literal insertion", "executed":false})); }
+                        let manager = self.branch_manager()?;
+                        let (revision, _) = manager.snapshot_view(branch, "sample_events").await.map_err(|_| AgentError::new("branch_error", "Branch snapshot unavailable.", "Check branch name and expiry."))?;
+                        manager.insert_batches(branch, "sample_events", revision, batch).await.map_err(|_| AgentError::new("branch_error", "Branch insert failed.", "Check unique keys and quota."))?;
+                        return bounded(json!({"ok":true,"branch":branch,"executed":true,"operation":"insert"}));
+                    }
+                }
+                if let (true, Some((id, event))) = (demo_shape, demo_update_event(&request.sql)) {
+                    if explain { return bounded(json!({"ok":true,"plan":"isolated branch key update","executed":false,"demo":self.demo})); }
                     let manager = self.branch_manager()?;
                     let (revision, snapshot) = manager.snapshot_view(branch, "sample_events").await.map_err(|_| AgentError::new("branch_error", "Branch snapshot unavailable.", "Check branch name and expiry."))?;
                     let mut account = None;
@@ -508,19 +744,19 @@ impl AgentSession {
                     }
                     return bounded(json!({"ok":true,"branch":branch,"executed":true,"operation":"update","affected_rows":usize::from(account.is_some())}));
                 }
-                if let Some((ids, events, accounts)) = demo_insert_values(&request.sql) {
-                    if explain { return bounded(json!({"ok":true,"plan":"isolated demo branch literal insertion","executed":false,"demo":true})); }
+                if let (true, Some((ids, events, accounts))) = (demo_shape, demo_insert_values(&request.sql)) {
+                    if explain { return bounded(json!({"ok":true,"plan":"isolated branch literal insertion","executed":false,"demo":self.demo})); }
                     let manager = self.branch_manager()?;
                     let (revision, snapshot) = manager.snapshot_view(branch, "sample_events").await.map_err(|_| AgentError::new("branch_error", "Branch snapshot unavailable.", "Check branch name and expiry."))?;
                     let batch = RecordBatch::try_new(snapshot.schema().clone(), vec![Arc::new(Int64Array::from(ids)), Arc::new(StringArray::from(events)), Arc::new(Int64Array::from(accounts))]).map_err(crate::errors::IglooError::from)?;
                     manager.insert_batches(branch, "sample_events", revision, batch).await.map_err(|_| AgentError::new("branch_error", "Branch insert failed.", "Check unique keys and quota."))?;
                     return bounded(json!({"ok":true,"branch":branch,"executed":true,"operation":"insert"}));
                 }
-                if let Some(id) = demo_delete_key(&request.sql)? {
-                    if explain { return bounded(json!({"ok":true,"plan":"isolated demo branch key deletion","executed":false,"demo":true})); }
+                if let Some(key) = schema.field_with_name(source_snapshot.key_column()).ok().and_then(|field| branch_delete_key(&request.sql, source_snapshot.key_column(), field.data_type())) {
+                    if explain { return bounded(json!({"ok":true,"plan":"isolated branch key deletion","executed":false,"demo":self.demo})); }
                     let manager = self.branch_manager()?;
                     let (revision, _) = manager.snapshot_view(branch, "sample_events").await.map_err(|_| AgentError::new("branch_error", "Branch snapshot unavailable.", "Check branch name and expiry."))?;
-                    manager.delete_keys(branch, "sample_events", revision, vec![format!("i:{id}")]).await.map_err(|_| AgentError::new("branch_error", "Branch delete failed.", "Check key and retry."))?;
+                    manager.delete_keys(branch, "sample_events", revision, vec![key]).await.map_err(|_| AgentError::new("branch_error", "Branch delete failed.", "Check key and retry."))?;
                     return bounded(json!({"ok":true,"branch":branch,"executed":true,"operation":"delete"}));
                 }
             }
@@ -934,6 +1170,117 @@ impl AgentSession {
     }
 }
 
+/// Evaluate literal VALUES in a fresh, source-free context before writing to the overlay.
+async fn branch_insert_literals(
+    sql: &str,
+    schema: &arrow::datatypes::SchemaRef,
+) -> Result<Option<RecordBatch>, AgentError> {
+    use datafusion::sql::sqlparser::ast::{Expr, SetExpr};
+    if sql.is_empty() || sql.len() > MAX_SQL_BYTES {
+        return Ok(None);
+    }
+    let Ok(statements) = Parser::parse_sql(&GenericDialect {}, sql) else {
+        return Ok(None);
+    };
+    let [Statement::Insert(insert)] = statements.as_slice() else {
+        return Ok(None);
+    };
+    let Some(source) = insert.source.as_ref() else {
+        return Ok(None);
+    };
+    let SetExpr::Values(values) = source.body.as_ref() else {
+        return Ok(None);
+    };
+    if source.to_string() != values.to_string()
+        || statements[0].to_string() != format!("INSERT INTO sample_events {values}")
+        || values.rows.is_empty()
+        || values.rows.len() > MAX_ROWS
+        || values.rows.iter().any(|r| {
+            r.len() != schema.fields().len() || r.iter().any(|e| !matches!(e, Expr::Value(_)))
+        })
+    {
+        return Ok(None);
+    }
+    let ctx = SessionContext::new();
+    let batches = AgentSession::plan_in_context(&ctx, &values.to_string())
+        .await?
+        .collect()
+        .await?;
+    let input = arrow::compute::concat_batches(
+        &batches
+            .first()
+            .ok_or_else(|| {
+                AgentError::new(
+                    "invalid_request",
+                    "No values supplied.",
+                    "Supply literal values.",
+                )
+            })?
+            .schema(),
+        &batches,
+    )
+    .map_err(crate::errors::IglooError::from)?;
+    let mut columns = Vec::with_capacity(schema.fields().len());
+    for (column, field) in input.columns().iter().zip(schema.fields()) {
+        let column = arrow::compute::cast_with_options(
+            column,
+            field.data_type(),
+            &arrow::compute::CastOptions {
+                safe: false,
+                ..Default::default()
+            },
+        )
+        .map_err(crate::errors::IglooError::from)?;
+        if !field.is_nullable() && column.null_count() != 0 {
+            return Err(AgentError::new(
+                "invalid_request",
+                "NULL in non-null column.",
+                "Supply a non-null value.",
+            ));
+        }
+        columns.push(column);
+    }
+    Ok(Some(
+        RecordBatch::try_new(schema.clone(), columns).map_err(crate::errors::IglooError::from)?,
+    ))
+}
+
+/// Restrict updates to a literal assignment and exact key match on the isolated table.
+fn branch_update_literal(
+    sql: &str,
+    key: &str,
+    schema: &arrow::datatypes::SchemaRef,
+) -> Option<String> {
+    use datafusion::sql::sqlparser::ast::Expr;
+    if sql.is_empty() || sql.len() > MAX_SQL_BYTES {
+        return None;
+    }
+    let statements = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
+    let [Statement::Update(update)] = statements.as_slice() else {
+        return None;
+    };
+    let [assignment] = update.assignments.as_slice() else {
+        return None;
+    };
+    let selection = update.selection.as_ref()?;
+    if statements[0].to_string()
+        != format!("UPDATE sample_events SET {assignment} WHERE {selection}")
+        || !matches!(&assignment.value, Expr::Value(_))
+    {
+        return None;
+    }
+    let name = assignment.target.to_string();
+    if name == key || schema.field_with_name(&name).is_err() {
+        return None;
+    }
+    branch_delete_key(
+        &format!("DELETE FROM sample_events WHERE {selection}"),
+        key,
+        schema.field_with_name(key).ok()?.data_type(),
+    )?;
+    Some(statements[0].to_string())
+}
+
 /// Accept a plain demo snapshot copy under a new, unqualified table name.
 fn demo_ctas_table(sql: &str) -> Option<String> {
     if sql.is_empty() || sql.len() > MAX_SQL_BYTES {
@@ -1080,6 +1427,43 @@ fn demo_delete_key(sql: &str) -> Result<Option<i64>, AgentError> {
         return Ok(None);
     };
     Ok(number.to_string().parse::<i64>().ok())
+}
+
+/// Accept only a single primary-key literal comparison against the snapshot alias.
+fn branch_delete_key(sql: &str, key: &str, kind: &DataType) -> Option<String> {
+    use datafusion::sql::sqlparser::ast::{BinaryOperator, Expr, Value as SqlValue};
+    if sql.is_empty() || sql.len() > MAX_SQL_BYTES {
+        return None;
+    }
+    let statements = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
+    let [Statement::Delete(delete)] = statements.as_slice() else {
+        return None;
+    };
+    let selection = delete.selection.as_ref()?;
+    if statements[0].to_string() != format!("DELETE FROM sample_events WHERE {selection}") {
+        return None;
+    }
+    let Expr::BinaryOp {
+        left,
+        op: BinaryOperator::Eq,
+        right,
+    } = selection
+    else {
+        return None;
+    };
+    let (Expr::Identifier(column), Expr::Value(value)) = (left.as_ref(), right.as_ref()) else {
+        return None;
+    };
+    if column.value != key || column.quote_style.is_some() {
+        return None;
+    }
+    match (kind, &value.value) {
+        (DataType::Int64, SqlValue::Number(n, _)) => Some(format!("i:{}", n.parse::<i64>().ok()?)),
+        (DataType::Utf8, SqlValue::SingleQuotedString(s)) if !s.is_empty() => {
+            Some(format!("s:{s}"))
+        }
+        _ => None,
+    }
 }
 
 fn validate_limits(rows: usize, timeout: u64) -> Result<(), AgentError> {
@@ -1289,7 +1673,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn demo_branch_metadata_is_explicitly_not_sql_routing() {
+    async fn demo_branch_metadata_reports_scope_and_durability() {
         let session = AgentSession::demo().unwrap();
         let created = session
             .branch_create("trial".into(), None, None, None)
@@ -1298,7 +1682,8 @@ mod tests {
         assert!(created["scope"]
             .as_str()
             .unwrap()
-            .contains("primary-key UPDATE/DELETE"));
+            .contains("UPDATE and DELETE by key"));
+        assert_eq!(created["durable"], false);
         assert_eq!(
             session.branch_list().await.unwrap()["branches"][0]["name"],
             "trial"

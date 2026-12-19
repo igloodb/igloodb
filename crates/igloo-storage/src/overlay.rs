@@ -35,6 +35,23 @@ pub enum OrderedMutation {
 
 #[async_trait]
 pub trait OverlayStore: Send + Sync {
+    /// Persist opaque branch metadata. Unsupported stores fail closed.
+    async fn save_branch_metadata(
+        &self,
+        _branch_id: &str,
+        _metadata: Vec<u8>,
+        _max_bytes: u64,
+    ) -> Result<()> {
+        Err(datafusion::error::DataFusionError::NotImplemented(
+            "branch metadata is not supported".into(),
+        ))
+    }
+    /// List persisted branch metadata records.
+    async fn load_branch_metadata(&self) -> Result<Vec<(String, Vec<u8>)>> {
+        Err(datafusion::error::DataFusionError::NotImplemented(
+            "branch metadata is not supported".into(),
+        ))
+    }
     /// Append one atomic ordered mutation; unsupported stores must reject writes.
     async fn append_ordered(
         &self,
@@ -197,6 +214,65 @@ impl ObjectStoreOverlayStore {
 }
 #[async_trait]
 impl OverlayStore for ObjectStoreOverlayStore {
+    async fn save_branch_metadata(
+        &self,
+        branch_id: &str,
+        metadata: Vec<u8>,
+        max_bytes: u64,
+    ) -> Result<()> {
+        let _guard = self.lock.lock().await;
+        let path = self.branch_path(branch_id)?.join("metadata.json");
+        let old = match self.store.head(&path).await {
+            Ok(v) => v.size,
+            Err(object_store::Error::NotFound { .. }) => 0,
+            Err(e) => return Err(fail(e)),
+        };
+        let total = self
+            .size(branch_id)
+            .await?
+            .checked_sub(old)
+            .and_then(|n| n.checked_add(metadata.len() as u64))
+            .ok_or_else(|| fail("byte count overflow"))?;
+        if total > max_bytes {
+            return Err(DataFusionError::Execution("branch quota exceeded".into()));
+        }
+        self.store
+            .put(&path, Bytes::from(metadata).into())
+            .await
+            .map_err(fail)?;
+        Ok(())
+    }
+    async fn load_branch_metadata(&self) -> Result<Vec<(String, Vec<u8>)>> {
+        let _guard = self.lock.lock().await;
+        let prefix = self.prefix.clone().join("branches");
+        let files: Vec<_> = self
+            .store
+            .list(Some(&prefix))
+            .try_collect()
+            .await
+            .map_err(fail)?;
+        let mut result = Vec::new();
+        for file in files {
+            let Some(rest) = file.location.as_ref().strip_prefix(&format!("{prefix}/")) else {
+                continue;
+            };
+            let Some(branch) = rest.strip_suffix("/metadata.json") else {
+                continue;
+            };
+            component(branch)?;
+            let bytes = self
+                .store
+                .get(&file.location)
+                .await
+                .map_err(fail)?
+                .bytes()
+                .await
+                .map_err(fail)?;
+            result.push((branch.to_owned(), bytes.to_vec()));
+        }
+        result.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(result)
+    }
     async fn append_ordered(
         &self,
         branch_id: &str,
@@ -735,6 +811,28 @@ mod tests {
         assert_eq!(storage.touched_tables("b").await.unwrap(), vec!["t"]);
         storage.drop_branch("b").await.unwrap();
         assert!(storage.load_ordered("b", "t").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn metadata_survives_store_reconstruction_and_obeys_quota() {
+        let backend = Arc::new(InMemory::new());
+        let prefix = Path::from("test");
+        let first = ObjectStoreOverlayStore::new(backend.clone(), prefix.clone());
+        first
+            .save_branch_metadata("one", b"abc".to_vec(), 3)
+            .await
+            .unwrap();
+        assert!(first
+            .save_branch_metadata("one", b"abcd".to_vec(), 3)
+            .await
+            .is_err());
+        let reopened = ObjectStoreOverlayStore::new(backend, prefix);
+        assert_eq!(
+            reopened.load_branch_metadata().await.unwrap(),
+            vec![("one".into(), b"abc".to_vec())]
+        );
+        reopened.drop_branch("one").await.unwrap();
+        assert!(reopened.load_branch_metadata().await.unwrap().is_empty());
     }
 
     #[tokio::test]

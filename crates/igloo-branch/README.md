@@ -1,7 +1,7 @@
 # Branch snapshot preview
 
-This crate provides process-local branch metadata and materialized, keyed branch
-views. It does not provide cross-process isolation or a cross-source snapshot.
+This crate provides materialized, keyed branch views and optional persisted
+branch metadata. It does not provide cross-process isolation or a cross-source snapshot.
 Use one authoritative `BranchManager` and one `ObjectStoreOverlayStore` for a
 storage prefix; multiple writers require external coordination.
 
@@ -21,8 +21,10 @@ cannot guarantee consistency for an arbitrary changing external provider.
 Unsupported keys, unrecognized operations and non-main parents fail closed.
 `IcebergRefTableProvider` delegates only to a trusted `IcebergRefProvider`
 whose attested snapshot ID matches the branch metadata; no Iceberg catalog
-ref is created or promoted. The real Iceberg provider adapter is not yet wired. Metadata is not durable across process restarts; existing overlay data
-prevents reusing a branch name with nonempty storage. An out-of-runtime manager
+ref is created or promoted. The real Iceberg provider adapter is not yet wired. The durable registry can recover metadata and snapshots across process restarts.
+The caller must ensure exclusive ownership of the prefix; the configured local
+file-store path takes an OS lock. Incomplete records fail recovery closed.
+Power-loss durability and multi-process object-store coordination are not verified. An out-of-runtime manager
 uses lazy expiration unless background cleanup is explicitly started in a Tokio
 runtime.
 
