@@ -1673,7 +1673,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn demo_branch_metadata_is_explicitly_not_sql_routing() {
+    async fn demo_branch_metadata_reports_scope_and_durability() {
         let session = AgentSession::demo().unwrap();
         let created = session
             .branch_create("trial".into(), None, None, None)
@@ -1682,7 +1682,8 @@ mod tests {
         assert!(created["scope"]
             .as_str()
             .unwrap()
-            .contains("primary-key UPDATE/DELETE"));
+            .contains("UPDATE and DELETE by key"));
+        assert_eq!(created["durable"], false);
         assert_eq!(
             session.branch_list().await.unwrap()["branches"][0]["name"],
             "trial"
