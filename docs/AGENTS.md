@@ -93,7 +93,7 @@ Create a branch with `igloo_branch_create`, then pass its name as `branch` to
 `igloo_query` or `igloo_explain`. Within that branch the snapshot is named
 `sample_events`; qualified access to the configured source is rejected. The
 supported writes on the demo-shaped schema are literal inserts and event updates
-by id. Deletes by Int64 `id` and copies of `sample_events` into a branch-local
+by id. Deletes using an exact key literal and copies of `sample_events` into a branch-local
 table also work for other captured schemas; other writes fail closed. Main and the configured
 source stay read-only. Snapshot capture reads the source once but does not
 establish a transaction or shared snapshot across sources. Branches disappear

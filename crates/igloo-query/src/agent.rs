@@ -622,11 +622,11 @@ impl AgentSession {
                     manager.insert_batches(branch, "sample_events", revision, batch).await.map_err(|_| AgentError::new("branch_error", "Branch insert failed.", "Check unique keys and quota."))?;
                     return bounded(json!({"ok":true,"branch":branch,"executed":true,"operation":"insert"}));
                 }
-                if let (true, Some(id)) = (source_snapshot.key_column() == "id" && schema.field_with_name("id").is_ok_and(|f| f.data_type() == &DataType::Int64), demo_delete_key(&request.sql)?) {
+                if let Some(key) = schema.field_with_name(source_snapshot.key_column()).ok().and_then(|field| branch_delete_key(&request.sql, source_snapshot.key_column(), field.data_type())) {
                     if explain { return bounded(json!({"ok":true,"plan":"isolated demo branch key deletion","executed":false,"demo":true})); }
                     let manager = self.branch_manager()?;
                     let (revision, _) = manager.snapshot_view(branch, "sample_events").await.map_err(|_| AgentError::new("branch_error", "Branch snapshot unavailable.", "Check branch name and expiry."))?;
-                    manager.delete_keys(branch, "sample_events", revision, vec![format!("i:{id}")]).await.map_err(|_| AgentError::new("branch_error", "Branch delete failed.", "Check key and retry."))?;
+                    manager.delete_keys(branch, "sample_events", revision, vec![key]).await.map_err(|_| AgentError::new("branch_error", "Branch delete failed.", "Check key and retry."))?;
                     return bounded(json!({"ok":true,"branch":branch,"executed":true,"operation":"delete"}));
                 }
             }
@@ -1186,6 +1186,43 @@ fn demo_delete_key(sql: &str) -> Result<Option<i64>, AgentError> {
         return Ok(None);
     };
     Ok(number.to_string().parse::<i64>().ok())
+}
+
+/// Accept only a single primary-key literal comparison against the snapshot alias.
+fn branch_delete_key(sql: &str, key: &str, kind: &DataType) -> Option<String> {
+    use datafusion::sql::sqlparser::ast::{BinaryOperator, Expr, Value as SqlValue};
+    if sql.is_empty() || sql.len() > MAX_SQL_BYTES {
+        return None;
+    }
+    let statements = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
+    let [Statement::Delete(delete)] = statements.as_slice() else {
+        return None;
+    };
+    let selection = delete.selection.as_ref()?;
+    if statements[0].to_string() != format!("DELETE FROM sample_events WHERE {selection}") {
+        return None;
+    }
+    let Expr::BinaryOp {
+        left,
+        op: BinaryOperator::Eq,
+        right,
+    } = selection
+    else {
+        return None;
+    };
+    let (Expr::Identifier(column), Expr::Value(value)) = (left.as_ref(), right.as_ref()) else {
+        return None;
+    };
+    if column.value != key || column.quote_style.is_some() {
+        return None;
+    }
+    match (kind, &value.value) {
+        (DataType::Int64, SqlValue::Number(n, _)) => Some(format!("i:{}", n.parse::<i64>().ok()?)),
+        (DataType::Utf8, SqlValue::SingleQuotedString(s)) if !s.is_empty() => {
+            Some(format!("s:{s}"))
+        }
+        _ => None,
+    }
 }
 
 fn validate_limits(rows: usize, timeout: u64) -> Result<(), AgentError> {

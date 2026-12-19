@@ -33,6 +33,8 @@ async fn sqlite_branch_mutations_are_isolated_from_main_and_source() {
         "INSERT INTO sample_events VALUES (1, 'one', 10), (2, 'two', 20)",
         "CREATE TABLE products (id INTEGER PRIMARY KEY, name TEXT)",
         "INSERT INTO products VALUES (1, 'chair')",
+        "CREATE TABLE inventory (sku TEXT PRIMARY KEY, name TEXT)",
+        "INSERT INTO inventory VALUES ('abc', 'desk')",
     ] {
         statement.set_sql_query(sql).unwrap();
         statement.execute_update().unwrap();
@@ -185,6 +187,46 @@ async fn sqlite_branch_mutations_are_isolated_from_main_and_source() {
         .query(
             serde_json::from_value(
                 json!({"sql":"SELECT id, name FROM sample_events", "branch":"product"}),
+            )
+            .unwrap(),
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(read["rows"], json!([]));
+    assert_eq!(std::fs::read(&path).unwrap(), original_file);
+    let keyed = Config::from_toml(
+        &format!("[[adbc_sources]]\nname = 'local_db'\ndriver = {}\nuri = {}\ntables = ['inventory']\n[branching]\nenabled = true\nsource_table = 'local_db.public.inventory'\nkey_column = 'sku'\n", json!(driver_name), json!(path.to_str().unwrap())), |_| None).unwrap();
+    let keyed_session = AgentSession::from_config(&keyed).await.unwrap();
+    keyed_session
+        .branch_create("custom".into(), None, None, None)
+        .await
+        .unwrap();
+    let read = keyed_session
+        .query(
+            serde_json::from_value(
+                json!({"sql":"SELECT sku, name FROM sample_events", "branch":"custom"}),
+            )
+            .unwrap(),
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(read["rows"], json!([{"sku":"abc", "name":"desk"}]));
+    keyed_session
+        .query(
+            serde_json::from_value(
+                json!({"sql":"DELETE FROM sample_events WHERE sku = 'abc'", "branch":"custom"}),
+            )
+            .unwrap(),
+            false,
+        )
+        .await
+        .unwrap();
+    let read = keyed_session
+        .query(
+            serde_json::from_value(
+                json!({"sql":"SELECT sku FROM sample_events", "branch":"custom"}),
             )
             .unwrap(),
             false,
