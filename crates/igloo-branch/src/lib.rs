@@ -664,6 +664,64 @@ impl BranchManager {
         })
     }
 
+    /// Export complete before/after snapshots for human review. This is not a
+    /// promotion command: applying it requires an atomic source-specific
+    /// conflict check against the before image.
+    pub async fn review_export(&self, branch: &str) -> Result<serde_json::Value> {
+        let branches = self.branches.lock().await;
+        let meta = branches.get(branch).ok_or_else(invalid)?;
+        if meta.created_at_epoch_s.saturating_add(meta.ttl_seconds) <= now()? {
+            return Err(invalid());
+        }
+        let keys = self.table_keys.lock().await;
+        let mut exports = Vec::new();
+        let mut export_bytes = 0usize;
+        for table in self.store.touched_tables(branch).await? {
+            let key = keys
+                .get(&(branch.to_owned(), table.clone()))
+                .ok_or_else(invalid)?;
+            let changes = self.store.load_ordered(branch, &table).await?;
+            let Some(igloo_storage::overlay::OrderedMutation::Initialize { before, .. }) =
+                changes.first()
+            else {
+                return Err(invalid());
+            };
+            if changes
+                .iter()
+                .skip(1)
+                .any(|c| !matches!(c, igloo_storage::overlay::OrderedMutation::Replace { .. }))
+            {
+                return Err(invalid());
+            }
+            let after = match changes.last() {
+                Some(igloo_storage::overlay::OrderedMutation::Initialize { after, .. })
+                | Some(igloo_storage::overlay::OrderedMutation::Replace { after }) => after,
+                _ => return Err(invalid()),
+            };
+            if before.schema() != after.schema() {
+                return Err(invalid());
+            }
+            // Reject oversized exports rather than returning an apparently complete partial plan.
+            export_bytes = export_bytes
+                .saturating_add(before.get_array_memory_size())
+                .saturating_add(after.get_array_memory_size());
+            if export_bytes > 262_144 || exports.len() >= 32 {
+                return Err(DataFusionError::Execution(
+                    "branch review export exceeds size limit".into(),
+                ));
+            }
+            exports.push(serde_json::json!({"table":table,"key_column":key,"schema":format!("{:?}",before.schema()),"before":batch_json(before)?,"after":batch_json(after)?}));
+            if serde_json::to_vec(&exports).map_err(|_| invalid())?.len() > 524_288 {
+                return Err(DataFusionError::Execution(
+                    "branch review export exceeds size limit".into(),
+                ));
+            }
+        }
+        Ok(
+            serde_json::json!({"format":"igloo-review-snapshot-v1","base":meta.parent,"tables":exports,"apply_precondition":"Atomically verify the complete target matches each before snapshot, then apply the after snapshot; source-specific transaction and authorization are required.","executable":false}),
+        )
+    }
+
     pub async fn gc(&self) -> Result<()> {
         let current = now()?;
         let mut branches = self.branches.lock().await;
@@ -764,9 +822,8 @@ fn changed_row_samples(
     key_index: usize,
 ) -> Result<Vec<serde_json::Value>> {
     use datafusion::arrow::{
-        array::{Array, UInt32Array},
+        array::UInt32Array,
         compute::take,
-        datatypes::DataType,
         row::{RowConverter, SortField},
     };
     let schema = before.schema();
@@ -811,10 +868,18 @@ fn changed_row_samples(
         .map(|a| take(a.as_ref(), &indices, None))
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let sample = datafusion::arrow::record_batch::RecordBatch::try_new(schema.clone(), columns)?;
+    batch_json(&sample)
+}
+
+fn batch_json(
+    batch: &datafusion::arrow::record_batch::RecordBatch,
+) -> Result<Vec<serde_json::Value>> {
+    use datafusion::arrow::{array::Array, datatypes::DataType};
+    let schema = batch.schema();
     let mut writer = datafusion::arrow::json::WriterBuilder::new()
         .with_explicit_nulls(true)
         .build::<_, datafusion::arrow::json::writer::LineDelimited>(Vec::new());
-    writer.write(&sample)?;
+    writer.write(batch)?;
     writer.finish()?;
     let bytes = writer.into_inner();
     let mut result: Vec<serde_json::Value> = bytes
@@ -822,7 +887,7 @@ fn changed_row_samples(
         .filter(|line| !line.is_empty())
         .map(|line| serde_json::from_slice(line).map_err(|_| invalid()))
         .collect::<Result<_>>()?;
-    for (column, field) in sample.columns().iter().zip(schema.fields()) {
+    for (column, field) in batch.columns().iter().zip(schema.fields()) {
         if matches!(
             field.data_type(),
             DataType::Int64
@@ -1137,6 +1202,10 @@ mod tests {
             .delete_keys("b", "t", r - 1, vec!["s:a".into()])
             .await
             .is_err());
+        let review = manager.review_export("b").await.unwrap();
+        assert_eq!(review["executable"], false);
+        assert_eq!(review["tables"][0]["before"][0]["value"], "old");
+        assert_eq!(review["tables"][0]["after"][0]["value"], "updated");
         let (current_revision, snapshot) = manager.snapshot_view("b", "t").await.unwrap();
         assert_eq!(current_revision, r);
         assert_eq!(snapshot.batches()[0].num_rows(), 1);

@@ -133,18 +133,21 @@ impl IglooMcp {
         &self,
         Parameters(request): Parameters<BranchRequest>,
     ) -> CallToolResult {
-        result(self.session.branch_diff(&request.branch).await.map(|diff| {
-            serde_json::json!({
+        result(async {
+            let diff = self.session.branch_diff(&request.branch).await?;
+            let review_export = self.session.branch_review_export(&request.branch).await?;
+            Ok(serde_json::json!({
                 "ok": true,
                 "branch": request.branch,
                 "diff": diff,
+                "review_export": review_export,
                 "promotion": {
                     "available": false,
-                    "reason": "No complete change export or target conflict precondition is available; no promotion payload can be generated safely."
+                    "reason": "Executable promotion is unavailable; the review export requires source-specific transactional conflict checks."
                 },
                 "main_mutated": false
-            })
-        }))
+            }))
+        }.await)
     }
 
     #[tool(

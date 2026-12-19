@@ -458,6 +458,19 @@ impl AgentSession {
         )
     }
 
+    pub async fn branch_review_export(&self, branch: &str) -> Result<Value, AgentError> {
+        self.branch_manager()?
+            .review_export(branch)
+            .await
+            .map_err(|_| {
+                AgentError::new(
+                    "branch_error",
+                    "Could not export complete branch snapshots for review.",
+                    "Check the branch and export size limit.",
+                )
+            })
+    }
+
     pub async fn branch_drop(&self, branch: &str) -> Result<Value, AgentError> {
         self.branch_manager()?
             .drop_branch(branch)
