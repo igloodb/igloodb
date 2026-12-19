@@ -7,6 +7,7 @@ use std::process::{Command, Stdio};
 
 fn query(sql: &str, max_rows: usize) -> QueryRequest {
     QueryRequest {
+        branch: None,
         sql: sql.into(),
         max_rows: Some(max_rows),
         timeout_ms: None,

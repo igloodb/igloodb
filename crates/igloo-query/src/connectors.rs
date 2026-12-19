@@ -267,9 +267,11 @@ pub fn inventory() -> Value {
             {"id":"adbc","status":"experimental","configuration":"adbc_sources","mode":"live_query","discovery":"ADBC GetObjects + GetTableSchema","tested_drivers":["postgresql 1.13.0","sqlite 1.13.0","duckdb 2.0.1"],"cdc":false},
             {"id":"parquet","status":"tested","configuration":"parquet_sources","mode":"snapshot_query","schema":"inferred","cdc":false},
             {"id":"iceberg","status":"experimental","configuration":"iceberg_sources","mode":"snapshot_query","catalog":"REST","refresh":"restart","cdc":false},
+            {"id":"flight_sql","status":"experimental","configuration":"flight_sql_sources","mode":"live_query","validation":"in-process mock only; external services unverified"},
+            {"id":"jdbc_sidecar","status":"experimental","mode":"out_of_process_flight_sql","validation":"H2 smoke tests only; external JDBC drivers unverified","requires":"source-enforced read-only credentials"},
             {"id":"cdc_replication","status":"planned","requires":["source connector","checkpointing","deletes","schema changes","recovery"]}
         ],
         "adbc_candidates":{"compatibility":"unverified in Igloo; requires a compatible installed driver and per-database validation","databases":["MySQL","SQL Server","Oracle","Snowflake","BigQuery","Databricks","ClickHouse","Redshift","Trino","Presto","Cassandra","Teradata","SingleStore","Flight SQL services"]},
-        "other_database_routes":{"MongoDB":"planned native adapter or replication into a correctly read lakehouse table","databases_without_adbc":"planned JDBC/ODBC bridge, native adapter or replication"},
+        "other_database_routes":{"MongoDB":"planned native adapter or replication into a correctly read lakehouse table","databases_without_adbc":"experimental JDBC sidecar; ODBC, native adapter or replication remain separate routes"},
         "limitations":["ADBC is not a CDC protocol","Drivers are trusted native code","Remote driver options, TLS and privileges are deployment-specific","No cross-source snapshot consistency","A Parquet directory is not an Iceberg table"]})
 }

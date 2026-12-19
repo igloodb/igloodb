@@ -64,6 +64,9 @@ struct FileConfig {
     parquet_sources: Vec<ParquetSource>,
     #[serde(default)]
     iceberg_sources: Vec<IcebergSource>,
+    #[serde(default)]
+    flight_sql_sources: Vec<FlightSqlSource>,
+    branching: Option<BranchingConfig>,
     listen_addr: Option<String>,
     observability_addr: Option<String>,
     parquet_cache_dir: Option<String>,
@@ -227,6 +230,52 @@ pub struct ParquetCacheConfig {
     pub max_bytes: u64,
 }
 
+/// Flight SQL source, with credentials supplied through environment variables.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FlightSqlSource {
+    pub name: String,
+    pub endpoint: String,
+    pub tls_ca_file: Option<PathBuf>,
+    pub tls_client_cert_file: Option<PathBuf>,
+    pub tls_client_key_file: Option<PathBuf>,
+    pub tls_domain_name: Option<String>,
+}
+
+impl std::fmt::Debug for FlightSqlSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FlightSqlSource")
+            .field("name", &self.name)
+            .field("endpoint", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Branch configuration; configured-source branching is not implemented yet.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BranchingConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    pub storage_uri: Option<String>,
+    pub default_ttl_seconds: Option<u64>,
+    pub max_branch_bytes: Option<u64>,
+}
+
+impl std::fmt::Debug for BranchingConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BranchingConfig")
+            .field("enabled", &self.enabled)
+            .field(
+                "storage_uri",
+                &self.storage_uri.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("default_ttl_seconds", &self.default_ttl_seconds)
+            .field("max_branch_bytes", &self.max_branch_bytes)
+            .finish()
+    }
+}
+
 /// Fully-resolved application configuration.
 #[derive(Debug)]
 pub struct Config {
@@ -246,6 +295,8 @@ pub struct Config {
     /// Named local Parquet snapshots with inferred Arrow schemas.
     pub parquet_sources: Vec<ParquetSource>,
     pub iceberg_sources: Vec<IcebergSource>,
+    pub flight_sql_sources: Vec<FlightSqlSource>,
+    pub branching: Option<BranchingConfig>,
     /// Address for the pgwire server (`igloo serve`). Optional because the
     /// demo mode doesn't need it; serve mode fails fast when it is absent.
     pub listen_addr: Option<String>,
@@ -309,6 +360,8 @@ impl Config {
             mut adbc_sources,
             parquet_sources,
             mut iceberg_sources,
+            flight_sql_sources,
+            branching,
             listen_addr: file_listen_addr,
             observability_addr: file_observability_addr,
             parquet_cache_dir: file_parquet_cache_dir,
@@ -321,8 +374,10 @@ impl Config {
 
         let parquet_path = env("IGLOO_PARQUET_PATH").or(file_parquet_path);
         let cdc_path = env("IGLOO_CDC_PATH").or(file_cdc_path);
-        let has_other_sources =
-            !adbc_sources.is_empty() || !parquet_sources.is_empty() || !iceberg_sources.is_empty();
+        let has_other_sources = !adbc_sources.is_empty()
+            || !parquet_sources.is_empty()
+            || !iceberg_sources.is_empty()
+            || !flight_sql_sources.is_empty();
         for source in &mut iceberg_sources {
             source.token = env(&format!(
                 "IGLOO_ICEBERG_{}_TOKEN",
@@ -397,6 +452,8 @@ impl Config {
             adbc_sources,
             parquet_sources,
             iceberg_sources,
+            flight_sql_sources,
+            branching,
             listen_addr,
             observability_addr,
             parquet_cache,
@@ -414,6 +471,15 @@ impl Config {
     }
 
     fn validate(&self) -> Result<()> {
+        if self
+            .branching
+            .as_ref()
+            .is_some_and(|branching| branching.enabled)
+        {
+            return Err(IglooError::Config(
+                "configured-source branching is not available; use demo branch support".into(),
+            ));
+        }
         if self
             .ontology_path
             .as_ref()
@@ -451,6 +517,11 @@ impl Config {
                     .map(|source| source.name.as_str()),
             )
             .chain(
+                self.flight_sql_sources
+                    .iter()
+                    .map(|source| source.name.as_str()),
+            )
+            .chain(
                 self.iceberg_sources
                     .iter()
                     .map(|source| source.name.as_str()),
@@ -464,6 +535,20 @@ impl Config {
         }
         for source in &self.iceberg_sources {
             source.validate()?;
+        }
+        for source in &self.flight_sql_sources {
+            validate_source_name(&source.name)?;
+            if !(source.endpoint.starts_with("https://") || source.endpoint.starts_with("http://"))
+            {
+                return Err(IglooError::Config(
+                    "Flight SQL endpoint must use http or https".into(),
+                ));
+            }
+            if source.tls_client_cert_file.is_some() != source.tls_client_key_file.is_some() {
+                return Err(IglooError::Config(
+                    "Flight SQL client certificate and key must be supplied together".into(),
+                ));
+            }
         }
         for source in &self.parquet_sources {
             source.validate()?;
@@ -507,6 +592,7 @@ impl Config {
             && self.adbc_sources.is_empty()
             && self.parquet_sources.is_empty()
             && self.iceberg_sources.is_empty()
+            && self.flight_sql_sources.is_empty()
         {
             return Err(IglooError::Config(
                 "at least one source must be configured \
@@ -795,6 +881,8 @@ mod tests {
             adbc_sources: Vec::new(),
             parquet_sources: Vec::new(),
             iceberg_sources: Vec::new(),
+            flight_sql_sources: Vec::new(),
+            branching: None,
             listen_addr: None,
             observability_addr: None,
             parquet_cache_dir: None,
@@ -996,6 +1084,34 @@ mod tests {
         });
         let err = bad_env.unwrap_err().to_string();
         assert!(err.contains("IGLOO_CACHE_TTL_SECONDS"), "got: {err}");
+    }
+
+    #[test]
+    fn flight_source_config_suppresses_ambient_postgres_and_redacts_endpoint() {
+        let file = parse_file_config(
+            "[[flight_sql_sources]]\nname = \"flight\"\nendpoint = \"https://example.test\"",
+            "test.toml",
+        )
+        .unwrap();
+        let config = Config::from_sources(file, |key| {
+            (key == "DATABASE_URL").then(|| "postgres://unexpected".into())
+        })
+        .unwrap();
+        assert!(config.postgres_sources.is_empty());
+        assert_eq!(config.flight_sql_sources.len(), 1);
+        assert!(!format!("{:?}", config.flight_sql_sources[0]).contains("example.test"));
+    }
+
+    #[test]
+    fn configured_branching_fails_closed_and_redacts_storage_uri() {
+        let file = parse_file_config(
+            "postgres_uri = \"postgres://localhost/test\"\n[branching]\nenabled = true\nstorage_uri = \"s3://user:secret@example.test/path\"",
+            "test.toml",
+        )
+        .unwrap();
+        assert!(!format!("{:?}", file.branching.as_ref().unwrap()).contains("secret"));
+        let error = Config::from_sources(file, no_env).unwrap_err().to_string();
+        assert!(error.contains("branching is not available"), "{error}");
     }
 
     // --- single-source (flat) form ------------------------------------------
