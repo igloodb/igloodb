@@ -35,6 +35,7 @@ async fn sqlite_branch_mutations_are_isolated_from_main_and_source() {
         statement.set_sql_query(sql).unwrap();
         statement.execute_update().unwrap();
     }
+    let original_file = std::fs::read(&path).unwrap();
     let config = Config::from_toml(
         &format!(
         "[[adbc_sources]]\nname = 'local_db'\ndriver = {}\nuri = {}\ntables = ['sample_events']\n[branching]\nenabled = true\nsource_table = 'local_db.public.sample_events'\n",
@@ -69,6 +70,7 @@ async fn sqlite_branch_mutations_are_isolated_from_main_and_source() {
         }};
     }
     call!("igloo_branch_create", json!({"name":"trial"}));
+    call!("igloo_branch_create", json!({"name":"other"}));
     call!(
         "igloo_query",
         json!({"branch":"trial", "sql":"INSERT INTO sample_events VALUES (3, 'three', 30)"})
@@ -83,6 +85,24 @@ async fn sqlite_branch_mutations_are_isolated_from_main_and_source() {
         json!({"branch":"trial", "sql":"SELECT id, event, account_id FROM sample_events ORDER BY id"})
     );
     let main = call!("igloo_query", json!({"sql":sql}));
+    let other = call!(
+        "igloo_query",
+        json!({"branch":"other", "sql":"SELECT id, event, account_id FROM sample_events ORDER BY id"})
+    );
+    assert_eq!(other["rows"], main["rows"]);
+    // Qualified source access must fail rather than silently bypass the branch snapshot.
+    let qualified = client
+        .call_tool(
+            CallToolRequestParams::new("igloo_query").with_arguments(
+                json!({"branch":"trial", "sql":sql})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(qualified.is_error, Some(true));
     assert_eq!(
         branch["rows"],
         json!([{"id":"2","event":"two","account_id":"20"},{"id":"3","event":"three","account_id":"30"}])
@@ -96,8 +116,10 @@ async fn sqlite_branch_mutations_are_isolated_from_main_and_source() {
     assert_eq!(diff["tables"][0]["deleted_rows"], 1);
     let proposal = call!("igloo_branch_propose_merge", json!({"branch":"trial"}));
     assert_eq!(proposal["main_mutated"], false);
-    assert_eq!(proposal["promotion"]["available"], true);
+    // The current draft deliberately fails closed until a safe promotion payload exists.
+    assert_eq!(proposal["promotion"]["available"], false);
     call!("igloo_branch_drop", json!({"branch":"trial"}));
+    call!("igloo_branch_drop", json!({"branch":"other"}));
     client.cancel().await.unwrap();
     server.await.unwrap();
     // A fresh source connection verifies that no write reached the SQLite file.
@@ -107,4 +129,5 @@ async fn sqlite_branch_mutations_are_isolated_from_main_and_source() {
         .await
         .unwrap();
     assert_eq!(result["rows"], main["rows"]);
+    assert_eq!(std::fs::read(&path).unwrap(), original_file);
 }

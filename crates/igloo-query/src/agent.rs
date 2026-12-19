@@ -328,14 +328,15 @@ impl AgentSession {
                 )
             })?
             .as_secs();
+        let capture_budget = max_bytes
+            .unwrap_or(self.branch_max_bytes)
+            .min(self.branch_max_bytes);
         let meta = igloo_branch::BranchMeta {
             name: name.clone(),
             parent,
             created_at_epoch_s: now,
             ttl_seconds: ttl_seconds.unwrap_or(self.branch_default_ttl),
-            max_bytes: max_bytes
-                .unwrap_or(self.branch_max_bytes)
-                .min(self.branch_max_bytes),
+            max_bytes: capture_budget,
             mode: igloo_branch::BranchMode::FederatedOverlay,
         };
         manager.create(meta).await.map_err(|_| {
@@ -375,7 +376,7 @@ impl AgentSession {
                     provider,
                     &self.engine.ctx.state(),
                     "id".into(),
-                    usize::try_from(self.branch_max_bytes).unwrap_or(usize::MAX),
+                    usize::try_from(capture_budget).unwrap_or(usize::MAX),
                 )
                 .await?;
                 use arrow::array::Array;
