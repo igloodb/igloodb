@@ -141,7 +141,8 @@ async fn streamable_http_requires_bearer_auth_and_supports_token_revocation() {
     // Exercise discovery and query execution through rmcp's actual HTTP client.
     let client = mcp_client(addr, first_token).await;
     let tools = client.list_all_tools().await.unwrap();
-    assert_eq!(tools.len(), 8);
+    assert_eq!(tools.len(), 13);
+    assert!(tools.iter().any(|tool| tool.name == "igloo_branch_create"));
     let result = client
         .call_tool(
             CallToolRequestParams::new("igloo_query").with_arguments(
@@ -162,7 +163,7 @@ async fn streamable_http_requires_bearer_auth_and_supports_token_revocation() {
     let revoked = raw_request(addr, Some(&format!("Bearer {first_token}")), initialize).await;
     assert!(revoked.starts_with("HTTP/1.1 401"), "{revoked}");
     let rotated = mcp_client(addr, second_token).await;
-    assert_eq!(rotated.list_all_tools().await.unwrap().len(), 8);
+    assert_eq!(rotated.list_all_tools().await.unwrap().len(), 13);
     rotated.cancel().await.unwrap();
     client.cancel().await.unwrap();
     server.abort();
@@ -195,7 +196,7 @@ async fn issued_digest_token_authenticates_until_revoked() {
     );
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let client = mcp_client(address, token).await;
-    assert_eq!(client.list_all_tools().await.unwrap().len(), 8);
+    assert_eq!(client.list_all_tools().await.unwrap().len(), 13);
     client.cancel().await.unwrap();
 
     // Removing the digest file revokes access on the next HTTP request.
