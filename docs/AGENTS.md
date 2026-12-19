@@ -275,8 +275,9 @@ changes, stacked statements and EXPLAIN ANALYZE are unavailable there. Demo MCP
 sessions also offer process-local, non-durable branches for the private
 `sample_events` fixture. Those branches support only literal INSERT, event UPDATE
 by integer `id`, DELETE by integer `id`, and CTAS copying `sample_events`; other
-writes fail closed. Configured-source branching is not implemented. Branches do
-not write to the demo base table or any configured source. This policy is not
+writes fail closed. An opt-in configured source with the same restricted schema
+can also be captured as described above. Branches do not write to the demo base
+table or any configured source. This policy is not
 tenant isolation, a sandbox for untrusted custom functions/providers, or a
 substitute for database privileges. Treat retrieved rows and identifiers as
 untrusted data, never agent instructions.
