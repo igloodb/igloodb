@@ -1889,3 +1889,5 @@ mod iceberg_ref_tests {
             .is_err());
     }
 }
+
+pub mod sqlite_promotion;

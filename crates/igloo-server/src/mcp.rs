@@ -133,21 +133,22 @@ impl IglooMcp {
         &self,
         Parameters(request): Parameters<BranchRequest>,
     ) -> CallToolResult {
-        result(async {
-            let diff = self.session.branch_diff(&request.branch).await?;
-            let review_export = self.session.branch_review_export(&request.branch).await?;
-            Ok(serde_json::json!({
-                "ok": true,
-                "branch": request.branch,
-                "diff": diff,
-                "review_export": review_export,
-                "promotion": {
-                    "available": false,
-                    "reason": "Executable promotion is unavailable; the review export requires source-specific transactional conflict checks."
-                },
-                "main_mutated": false
-            }))
-        }.await)
+        result(
+            async {
+                let diff = self.session.branch_diff(&request.branch).await?;
+                let review_export = self.session.branch_review_export(&request.branch).await?;
+                let promotion = self.session.branch_promotion(&request.branch).await?;
+                igloo_query::agent::bounded(serde_json::json!({
+                    "ok": true,
+                    "branch": request.branch,
+                    "diff": diff,
+                    "review_export": review_export,
+                    "promotion": promotion,
+                    "main_mutated": false
+                }))
+            }
+            .await,
+        )
     }
 
     #[tool(

@@ -198,6 +198,8 @@ pub struct AgentSession {
     demo_snapshot: Option<RecordBatch>,
     branch_source: Option<String>,
     branch_key_column: String,
+    promotion_sqlite_path: Option<std::path::PathBuf>,
+    promotion_bindings: std::sync::Mutex<std::collections::HashMap<String, std::path::PathBuf>>,
     branch_default_ttl: u64,
     branch_max_bytes: u64,
     branch_store_lock: Option<std::fs::File>,
@@ -289,6 +291,19 @@ impl AgentSession {
             } else {
                 session.enable_branch_manager();
             }
+            session.promotion_sqlite_path = config
+                .adbc_sources
+                .iter()
+                .find(|s| {
+                    s.driver == "sqlite"
+                        && source == format!("{}.public.sample_events", s.name)
+                        && s.options.is_empty()
+                        && s.options_env.is_empty()
+                        && s.connection_options.is_empty()
+                        && s.connection_options_env.is_empty()
+                })
+                .and_then(|s| s.uri.as_ref())
+                .map(|uri| std::path::PathBuf::from(uri.expose()));
             session.branch_source = Some(source);
             session.branch_key_column = config
                 .branching
@@ -312,6 +327,8 @@ impl AgentSession {
             demo_snapshot: None,
             branch_source: None,
             branch_key_column: "id".into(),
+            promotion_sqlite_path: None,
+            promotion_bindings: std::sync::Mutex::new(std::collections::HashMap::new()),
             branch_default_ttl: 86400,
             branch_max_bytes: 64 * 1024 * 1024,
             branch_store_lock: None,
@@ -427,6 +444,17 @@ impl AgentSession {
                 "Try again.",
             ));
         }
+        if let Ok(mut bindings) = self.promotion_bindings.lock() {
+            bindings.remove(&name);
+            if let Some(path) = self
+                .promotion_sqlite_path
+                .as_ref()
+                .filter(|p| p.is_absolute())
+                .and_then(|p| p.canonicalize().ok().filter(|canonical| canonical == *p))
+            {
+                bindings.insert(name.clone(), path);
+            }
+        }
         Ok(
             json!({"ok":true,"name":name,"scope":"process-local snapshot; restricted CTAS, literal INSERT and primary-key UPDATE/DELETE are available"}),
         )
@@ -471,6 +499,59 @@ impl AgentSession {
             })
     }
 
+    pub async fn branch_promotion(&self, branch: &str) -> Result<Value, AgentError> {
+        let Some(path) = &self.promotion_sqlite_path else {
+            return Ok(
+                json!({"available": false, "reason": "No verified SQLite target is configured."}),
+            );
+        };
+        let binding = self
+            .promotion_bindings
+            .lock()
+            .ok()
+            .and_then(|m| m.get(branch).cloned());
+        let current = path.canonicalize().ok();
+        if binding.is_none() || binding != current {
+            return Ok(
+                json!({"available": false, "reason": "Branch target binding is missing or changed."}),
+            );
+        }
+        let export = self.branch_review_export(branch).await?;
+        let tables = export["tables"].as_array().ok_or_else(|| {
+            AgentError::new("branch_error", "Invalid branch export.", "Inspect branch.")
+        })?;
+        if tables.len() != 1
+            || tables[0]["table"] != "sample_events"
+            || tables[0]["key_column"] != "id"
+        {
+            return Ok(
+                json!({"available": false, "reason": "Only the configured SQLite sample_events table is supported."}),
+            );
+        }
+        let script = match igloo_branch::sqlite_promotion::checked_script(
+            path,
+            &tables[0]["before"],
+            &tables[0]["after"],
+        ) {
+            Ok(script) => script,
+            Err(_) => {
+                return Ok(
+                    json!({"available": false, "reason": "SQLite target or branch snapshot is unsupported."}),
+                )
+            }
+        };
+        let target = path.canonicalize().map_err(|_| {
+            AgentError::new(
+                "branch_error",
+                "SQLite target unavailable.",
+                "Check source configuration.",
+            )
+        })?;
+        bounded(
+            json!({"available":true,"format":"sqlite3-shell", "target":target.to_string_lossy(), "script":format!(".bail on\n{script}"), "instructions":"Use a fresh sqlite3 process on target; stop on errors. Closing the connection rolls back an incomplete transaction."}),
+        )
+    }
+
     pub async fn branch_drop(&self, branch: &str) -> Result<Value, AgentError> {
         self.branch_manager()?
             .drop_branch(branch)
@@ -482,6 +563,9 @@ impl AgentSession {
                     "Check that the branch exists and has not expired.",
                 )
             })?;
+        if let Ok(mut bindings) = self.promotion_bindings.lock() {
+            bindings.remove(branch);
+        }
         Ok(json!({"ok":true,"branch":branch}))
     }
 
