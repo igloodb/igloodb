@@ -69,6 +69,20 @@ async fn sqlite_branch_mutations_are_isolated_from_main_and_source() {
             response.structured_content.unwrap()
         }};
     }
+    let rejected = client
+        .call_tool(
+            CallToolRequestParams::new("igloo_branch_create").with_arguments(
+                json!({"name":"too_small", "max_bytes":1})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rejected.is_error, Some(true));
+    let empty = call!("igloo_branch_list", json!({}));
+    assert_eq!(empty["branches"], json!([]));
     call!("igloo_branch_create", json!({"name":"trial"}));
     call!("igloo_branch_create", json!({"name":"other"}));
     call!(

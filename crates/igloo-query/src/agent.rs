@@ -405,7 +405,7 @@ impl AgentSession {
             ));
         }
         Ok(
-            json!({"ok":true,"name":name,"scope":"demo snapshot; restricted CTAS, literal INSERT and primary-key UPDATE/DELETE are available"}),
+            json!({"ok":true,"name":name,"scope":"process-local snapshot; restricted CTAS, literal INSERT and primary-key UPDATE/DELETE are available"}),
         )
     }
 
