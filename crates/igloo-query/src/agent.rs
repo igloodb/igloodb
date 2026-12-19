@@ -598,6 +598,30 @@ impl AgentSession {
                     manager.create_table_from_snapshot(branch, &table, &snapshot).await.map_err(|_| AgentError::new("branch_error", "Could not create branch table.", "Check table name and quota."))?;
                     return bounded(json!({"ok":true,"branch":branch,"executed":true,"operation":"create_table","table":table}));
                 }
+                if !demo_shape {
+                    if let Some(sql) = branch_update_literal(&request.sql, source_snapshot.key_column(), schema) {
+                        if explain { return bounded(json!({"ok":true,"plan":"isolated branch literal update", "executed":false})); }
+                        let manager = self.branch_manager()?;
+                        let (revision, snapshot) = manager.snapshot_view(branch, "sample_events").await.map_err(|_| AgentError::new("branch_error", "Branch snapshot unavailable.", "Check branch name and expiry."))?;
+                        let ctx = SessionContext::new();
+                        let table = datafusion::datasource::MemTable::try_new(snapshot.schema().clone(), vec![snapshot.batches().to_vec()])?;
+                        ctx.register_table("sample_events", Arc::new(table))?;
+                        ctx.sql(&sql).await?.collect().await?;
+                        let batches = ctx.sql("SELECT * FROM sample_events").await?.collect().await?;
+                        let updated = igloo_branch::TrustedMemorySnapshot::try_new(snapshot.schema().clone(), batches, snapshot.key_column().to_owned()).map_err(|_| AgentError::new("branch_error", "Branch update produced an invalid snapshot.", "Check keys and values."))?;
+                        manager.commit_snapshot(branch, "sample_events", revision, &updated).await.map_err(|_| AgentError::new("branch_error", "Branch update failed.", "Check quota and retry after conflicts."))?;
+                        return bounded(json!({"ok":true,"branch":branch,"executed":true,"operation":"update"}));
+                    }
+                }
+                if !demo_shape {
+                    if let Some(batch) = branch_insert_literals(&request.sql, source_snapshot.schema()).await? {
+                        if explain { return bounded(json!({"ok":true,"plan":"isolated branch literal insertion", "executed":false})); }
+                        let manager = self.branch_manager()?;
+                        let (revision, _) = manager.snapshot_view(branch, "sample_events").await.map_err(|_| AgentError::new("branch_error", "Branch snapshot unavailable.", "Check branch name and expiry."))?;
+                        manager.insert_batches(branch, "sample_events", revision, batch).await.map_err(|_| AgentError::new("branch_error", "Branch insert failed.", "Check unique keys and quota."))?;
+                        return bounded(json!({"ok":true,"branch":branch,"executed":true,"operation":"insert"}));
+                    }
+                }
                 if let (true, Some((id, event))) = (demo_shape, demo_update_event(&request.sql)) {
                     if explain { return bounded(json!({"ok":true,"plan":"isolated demo branch key update","executed":false,"demo":true})); }
                     let manager = self.branch_manager()?;
@@ -1038,6 +1062,117 @@ impl AgentSession {
         };
         bounded(json!({"ok": true, "tables": page, "next_cursor": cursor, "demo": self.demo}))
     }
+}
+
+/// Evaluate literal VALUES in a fresh, source-free context before writing to the overlay.
+async fn branch_insert_literals(
+    sql: &str,
+    schema: &arrow::datatypes::SchemaRef,
+) -> Result<Option<RecordBatch>, AgentError> {
+    use datafusion::sql::sqlparser::ast::{Expr, SetExpr};
+    if sql.is_empty() || sql.len() > MAX_SQL_BYTES {
+        return Ok(None);
+    }
+    let Ok(statements) = Parser::parse_sql(&GenericDialect {}, sql) else {
+        return Ok(None);
+    };
+    let [Statement::Insert(insert)] = statements.as_slice() else {
+        return Ok(None);
+    };
+    let Some(source) = insert.source.as_ref() else {
+        return Ok(None);
+    };
+    let SetExpr::Values(values) = source.body.as_ref() else {
+        return Ok(None);
+    };
+    if source.to_string() != values.to_string()
+        || statements[0].to_string() != format!("INSERT INTO sample_events {values}")
+        || values.rows.is_empty()
+        || values.rows.len() > MAX_ROWS
+        || values.rows.iter().any(|r| {
+            r.len() != schema.fields().len() || r.iter().any(|e| !matches!(e, Expr::Value(_)))
+        })
+    {
+        return Ok(None);
+    }
+    let ctx = SessionContext::new();
+    let batches = AgentSession::plan_in_context(&ctx, &values.to_string())
+        .await?
+        .collect()
+        .await?;
+    let input = arrow::compute::concat_batches(
+        &batches
+            .first()
+            .ok_or_else(|| {
+                AgentError::new(
+                    "invalid_request",
+                    "No values supplied.",
+                    "Supply literal values.",
+                )
+            })?
+            .schema(),
+        &batches,
+    )
+    .map_err(crate::errors::IglooError::from)?;
+    let mut columns = Vec::with_capacity(schema.fields().len());
+    for (column, field) in input.columns().iter().zip(schema.fields()) {
+        let column = arrow::compute::cast_with_options(
+            column,
+            field.data_type(),
+            &arrow::compute::CastOptions {
+                safe: false,
+                ..Default::default()
+            },
+        )
+        .map_err(crate::errors::IglooError::from)?;
+        if !field.is_nullable() && column.null_count() != 0 {
+            return Err(AgentError::new(
+                "invalid_request",
+                "NULL in non-null column.",
+                "Supply a non-null value.",
+            ));
+        }
+        columns.push(column);
+    }
+    Ok(Some(
+        RecordBatch::try_new(schema.clone(), columns).map_err(crate::errors::IglooError::from)?,
+    ))
+}
+
+/// Restrict updates to a literal assignment and exact key match on the isolated table.
+fn branch_update_literal(
+    sql: &str,
+    key: &str,
+    schema: &arrow::datatypes::SchemaRef,
+) -> Option<String> {
+    use datafusion::sql::sqlparser::ast::Expr;
+    if sql.is_empty() || sql.len() > MAX_SQL_BYTES {
+        return None;
+    }
+    let statements = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
+    let [Statement::Update(update)] = statements.as_slice() else {
+        return None;
+    };
+    let [assignment] = update.assignments.as_slice() else {
+        return None;
+    };
+    let selection = update.selection.as_ref()?;
+    if statements[0].to_string()
+        != format!("UPDATE sample_events SET {assignment} WHERE {selection}")
+        || !matches!(&assignment.value, Expr::Value(_))
+    {
+        return None;
+    }
+    let name = assignment.target.to_string();
+    if name == key || schema.field_with_name(&name).is_err() {
+        return None;
+    }
+    branch_delete_key(
+        &format!("DELETE FROM sample_events WHERE {selection}"),
+        key,
+        schema.field_with_name(key).ok()?.data_type(),
+    )?;
+    Some(statements[0].to_string())
 }
 
 /// Accept a plain demo snapshot copy under a new, unqualified table name.

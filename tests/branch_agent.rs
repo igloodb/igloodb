@@ -213,6 +213,7 @@ async fn sqlite_branch_mutations_are_isolated_from_main_and_source() {
         .await
         .unwrap();
     assert_eq!(read["rows"], json!([{"sku":"abc", "name":"desk"}]));
+    keyed_session.query(serde_json::from_value(json!({"sql":"INSERT INTO sample_events VALUES ('next', 'lamp')", "branch":"custom"})).unwrap(), false).await.unwrap();
     keyed_session
         .query(
             serde_json::from_value(
@@ -233,6 +234,18 @@ async fn sqlite_branch_mutations_are_isolated_from_main_and_source() {
         )
         .await
         .unwrap();
-    assert_eq!(read["rows"], json!([]));
+    assert_eq!(read["rows"], json!([{"sku":"next"}]));
+    keyed_session.query(serde_json::from_value(json!({"sql":"UPDATE sample_events SET name = 'changed' WHERE sku = 'next'", "branch":"custom"})).unwrap(), false).await.unwrap();
+    let read = keyed_session
+        .query(
+            serde_json::from_value(
+                json!({"sql":"SELECT name FROM sample_events", "branch":"custom"}),
+            )
+            .unwrap(),
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(read["rows"], json!([{"name":"changed"}]));
     assert_eq!(std::fs::read(&path).unwrap(), original_file);
 }
