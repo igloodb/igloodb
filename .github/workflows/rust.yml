@@ -58,7 +58,7 @@ jobs:
       run: cargo build --verbose --locked
     - name: Run tests
       run: cargo test --workspace --verbose --locked
-    - uses: actions/setup-python@v5
+    - uses: actions/setup-python@v7
       with:
         python-version: "3.12"
     - name: Test the Python Flight SQL client
@@ -138,7 +138,7 @@ jobs:
     - uses: actions/checkout@v7
     - name: Cache cargo registry and build artifacts
       uses: Swatinem/rust-cache@v2
-    - uses: actions/setup-python@v5
+    - uses: actions/setup-python@v7
       with:
         python-version: "3.12"
     - name: Install DuckDB Iceberg reference reader
