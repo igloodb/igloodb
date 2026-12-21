@@ -93,6 +93,23 @@ async fn sqlite_branch_mutations_are_isolated_from_main_and_source() {
     assert_eq!(empty["branches"], json!([]));
     call!("igloo_branch_create", json!({"name":"trial"}));
     call!("igloo_branch_create", json!({"name":"other"}));
+    call!(
+        "igloo_query",
+        json!({"branch":"trial", "sql":"CREATE TABLE product_copy AS SELECT * FROM products"})
+    );
+    call!(
+        "igloo_query",
+        json!({"branch":"trial", "sql":"DELETE FROM product_copy WHERE id = 1"})
+    );
+    call!(
+        "igloo_query",
+        json!({"branch":"trial", "sql":"INSERT INTO product_copy SELECT * FROM products"})
+    );
+    let copy = call!(
+        "igloo_query",
+        json!({"branch":"trial", "sql":"SELECT id, name FROM product_copy"})
+    );
+    assert_eq!(copy["rows"], json!([{"id":"1", "name":"chair"}]));
     let joined = call!(
         "igloo_query",
         json!({"branch":"trial", "sql":"SELECT p.name FROM products p JOIN sample_events e ON p.id = e.id"})

@@ -172,6 +172,42 @@ fn mutation_kind(
     }
 }
 
+/// Accept only a plain snapshot-to-snapshot SELECT; no expressions, functions or external scans.
+pub(crate) fn snapshot_copy(sql: &str) -> Option<(&'static str, String, String, String)> {
+    if sql.is_empty() || sql.len() > MAX_SQL_BYTES {
+        return None;
+    }
+    let statements = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
+    let [statement] = statements.as_slice() else {
+        return None;
+    };
+    let (kind, target, query) = match statement {
+        Statement::Insert(insert) => (
+            "insert",
+            insert.table.to_string(),
+            insert.source.as_ref()?.to_string(),
+        ),
+        Statement::CreateTable(create) => (
+            "create_table",
+            create.name.to_string(),
+            create.query.as_ref()?.to_string(),
+        ),
+        _ => return None,
+    };
+    let source = query.strip_prefix("SELECT * FROM ")?.to_owned();
+    crate::config::validate_source_name(&source).ok()?;
+    crate::config::validate_source_name(&target).ok()?;
+    let expected = if kind == "insert" {
+        format!("INSERT INTO {target} {query}")
+    } else {
+        format!("CREATE TABLE {target} AS {query}")
+    };
+    if statement.to_string() != expected {
+        return None;
+    }
+    Some((kind, target, source, query))
+}
+
 pub(crate) async fn execute_snapshot_mutation(
     sql: &str,
     table: &str,
@@ -271,6 +307,21 @@ mod tests {
     use arrow::array::{Int64Array, StringArray};
     use arrow::datatypes::{DataType, Field, Schema};
     use arrow::record_batch::RecordBatch;
+
+    #[test]
+    fn snapshot_copy_rejects_expressions_and_external_sources() {
+        assert!(snapshot_copy("INSERT INTO dst SELECT * FROM src").is_some());
+        assert!(snapshot_copy("CREATE TABLE dst AS SELECT * FROM src").is_some());
+        for sql in [
+            "INSERT INTO dst SELECT * FROM read_csv('x')",
+            "CREATE EXTERNAL TABLE dst AS SELECT * FROM src",
+            "INSERT INTO dst SELECT * FROM src; DROP TABLE dst",
+            "CREATE TABLE dst AS SELECT id FROM src",
+            "INSERT INTO dst SELECT * FROM src WHERE id = 1",
+        ] {
+            assert!(snapshot_copy(sql).is_none(), "{sql}");
+        }
+    }
 
     fn sample() -> TrustedMemorySnapshot {
         let schema = Arc::new(Schema::new(vec![

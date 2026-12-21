@@ -930,6 +930,37 @@ impl AgentSession {
             if let Some(branch) = &request.branch {
                 let (revision, source_snapshot) = self.branch_manager()?.snapshot_view(branch, "sample_events").await.map_err(|_| AgentError::new("branch_error", "Branch snapshot unavailable.", "Check branch name and expiry."))?;
                 let schema = source_snapshot.schema();
+                if let Some((operation, target, source, query)) = crate::branch_sql::snapshot_copy(&request.sql) {
+                    let manager = self.branch_manager()?;
+                    let tables = manager.branch_tables(branch).await.map_err(|_| AgentError::new("branch_error", "Branch catalog unavailable.", "Check branch name and expiry."))?;
+                    if !tables.contains(&source) || (operation == "insert" && !tables.contains(&target)) || (operation == "create_table" && tables.contains(&target)) {
+                        return Err(AgentError::new("branch_error", "Invalid branch copy source or target.", "Use existing source and a valid target."));
+                    }
+                    let meta = manager.get(branch).await.map_err(|_| AgentError::new("branch_error", "Branch unavailable.", "Check branch name and expiry."))?;
+                    let (_, snapshot) = manager.snapshot_view(branch, &source).await.map_err(|_| AgentError::new("branch_error", "Branch snapshot unavailable.", "Check branch name and expiry."))?;
+                    let budget = usize::try_from(meta.max_bytes).unwrap_or(usize::MAX);
+                    let size = snapshot.batches().iter().try_fold(0usize, |n, b| n.checked_add(b.get_array_memory_size())).ok_or_else(|| AgentError::new("branch_error", "Branch snapshot exceeds budget.", "Reduce source size."))?;
+                    if size > budget { return Err(AgentError::new("branch_error", "Branch snapshot exceeds budget.", "Reduce source size.")); }
+                    let ctx = SessionContext::new();
+                    let table = datafusion::datasource::MemTable::try_new(snapshot.schema().clone(), vec![snapshot.batches().to_vec()])?;
+                    ctx.register_table(&source, Arc::new(table))?;
+                    let df = Self::plan_in_context(&ctx, &query).await?;
+                    let plan = df.logical_plan().display_indent_schema().to_string();
+                    if explain { return bounded(json!({"ok":true,"plan":plan,"executed":false,"demo":self.demo})); }
+                    let batches = df.collect().await?;
+                    let size = batches.iter().try_fold(0usize, |n, b| n.checked_add(b.get_array_memory_size())).ok_or_else(|| AgentError::new("branch_error", "Branch result exceeds budget.", "Reduce source size."))?;
+                    if size > budget { return Err(AgentError::new("branch_error", "Branch result exceeds budget.", "Reduce source size.")); }
+                    let copy = igloo_branch::TrustedMemorySnapshot::try_new(snapshot.schema().clone(), batches, snapshot.key_column().to_owned())?;
+                    if operation == "create_table" {
+                        manager.create_table_from_snapshot(branch, &target, &copy).await.map_err(|_| AgentError::new("branch_error", "Could not create branch table.", "Check target and quota."))?;
+                    } else {
+                        let (revision, destination) = manager.snapshot_view(branch, &target).await.map_err(|_| AgentError::new("branch_error", "Branch target unavailable.", "Check target."))?;
+                        if destination.schema() != copy.schema() { return Err(AgentError::new("branch_error", "Branch schemas differ.", "Use matching schemas.")); }
+                        let batch = arrow::compute::concat_batches(copy.schema(), copy.batches()).map_err(crate::errors::IglooError::from)?;
+                        manager.insert_batches(branch, &target, revision, batch).await.map_err(|_| AgentError::new("branch_error", "Branch insert failed.", "Check keys and quota."))?;
+                    }
+                    return bounded(json!({"ok":true,"branch":branch,"executed":true,"operation":operation,"table":target}));
+                }
                 if let Some(target) = crate::branch_sql::mutation_target(&request.sql) {
                     let manager = self.branch_manager()?;
                     let tables = manager.branch_tables(branch).await.map_err(|_| AgentError::new("branch_error", "Branch catalog unavailable.", "Check branch name and expiry."))?;
