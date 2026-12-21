@@ -48,6 +48,8 @@ struct Manifest {
     tables: HashMap<String, (String, bool)>,
     #[serde(default)]
     deleting: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_binding: Option<String>,
 }
 
 type LocalTableMap = HashMap<(String, String), (datafusion::arrow::datatypes::SchemaRef, String)>;
@@ -216,6 +218,44 @@ impl BranchManager {
         manifests.insert(name.to_owned(), manifest);
         Ok(())
     }
+    /// Persist an opaque, credential-free source identity for a durable branch.
+    pub async fn bind_source(&self, branch: &str, identity: String) -> Result<()> {
+        if !self.durable
+            || identity.len() != 64
+            || !identity
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
+            return Err(invalid());
+        }
+        let branches = self.branches.lock().await;
+        if !branches.contains_key(branch) {
+            return Err(invalid());
+        }
+        let mut manifests = self.manifests.lock().await;
+        let mut manifest = manifests.get(branch).cloned().ok_or_else(invalid)?;
+        if manifest.source_binding.is_some() {
+            return Err(invalid());
+        }
+        manifest.source_binding = Some(identity);
+        self.save_manifest(&manifest).await?;
+        manifests.insert(branch.to_owned(), manifest);
+        Ok(())
+    }
+    /// Return the recorded identity only for a live durable branch.
+    pub async fn source_binding(&self, branch: &str) -> Result<Option<String>> {
+        let branches = self.branches.lock().await;
+        let meta = branches.get(branch).ok_or_else(invalid)?;
+        if meta.created_at_epoch_s.saturating_add(meta.ttl_seconds) <= now()? {
+            return Err(invalid());
+        }
+        Ok(self
+            .manifests
+            .lock()
+            .await
+            .get(branch)
+            .and_then(|m| m.source_binding.clone()))
+    }
     async fn record_table_intent(
         &self,
         meta: &BranchMeta,
@@ -300,6 +340,7 @@ impl BranchManager {
                 meta: meta.clone(),
                 tables: HashMap::new(),
                 deleting: false,
+                source_binding: None,
             };
             self.save_manifest(&manifest).await?;
             self.manifests

@@ -189,6 +189,27 @@ fn invalid_semantic(message: impl Into<String>) -> AgentError {
     )
 }
 
+fn sqlite_source_binding(path: &std::path::Path, source: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+    let canonical = path.canonicalize().ok()?;
+    if !path.is_absolute() || canonical != path {
+        return None;
+    }
+    let path = canonical.to_str()?.as_bytes();
+    let mut hash = Sha256::new();
+    hash.update(b"igloo-sqlite-source-v1\0");
+    hash.update((path.len() as u64).to_be_bytes());
+    hash.update(path);
+    hash.update((source.len() as u64).to_be_bytes());
+    hash.update(source.as_bytes());
+    let mut encoded = String::with_capacity(64);
+    for byte in hash.finalize() {
+        write!(&mut encoded, "{byte:02x}").ok()?;
+    }
+    Some(encoded)
+}
+
 /// A dedicated agent context. Requests are serialized and bypass the result cache.
 pub struct AgentSession {
     pub engine: DataFusionEngine,
@@ -478,6 +499,20 @@ impl AgentSession {
                 "Try again.",
             ));
         }
+        if self.branch_state_is_durable() {
+            if let (Some(path), Some(source)) = (&self.promotion_sqlite_path, &self.branch_source) {
+                if let Some(identity) = sqlite_source_binding(path, source) {
+                    if manager.bind_source(&name, identity).await.is_err() {
+                        let _ = manager.drop_branch(&name).await;
+                        return Err(AgentError::new(
+                            "branch_error",
+                            "Could not bind branch to source.",
+                            "Check storage quota and retry.",
+                        ));
+                    }
+                }
+            }
+        }
         if let Ok(mut bindings) = self.promotion_bindings.lock() {
             bindings.remove(&name);
             if let Some(path) = self
@@ -539,13 +574,27 @@ impl AgentSession {
                 json!({"available": false, "reason": "No verified SQLite target is configured."}),
             );
         };
-        let binding = self
-            .promotion_bindings
-            .lock()
-            .ok()
-            .and_then(|m| m.get(branch).cloned());
-        let current = path.canonicalize().ok();
-        if binding.is_none() || binding != current {
+        let bound = if self.branch_state_is_durable() {
+            let current = self
+                .branch_source
+                .as_ref()
+                .and_then(|source| sqlite_source_binding(path, source));
+            let recorded = self
+                .branch_manager()?
+                .source_binding(branch)
+                .await
+                .ok()
+                .flatten();
+            current.is_some() && current == recorded
+        } else {
+            let binding = self
+                .promotion_bindings
+                .lock()
+                .ok()
+                .and_then(|m| m.get(branch).cloned());
+            binding.is_some() && binding == path.canonicalize().ok()
+        };
+        if !bound {
             return Ok(
                 json!({"available": false, "reason": "Branch target binding is missing or changed."}),
             );
