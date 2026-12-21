@@ -618,12 +618,14 @@ impl OverlayStore for ObjectStoreOverlayStore {
     }
     async fn drop_branch(&self, branch_id: &str) -> Result<()> {
         let _guard = self.lock.lock().await;
-        let files: Vec<_> = self
+        let mut files: Vec<_> = self
             .store
             .list(Some(&self.branch_path(branch_id)?))
             .try_collect()
             .await
             .map_err(fail)?;
+        // Keep the deletion marker until every other object has been removed.
+        files.sort_by_key(|f| f.location.filename() == Some("metadata.json"));
         for file in files {
             self.store.delete(&file.location).await.map_err(fail)?;
         }

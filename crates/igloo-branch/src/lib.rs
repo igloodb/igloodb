@@ -46,6 +46,8 @@ type TableLockMap = HashMap<(String, String), Arc<Mutex<()>>>;
 struct Manifest {
     meta: BranchMeta,
     tables: HashMap<String, (String, bool)>,
+    #[serde(default)]
+    deleting: bool,
 }
 
 type LocalTableMap = HashMap<(String, String), (datafusion::arrow::datatypes::SchemaRef, String)>;
@@ -102,12 +104,20 @@ impl BranchManager {
             {
                 return Err(invalid());
             }
+            if manifest.deleting {
+                store.drop_branch(&name).await?;
+                continue;
+            }
             if manifest
                 .meta
                 .created_at_epoch_s
                 .saturating_add(manifest.meta.ttl_seconds)
                 <= now()?
             {
+                // Persist intent before GC removes any objects, so a restart can finish it.
+                manifest.deleting = true;
+                let data = serde_json::to_vec(&manifest).map_err(|_| invalid())?;
+                store.save_branch_metadata(&name, data, u64::MAX).await?;
                 store.drop_branch(&name).await?;
                 continue;
             }
@@ -190,6 +200,21 @@ impl BranchManager {
         self.store
             .save_branch_metadata(&manifest.meta.name, data, manifest.meta.max_bytes)
             .await
+    }
+    async fn mark_deleting(&self, name: &str) -> Result<()> {
+        if !self.durable {
+            return Ok(());
+        }
+        let mut manifests = self.manifests.lock().await;
+        let mut manifest = manifests.get(name).cloned().ok_or_else(invalid)?;
+        manifest.deleting = true;
+        // A deletion marker must remain writable even when the branch is full.
+        let bytes = serde_json::to_vec(&manifest).map_err(|_| invalid())?;
+        self.store
+            .save_branch_metadata(name, bytes, u64::MAX)
+            .await?;
+        manifests.insert(name.to_owned(), manifest);
+        Ok(())
     }
     async fn record_table_intent(
         &self,
@@ -274,6 +299,7 @@ impl BranchManager {
             let manifest = Manifest {
                 meta: meta.clone(),
                 tables: HashMap::new(),
+                deleting: false,
             };
             self.save_manifest(&manifest).await?;
             self.manifests
@@ -754,7 +780,7 @@ impl BranchManager {
             .map(|b| b.name.clone())
             .collect();
         for name in expired {
-            self.store.drop_branch(&name).await?;
+            self.mark_deleting(&name).await?;
             branches.remove(&name);
             self.manifests.lock().await.remove(&name);
             self.table_keys
@@ -765,6 +791,7 @@ impl BranchManager {
                 .lock()
                 .await
                 .retain(|(branch, _), _| branch != &name);
+            self.store.drop_branch(&name).await?;
         }
         Ok(())
     }
@@ -788,7 +815,7 @@ impl BranchManager {
         if !branches.contains_key(name) {
             return Err(invalid());
         }
-        self.store.drop_branch(name).await?;
+        self.mark_deleting(name).await?;
         branches.remove(name);
         self.manifests.lock().await.remove(name);
         self.table_keys
@@ -799,6 +826,7 @@ impl BranchManager {
             .lock()
             .await
             .retain(|(branch, _), _| branch != name);
+        self.store.drop_branch(name).await?;
         Ok(())
     }
 }
@@ -1066,6 +1094,58 @@ mod tests {
                 .is_err()
         );
     }
+    #[tokio::test]
+    async fn durable_recovery_completes_interrupted_deletion() {
+        use futures::TryStreamExt;
+        use igloo_storage::overlay::ObjectStoreOverlayStore;
+        use object_store::{memory::InMemory, path::Path, ObjectStore, ObjectStoreExt};
+        let backend = Arc::new(InMemory::new());
+        let store = || {
+            Arc::new(ObjectStoreOverlayStore::new(
+                backend.clone(),
+                Path::from("deletion"),
+            ))
+        };
+        let manager = BranchManager::open_durable(store()).await.unwrap();
+        manager
+            .create(BranchMeta {
+                name: "b".into(),
+                parent: "main".into(),
+                created_at_epoch_s: now().unwrap(),
+                ttl_seconds: 3600,
+                max_bytes: 1_000_000,
+                mode: BranchMode::FederatedOverlay,
+            })
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(StringArray::from(vec!["one"]))],
+        )
+        .unwrap();
+        let snapshot = TrustedMemorySnapshot::try_new(schema, vec![batch], "id".into()).unwrap();
+        manager
+            .commit_first_snapshot("b", "source", &snapshot, &snapshot)
+            .await
+            .unwrap();
+        manager.mark_deleting("b").await.unwrap();
+        let files: Vec<_> = backend
+            .list(Some(&Path::from("deletion/branches/b")))
+            .try_collect()
+            .await
+            .unwrap();
+        let data = files
+            .into_iter()
+            .find(|f| f.location.filename() != Some("metadata.json"))
+            .unwrap();
+        backend.delete(&data.location).await.unwrap();
+        drop(manager);
+        let recovered = BranchManager::open_durable(store()).await.unwrap();
+        assert!(recovered.list().await.unwrap().is_empty());
+        assert_eq!(recovered.store.branch_bytes("b").await.unwrap(), 0);
+    }
+
     #[tokio::test]
     async fn durable_failed_snapshot_quota_rolls_back_intent() {
         use igloo_storage::overlay::ObjectStoreOverlayStore;
