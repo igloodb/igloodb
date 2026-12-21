@@ -45,7 +45,7 @@ fn rows_sql(table: &str, rows: &Value) -> Result<String> {
 }
 /// Return a transaction to run in a fresh SQLite connection, bound to the canonical
 /// database path. The caller MUST stop on the first error and roll back the transaction.
-/// Only a database containing the single ordinary sample_events table is supported.
+/// Other tables are permitted only when none references sample_events with a foreign key.
 pub fn checked_script(path: &Path, before: &Value, after: &Value) -> Result<String> {
     let canonical = path.canonicalize().map_err(|_| invalid())?;
     let db = literal(canonical.to_str().ok_or_else(invalid)?)?;
@@ -59,7 +59,7 @@ pub fn checked_script(path: &Path, before: &Value, after: &Value) -> Result<Stri
     };
     let b = equal("igloo_before");
     let a = equal("igloo_after");
-    Ok(format!("BEGIN IMMEDIATE;\nCREATE TEMP TABLE igloo_before(id INTEGER PRIMARY KEY,event TEXT,account_id INTEGER NOT NULL);\nCREATE TEMP TABLE igloo_after(id INTEGER PRIMARY KEY,event TEXT,account_id INTEGER NOT NULL);\n{before_sql}{after_sql}CREATE TEMP TABLE igloo_guard(ok INTEGER NOT NULL CHECK(ok=1));\nINSERT OR ROLLBACK INTO temp.igloo_guard SELECT CASE WHEN (SELECT file FROM pragma_database_list WHERE name='main')={db} AND (SELECT count(*) FROM main.sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%')=1 AND NOT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type IN ('trigger','view')) AND NOT EXISTS(SELECT 1 FROM pragma_foreign_key_list('sample_events')) AND NOT EXISTS(SELECT 1 FROM main.sample_events WHERE typeof(id)!='integer' OR typeof(account_id)!='integer' OR (event IS NOT NULL AND typeof(event)!='text')) AND (SELECT count(*) FROM pragma_table_info('sample_events'))=3 AND (SELECT count(*) FROM pragma_table_info('sample_events') WHERE (cid=0 AND name='id' AND upper(type)='INTEGER' AND pk=1) OR (cid=1 AND name='event' AND upper(type)='TEXT') OR (cid=2 AND name='account_id' AND upper(type)='INTEGER'))=3 AND (({b}) OR ({a})) THEN 1 ELSE 0 END;\nCREATE TEMP TABLE igloo_apply(flag INTEGER);\nINSERT INTO temp.igloo_apply SELECT CASE WHEN EXISTS(SELECT 1 FROM temp.igloo_guard WHERE ok=1) AND ({b}) AND NOT ({a}) THEN 1 ELSE 0 END;\nDELETE FROM main.sample_events WHERE (SELECT flag FROM temp.igloo_apply)=1;\nINSERT INTO main.sample_events SELECT * FROM temp.igloo_after WHERE (SELECT flag FROM temp.igloo_apply)=1;\nDROP TABLE temp.igloo_before; DROP TABLE temp.igloo_after; DROP TABLE temp.igloo_apply; DROP TABLE temp.igloo_guard;\nCOMMIT;\n"))
+    Ok(format!("BEGIN IMMEDIATE;\nCREATE TEMP TABLE igloo_before(id INTEGER PRIMARY KEY,event TEXT,account_id INTEGER NOT NULL);\nCREATE TEMP TABLE igloo_after(id INTEGER PRIMARY KEY,event TEXT,account_id INTEGER NOT NULL);\n{before_sql}{after_sql}CREATE TEMP TABLE igloo_guard(ok INTEGER NOT NULL CHECK(ok=1));\nINSERT OR ROLLBACK INTO temp.igloo_guard SELECT CASE WHEN (SELECT file FROM pragma_database_list WHERE name='main')={db} AND EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='sample_events') AND NOT EXISTS(SELECT 1 FROM main.sqlite_schema AS t, pragma_foreign_key_list(t.name) AS f WHERE t.type='table' AND f.\"table\" COLLATE NOCASE='sample_events') AND NOT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type IN ('trigger','view')) AND NOT EXISTS(SELECT 1 FROM pragma_foreign_key_list('sample_events')) AND NOT EXISTS(SELECT 1 FROM main.sample_events WHERE typeof(id)!='integer' OR typeof(account_id)!='integer' OR (event IS NOT NULL AND typeof(event)!='text')) AND (SELECT count(*) FROM pragma_table_info('sample_events'))=3 AND (SELECT count(*) FROM pragma_table_info('sample_events') WHERE (cid=0 AND name='id' AND upper(type)='INTEGER' AND pk=1) OR (cid=1 AND name='event' AND upper(type)='TEXT') OR (cid=2 AND name='account_id' AND upper(type)='INTEGER'))=3 AND (({b}) OR ({a})) THEN 1 ELSE 0 END;\nCREATE TEMP TABLE igloo_apply(flag INTEGER);\nINSERT INTO temp.igloo_apply SELECT CASE WHEN EXISTS(SELECT 1 FROM temp.igloo_guard WHERE ok=1) AND ({b}) AND NOT ({a}) THEN 1 ELSE 0 END;\nDELETE FROM main.sample_events WHERE (SELECT flag FROM temp.igloo_apply)=1;\nINSERT INTO main.sample_events SELECT * FROM temp.igloo_after WHERE (SELECT flag FROM temp.igloo_apply)=1;\nDROP TABLE temp.igloo_before; DROP TABLE temp.igloo_after; DROP TABLE temp.igloo_apply; DROP TABLE temp.igloo_guard;\nCOMMIT;\n"))
 }
 
 #[cfg(test)]
@@ -114,7 +114,7 @@ sys.exit(1 if failed else 0)
                 .unwrap()
                 .as_nanos()
         ));
-        assert!(run(&path, "CREATE TABLE sample_events(id INTEGER PRIMARY KEY,event TEXT,account_id INTEGER NOT NULL); INSERT INTO sample_events VALUES (1,'old',9);"));
+        assert!(run(&path, "CREATE TABLE sample_events(id INTEGER PRIMARY KEY,event TEXT,account_id INTEGER NOT NULL); CREATE TABLE unrelated(note TEXT); INSERT INTO unrelated VALUES ('untouched'); INSERT INTO sample_events VALUES (1,'old',9);"));
         let path = path.canonicalize().unwrap();
         let before = serde_json::json!([{"id":"1","event":"old","account_id":"9"}]);
         let after = serde_json::json!([{"id":"1","event":"O'Reilly","account_id":"9"}]);
@@ -129,6 +129,15 @@ sys.exit(1 if failed else 0)
             .arg("import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute('SELECT event FROM sample_events').fetchone()[0])")
             .arg(&path).output().unwrap();
         assert_eq!(String::from_utf8(check.stdout).unwrap().trim(), "external");
+        assert!(run(&path, "UPDATE sample_events SET event='old'; CREATE TABLE child(ref INTEGER REFERENCES SAMPLE_EVENTS(id));"));
+        assert!(!run(&path, &script));
+        let check = Command::new("python3").arg("-c")
+            .arg("import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); print(c.execute('SELECT event FROM sample_events').fetchone()[0]); print(c.execute('SELECT note FROM unrelated').fetchone()[0])")
+            .arg(&path).output().unwrap();
+        assert_eq!(
+            String::from_utf8(check.stdout).unwrap().trim(),
+            "old\nuntouched"
+        );
         std::fs::remove_file(path).unwrap();
     }
 }
