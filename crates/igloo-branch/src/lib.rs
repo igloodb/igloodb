@@ -1,5 +1,7 @@
 //! Branch metadata contracts.
 
+pub mod postgres_promotion;
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct BranchMeta {
     pub name: String,
