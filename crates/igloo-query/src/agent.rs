@@ -481,7 +481,7 @@ impl AgentSession {
             }
         }
         Ok(
-            json!({"ok":true,"name":name,"scope":"single source snapshot; restricted CTAS and literal INSERT, UPDATE and DELETE by key", "durable":self.branch_state_is_durable()}),
+            json!({"ok":true,"name":name,"scope":"configured source snapshots; restricted CTAS and literal INSERT, UPDATE and DELETE by key", "durable":self.branch_state_is_durable()}),
         )
     }
 
@@ -643,7 +643,7 @@ impl AgentSession {
     pub fn capabilities(&self) -> Value {
         json!({"ok": true, "contract_version": "1", "engine": "igloo", "version": env!("CARGO_PKG_VERSION"),
             "demo": self.demo, "ontology_loaded": self.engine.ontology().is_some(), "semantic_tools": ["igloo_ontology_graph", "igloo_query_entity", "igloo_traverse"], "read_only": true, "read_only_scope": "main and configured sources", "sql_dialect": "DataFusion 54",
-            "branching": {"available": self.branches.is_some(), "scope": "one source snapshot, exposed as sample_events; unique Int64 or Utf8 key", "durable": self.branch_state_is_durable(), "durability_scope": "local file store with exclusive process lock; no verified power-loss durability", "supported_writes": ["CTAS copy of sample_events", "literal INSERT", "single literal UPDATE by key", "DELETE by key"], "configured_sources": self.branch_source.is_some()},
+            "branching": {"available": self.branches.is_some(), "scope": "primary snapshot as sample_events and optional additional table aliases; unique Int64 or Utf8 keys", "durable": self.branch_state_is_durable(), "durability_scope": "local file store with exclusive process lock; no verified power-loss durability", "supported_writes": ["CTAS copy of sample_events", "literal INSERT", "single literal UPDATE by key", "DELETE by key"], "configured_sources": self.branch_source.is_some()},
             "max_rows": MAX_ROWS, "default_max_rows": 100, "max_timeout_ms": MAX_TIMEOUT_MS,
             "default_timeout_ms": DEFAULT_TIMEOUT_MS, "max_response_bytes": MAX_RESPONSE_BYTES,
             "max_sql_bytes": MAX_SQL_BYTES, "cache": "bypass", "int64_encoding": "decimal_string",
