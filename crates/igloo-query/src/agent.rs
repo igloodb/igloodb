@@ -1,4 +1,4 @@
-//! Shared, read-only contract for the JSON CLI and MCP tools.
+//! Shared agent contract for read-only main access and isolated branch operations.
 use std::collections::HashSet;
 use std::io::Write;
 use std::sync::Arc;
@@ -117,9 +117,9 @@ impl From<datafusion::error::DataFusionError> for AgentError {
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct QueryRequest {
-    /// One SELECT, WITH ... SELECT, or VALUES statement. No writes or file exports.
+    /// A single read-only query on main, or a supported isolated branch operation. File exports are blocked.
     pub sql: String,
-    /// Access a demo branch; only restricted CTAS, literal INSERT and primary-key UPDATE/DELETE are supported.
+    /// Access an isolated branch; supported mutations are described by igloo_capabilities.
     pub branch: Option<String>,
     /// Maximum returned rows, from 1 to 1000. Defaults to 100.
     pub max_rows: Option<usize>,
@@ -604,7 +604,7 @@ impl AgentSession {
             }
         }
         Ok(
-            json!({"ok":true,"name":name,"scope":"configured source snapshots; restricted CTAS and literal INSERT, UPDATE and DELETE by key", "durable":self.branch_state_is_durable()}),
+            json!({"ok":true,"name":name,"scope":"configured source snapshots; restricted INSERT, CTAS, UPDATE and DELETE", "durable":self.branch_state_is_durable()}),
         )
     }
 
@@ -865,7 +865,7 @@ impl AgentSession {
     pub fn capabilities(&self) -> Value {
         json!({"ok": true, "contract_version": "1", "engine": "igloo", "version": env!("CARGO_PKG_VERSION"),
             "demo": self.demo, "ontology_loaded": self.engine.ontology().is_some(), "semantic_tools": ["igloo_ontology_graph", "igloo_query_entity", "igloo_traverse"], "read_only": true, "read_only_scope": "main and configured sources", "sql_dialect": "DataFusion 54",
-            "branching": {"available": self.branches.is_some(), "scope": "primary snapshot as sample_events and optional additional table aliases; unique Int64 or Utf8 keys", "durable": self.branch_state_is_durable(), "durability_scope": "local file store with exclusive process lock; no verified power-loss durability", "supported_writes": ["CTAS copy of sample_events", "literal INSERT on captured aliases", "restricted expression UPDATE and DELETE on captured aliases"], "configured_sources": self.branch_source.is_some()},
+            "branching": {"available": self.branches.is_some(), "scope": "primary snapshot as sample_events and optional additional table aliases; unique Int64 or Utf8 keys", "durable": self.branch_state_is_durable(), "durability_scope": "local file store with exclusive process lock; no verified power-loss durability", "supported_writes": ["CTAS and INSERT SELECT * copies between branch tables", "literal INSERT on captured aliases", "restricted expression UPDATE and DELETE on captured aliases"], "configured_sources": self.branch_source.is_some()},
             "max_rows": MAX_ROWS, "default_max_rows": 100, "max_timeout_ms": MAX_TIMEOUT_MS,
             "default_timeout_ms": DEFAULT_TIMEOUT_MS, "max_response_bytes": MAX_RESPONSE_BYTES,
             "max_sql_bytes": MAX_SQL_BYTES, "cache": "bypass", "int64_encoding": "decimal_string",
@@ -1981,7 +1981,7 @@ mod tests {
         assert!(created["scope"]
             .as_str()
             .unwrap()
-            .contains("UPDATE and DELETE by key"));
+            .contains("configured source snapshots"));
         assert_eq!(created["durable"], false);
         assert_eq!(
             session.branch_list().await.unwrap()["branches"][0]["name"],

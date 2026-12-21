@@ -1292,7 +1292,10 @@ mod tests {
         recovered.save_manifest(&interrupted).await.unwrap();
         drop(recovered);
         let recovered = BranchManager::open_durable(store()).await.unwrap();
-        assert_eq!(recovered.branch_tables("b").await.unwrap(), vec!["copy"]);
+        assert_eq!(
+            recovered.branch_tables("b").await.unwrap(),
+            vec!["copy", "source"]
+        );
         let mut broken = recovered.manifests.lock().await.get("b").unwrap().clone();
         broken
             .tables

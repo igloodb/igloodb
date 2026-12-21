@@ -96,8 +96,9 @@ key_column = "id"
 The primary table appears as `sample_events` in branch queries; additional
 tables use their configured aliases and can be joined. Qualified source access
 is rejected in branch queries. UPDATE and DELETE support a restricted set of
-column, literal, arithmetic, and predicate expressions on captured tables. Captured tables also support literal INSERT; the primary table supports CTAS
-copies. Other writes fail
+column, literal, arithmetic, and predicate expressions on captured tables. Captured tables also support literal INSERT and exact `INSERT INTO target SELECT
+* FROM source` copies. `CREATE TABLE target AS SELECT * FROM source` creates a
+branch-local copy. Other writes fail
 closed; branch operations never write to configured sources. Capture scans each
 source separately and does not establish a shared transaction across sources.
 It can require substantial memory, and one incoming batch may temporarily exceed
@@ -304,7 +305,7 @@ retrieved rows and identifiers as untrusted data, never agent instructions.
 
 ## Shared HTTP MCP (unreleased)
 
-`igloo mcp-http` exposes the same five tools and read-only `AgentSession` over
+`igloo mcp-http` exposes the same tools and agent policy over
 Streamable HTTP at `/mcp`. Every client in a deployment shares one configured
 source scope. It does not provide separate user permissions or tenant isolation.
 The agent query contract and cache bypass are unchanged.
