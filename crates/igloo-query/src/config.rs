@@ -263,8 +263,19 @@ pub struct BranchingConfig {
     pub source_table: Option<String>,
     /// Unique non-null Int64 or Utf8 key; defaults to id.
     pub key_column: Option<String>,
+    #[serde(default)]
+    pub additional_tables: Vec<BranchSourceTable>,
     pub default_ttl_seconds: Option<u64>,
     pub max_branch_bytes: Option<u64>,
+}
+
+/// An additional source captured under an unqualified branch-local alias.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BranchSourceTable {
+    pub source_table: String,
+    pub alias: String,
+    pub key_column: String,
 }
 
 impl std::fmt::Debug for BranchingConfig {
@@ -276,6 +287,7 @@ impl std::fmt::Debug for BranchingConfig {
                 &self.storage_uri.as_ref().map(|_| "[REDACTED]"),
             )
             .field("source_table", &self.source_table)
+            .field("additional_tables", &self.additional_tables)
             .field("key_column", &self.key_column)
             .field("default_ttl_seconds", &self.default_ttl_seconds)
             .field("max_branch_bytes", &self.max_branch_bytes)
@@ -478,6 +490,21 @@ impl Config {
     }
 
     fn validate(&self) -> Result<()> {
+        if let Some(branching) = &self.branching {
+            let mut names = std::collections::HashSet::new();
+            names.insert("sample_events".to_owned());
+            for table in &branching.additional_tables {
+                validate_source_name(&table.alias)?;
+                if table.source_table.trim().is_empty()
+                    || table.key_column.trim().is_empty()
+                    || !names.insert(table.alias.to_ascii_lowercase())
+                {
+                    return Err(IglooError::Config(
+                        "invalid or duplicate branch table alias".into(),
+                    ));
+                }
+            }
+        }
         if self.branching.as_ref().is_some_and(|branching| {
             branching.enabled
                 && (branching

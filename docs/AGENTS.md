@@ -77,7 +77,7 @@ registered tables, not every database object or relationship.
 
 ### Experimental branch snapshots
 
-An opt-in branch captures one configured source table. It requires a unique,
+An opt-in branch captures a configured primary source table and optional additional tables. It requires a unique,
 non-null Int64 or Utf8 key. The default key is `id`; use `key_column` to
 select another. For example:
 
@@ -87,11 +87,15 @@ enabled = true
 source_table = "local_db.public.sample_events"
 key_column = "id"
 storage_uri = "file:///absolute/path/to/branch-store"
+
+[[branching.additional_tables]]
+source_table = "local_db.public.products"
+alias = "products"
+key_column = "id"
 ```
 
 Create a branch with `igloo_branch_create`, then pass its name as `branch` to
-`igloo_query` or `igloo_explain`. The captured table is named `sample_events`
-within the branch. Qualified access to the source is rejected in branch queries.
+`igloo_query` or `igloo_explain`. The primary captured table is named `sample_events` within the branch; additional tables use their configured aliases and can be joined in branch reads. Qualified access to the source is rejected in branch queries.
 Supported writes are literal INSERT, a single literal UPDATE by exact key,
 DELETE by exact key, and a CTAS copy of `sample_events`. Other writes fail
 closed. Branches never write to a configured source. Capture reads the source

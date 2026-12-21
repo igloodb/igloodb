@@ -423,15 +423,15 @@ impl BranchManager {
             .ok_or_else(invalid)
     }
 
-    /// Lists branch-local table names without exposing other branches.
+    /// Lists captured and branch-local table names without exposing other branches.
     pub async fn branch_tables(&self, branch: &str) -> Result<Vec<String>> {
         let branches = self.branches.lock().await;
         let meta = branches.get(branch).ok_or_else(invalid)?;
         if meta.created_at_epoch_s.saturating_add(meta.ttl_seconds) <= now()? {
             return Err(invalid());
         }
-        let local = self.local_tables.lock().await;
-        let mut tables: Vec<_> = local
+        let keys = self.table_keys.lock().await;
+        let mut tables: Vec<_> = keys
             .keys()
             .filter(|(name, _)| name == branch)
             .map(|(_, table)| table.clone())
@@ -1134,7 +1134,10 @@ mod tests {
                 .num_rows(),
             1
         );
-        assert_eq!(recovered.branch_tables("b").await.unwrap(), vec!["copy"]);
+        assert_eq!(
+            recovered.branch_tables("b").await.unwrap(),
+            vec!["copy", "source"]
+        );
         let manifest = recovered.manifests.lock().await.get("b").unwrap().clone();
         let mut broken = manifest;
         broken

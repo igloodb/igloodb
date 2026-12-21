@@ -198,6 +198,7 @@ pub struct AgentSession {
     demo_snapshot: Option<RecordBatch>,
     branch_source: Option<String>,
     branch_key_column: String,
+    branch_additional_tables: Vec<crate::config::BranchSourceTable>,
     promotion_sqlite_path: Option<std::path::PathBuf>,
     promotion_bindings: std::sync::Mutex<std::collections::HashMap<String, std::path::PathBuf>>,
     branch_default_ttl: u64,
@@ -304,6 +305,11 @@ impl AgentSession {
                 })
                 .and_then(|s| s.uri.as_ref())
                 .map(|uri| std::path::PathBuf::from(uri.expose()));
+            session.branch_additional_tables = config
+                .branching
+                .as_ref()
+                .map(|b| b.additional_tables.clone())
+                .unwrap_or_default();
             session.branch_source = Some(source);
             session.branch_key_column = config
                 .branching
@@ -327,6 +333,7 @@ impl AgentSession {
             demo_snapshot: None,
             branch_source: None,
             branch_key_column: "id".into(),
+            branch_additional_tables: Vec::new(),
             promotion_sqlite_path: None,
             promotion_bindings: std::sync::Mutex::new(std::collections::HashMap::new()),
             branch_default_ttl: 86400,
@@ -433,7 +440,25 @@ impl AgentSession {
             };
             manager
                 .commit_first_snapshot(&name, "sample_events", &snapshot, &snapshot)
-                .await
+                .await?;
+            for table in &self.branch_additional_tables {
+                let provider = self
+                    .engine
+                    .ctx
+                    .table_provider(table.source_table.as_str())
+                    .await?;
+                let snapshot = igloo_branch::TrustedMemorySnapshot::capture(
+                    provider,
+                    &self.engine.ctx.state(),
+                    table.key_column.clone(),
+                    usize::try_from(capture_budget).unwrap_or(usize::MAX),
+                )
+                .await?;
+                manager
+                    .commit_first_snapshot(&name, &table.alias, &snapshot, &snapshot)
+                    .await?;
+            }
+            Ok::<(), datafusion::error::DataFusionError>(())
         }
         .await;
         if initialize.is_err() {

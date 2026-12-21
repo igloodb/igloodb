@@ -44,7 +44,7 @@ async fn sqlite_branch_mutations_are_isolated_from_main_and_source() {
     let storage_uri = format!("file://{}", dir.path().join("branch-store").display());
     let config = Config::from_toml(
         &format!(
-        "[[adbc_sources]]\nname = 'local_db'\ndriver = {}\nuri = {}\ntables = ['sample_events', 'products']\n[branching]\nenabled = true\nsource_table = 'local_db.public.sample_events'\nstorage_uri = {}\n",
+        "[[adbc_sources]]\nname = 'local_db'\ndriver = {}\nuri = {}\ntables = ['sample_events', 'products']\n[branching]\nenabled = true\nsource_table = 'local_db.public.sample_events'\nstorage_uri = {}\n[[branching.additional_tables]]\nsource_table = 'local_db.public.products'\nalias = 'products'\nkey_column = 'id'\n",
         json!(driver_name), json!(path.to_str().unwrap()), json!(storage_uri)
     ),
         |_| None,
@@ -93,6 +93,11 @@ async fn sqlite_branch_mutations_are_isolated_from_main_and_source() {
     assert_eq!(empty["branches"], json!([]));
     call!("igloo_branch_create", json!({"name":"trial"}));
     call!("igloo_branch_create", json!({"name":"other"}));
+    let joined = call!(
+        "igloo_query",
+        json!({"branch":"trial", "sql":"SELECT p.name FROM products p JOIN sample_events e ON p.id = e.id"})
+    );
+    assert_eq!(joined["rows"], json!([{"name":"chair"}]));
     call!(
         "igloo_query",
         json!({"branch":"trial", "sql":"INSERT INTO sample_events VALUES (3, 'three', 30)"})
@@ -134,15 +139,18 @@ async fn sqlite_branch_mutations_are_isolated_from_main_and_source() {
         json!([{"id":"1","event":"one","account_id":"10"},{"id":"2","event":"two","account_id":"20"}])
     );
     let diff = call!("igloo_branch_diff", json!({"branch":"trial"}));
-    assert_eq!(diff["tables"][0]["inserted_rows"], 1);
-    assert_eq!(diff["tables"][0]["deleted_rows"], 1);
+    let changes = diff["tables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["table"] == "sample_events")
+        .unwrap();
+    assert_eq!(changes["inserted_rows"], 1);
+    assert_eq!(changes["deleted_rows"], 1);
     let proposal = call!("igloo_branch_propose_merge", json!({"branch":"trial"}));
     assert_eq!(proposal["main_mutated"], false);
-    assert_eq!(proposal["promotion"]["available"], true);
-    assert!(proposal["promotion"]["script"]
-        .as_str()
-        .unwrap()
-        .contains("BEGIN IMMEDIATE"));
+    // Multi-table promotion is not yet supported and must fail closed.
+    assert_eq!(proposal["promotion"]["available"], false);
     client.cancel().await.unwrap();
     server.await.unwrap();
     // A fresh source connection verifies that no write reached the SQLite file.
