@@ -2,6 +2,7 @@ pub mod adbc_postgres;
 pub mod adbc_secrets;
 pub mod adbc_source;
 pub mod agent;
+mod branch_sql;
 pub mod cache_layer;
 pub mod catalog;
 pub mod cdc_sync;

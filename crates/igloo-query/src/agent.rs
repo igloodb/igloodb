@@ -681,8 +681,17 @@ impl AgentSession {
         tokio::time::timeout(Duration::from_millis(timeout_ms), async {
             let _permit = self.gate.acquire().await.map_err(|_| AgentError::new("unavailable", "Query service is unavailable.", "Try again later."))?;
             if let Some(branch) = &request.branch {
-                let (_, source_snapshot) = self.branch_manager()?.snapshot_view(branch, "sample_events").await.map_err(|_| AgentError::new("branch_error", "Branch snapshot unavailable.", "Check branch name and expiry."))?;
+                let (revision, source_snapshot) = self.branch_manager()?.snapshot_view(branch, "sample_events").await.map_err(|_| AgentError::new("branch_error", "Branch snapshot unavailable.", "Check branch name and expiry."))?;
                 let schema = source_snapshot.schema();
+                let manager = self.branch_manager()?;
+                let meta = manager.get(branch).await.map_err(|_| AgentError::new("branch_error", "Branch unavailable.", "Check branch name and expiry."))?;
+                if let Some(mutation) = crate::branch_sql::execute_snapshot_mutation(&request.sql, "sample_events", &source_snapshot, explain, usize::try_from(meta.max_bytes).unwrap_or(usize::MAX)).await? {
+                    if let Some(snapshot) = mutation.snapshot {
+                        manager.commit_snapshot(branch, "sample_events", revision, &snapshot).await.map_err(|_| AgentError::new("branch_error", "Branch mutation failed.", "Check quota and retry after conflicts."))?;
+                        return bounded(json!({"ok":true,"branch":branch,"executed":true,"operation":mutation.operation}));
+                    }
+                    return bounded(json!({"ok":true,"plan":mutation.plan,"executed":false,"demo":self.demo}));
+                }
                 let fields = schema.fields();
                 let demo_shape = source_snapshot.key_column() == "id" && fields.len() == 3 && fields[0].name() == "id" && fields[0].data_type() == &DataType::Int64
                     && fields[1].name() == "event" && fields[1].data_type() == &DataType::Utf8
