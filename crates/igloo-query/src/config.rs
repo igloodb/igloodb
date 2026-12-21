@@ -1156,6 +1156,15 @@ mod tests {
         assert!(error.contains("requires source_table"), "{error}");
     }
 
+    #[test]
+    fn branch_table_aliases_reject_collisions() {
+        let base = "postgres_uri = 'postgres://localhost/test'\n[branching]\nenabled = true\nsource_table = 'postgres.public.events'\n";
+        for alias in ["sample_events", "bad.name"] {
+            let text = format!("{base}[[branching.additional_tables]]\nsource_table = 'postgres.public.items'\nalias = '{alias}'\nkey_column = 'id'\n");
+            assert!(Config::from_toml(&text, no_env).is_err());
+        }
+    }
+
     // --- single-source (flat) form ------------------------------------------
 
     #[test]
