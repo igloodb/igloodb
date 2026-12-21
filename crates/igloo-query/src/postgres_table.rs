@@ -215,6 +215,38 @@ impl PostgresTable {
         self
     }
 
+    /// Identify the live server through the same client that supplies table scans.
+    /// For capture consistency, callers must bind this provider to a dedicated
+    /// `PostgresQuerySnapshot` and retain that snapshot through capture.
+    pub(crate) async fn promotion_identity(
+        &self,
+    ) -> IglooResult<igloo_branch::postgres_promotion::PostgresTarget> {
+        let unavailable =
+            || IglooError::Config("PostgreSQL promotion endpoint identity unavailable".into());
+        let row = self.client.query_one(
+            "SELECT current_database()::text, host(inet_server_addr())::text, inet_server_port()::int4",
+            &[],
+        ).await.map_err(|_| unavailable())?;
+        let database: String = row.try_get(0).map_err(|_| unavailable())?;
+        let address: Option<String> = row.try_get(1).map_err(|_| unavailable())?;
+        let port: Option<i32> = row.try_get(2).map_err(|_| unavailable())?;
+        let server = address
+            .ok_or_else(unavailable)?
+            .parse()
+            .map_err(|_| unavailable())?;
+        let port = u16::try_from(port.ok_or_else(unavailable)?).map_err(|_| unavailable())?;
+        if port == 0 {
+            return Err(unavailable());
+        }
+        Ok(igloo_branch::postgres_promotion::PostgresTarget {
+            database,
+            server,
+            port,
+            namespace: self.schema_name.clone(),
+            table: self.table_name.clone(),
+        })
+    }
+
     pub(crate) fn snapshot_source(&self) -> Option<&Arc<PostgresSnapshotSource>> {
         self.snapshot_source.as_ref()
     }

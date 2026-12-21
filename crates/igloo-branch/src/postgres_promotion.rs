@@ -25,20 +25,32 @@ fn identifier(s: &str) -> Result<String> {
 /// schema-qualified table. Execution is a separate, explicit user action.
 /// Only a single ordinary table with an Int64 or Utf8 primary key and Int64 /
 /// Utf8 columns is supported. Source writes fail closed on drift or unsafe DDL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostgresTarget {
+    pub database: String,
+    pub server: IpAddr,
+    pub port: u16,
+    pub namespace: String,
+    pub table: String,
+}
+
 pub fn checked_script(
-    database: &str,
-    server: IpAddr,
-    port: u16,
-    namespace: &str,
-    table: &str,
+    target: &PostgresTarget,
     key: &str,
     schema: &Schema,
     before: &Value,
     after: &Value,
 ) -> Result<String> {
+    let PostgresTarget {
+        database,
+        server,
+        port,
+        namespace,
+        table,
+    } = target;
     if database.is_empty()
         || database.contains(['\0', '$'])
-        || port == 0
+        || *port == 0
         || schema.fields().is_empty()
         || schema.fields().len() > 64
     {
@@ -173,34 +185,23 @@ mod tests {
         ]);
         let before = serde_json::json!([{"sku":"a", "some name":"old", "n":"1"}]);
         let after = serde_json::json!([{"sku":"a", "some name":"O'Reilly", "n":"2"}]);
-        let script = checked_script(
-            parts[0],
+        let target = PostgresTarget {
+            database: parts[0].into(),
             server,
             port,
-            &ns,
-            "odd\"table",
-            "sku",
-            &schema,
-            &before,
-            &after,
-        )
-        .unwrap();
+            namespace: ns.clone(),
+            table: "odd\"table".into(),
+        };
+        let script = checked_script(&target, "sku", &schema, &before, &after).unwrap();
         assert!(run(&uri, &script).0);
         assert!(run(&uri, &script).0);
         assert!(run(&uri, &format!("UPDATE \"{ns}\".\"odd\"\"table\" SET n=3;")).0);
         assert!(!run(&uri, &script).0);
-        let wrong = checked_script(
-            "wrong_database",
-            server,
-            port,
-            &ns,
-            "odd\"table",
-            "sku",
-            &schema,
-            &before,
-            &after,
-        )
-        .unwrap();
+        let wrong_target = PostgresTarget {
+            database: "wrong_database".into(),
+            ..target
+        };
+        let wrong = checked_script(&wrong_target, "sku", &schema, &before, &after).unwrap();
         assert!(!run(&uri, &wrong).0);
         let (ok, result) = run(&uri, &format!("SELECT n FROM \"{ns}\".\"odd\"\"table\";"));
         assert!(ok);
