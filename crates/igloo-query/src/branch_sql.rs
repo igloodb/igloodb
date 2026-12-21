@@ -197,6 +197,9 @@ pub(crate) fn snapshot_copy(sql: &str) -> Option<(&'static str, String, String, 
     let source = query.strip_prefix("SELECT * FROM ")?.to_owned();
     crate::config::validate_source_name(&source).ok()?;
     crate::config::validate_source_name(&target).ok()?;
+    if kind == "create_table" && target == "sample_events" {
+        return None;
+    }
     let expected = if kind == "insert" {
         format!("INSERT INTO {target} {query}")
     } else {

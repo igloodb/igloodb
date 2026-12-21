@@ -106,9 +106,9 @@ the configured snapshot budget.
 
 Without `storage_uri`, branches are process-local. A local `file://` store
 recovers snapshots after restart and takes an exclusive process lock. Recovery
-completes interrupted marked deletions and removes incomplete branch-local table
-intents when no data was written; ambiguous source initialization still fails
-closed. Power-loss durability has not been verified. With a local store,
+completes interrupted marked deletions and reclaims abandoned marked initializations.
+Ambiguous legacy or corrupted state fails closed. Power-loss durability has not
+been verified. With a local store,
 `igloo branch create|list|diff|drop --json` works across separate CLI processes;
 the server must release its lock first.
 
