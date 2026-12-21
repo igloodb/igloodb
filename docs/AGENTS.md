@@ -77,9 +77,8 @@ registered tables, not every database object or relationship.
 
 ### Experimental branch snapshots
 
-An opt-in branch captures a configured primary source table and optional additional tables. It requires a unique,
-non-null Int64 or Utf8 key. The default key is `id`; use `key_column` to
-select another. For example:
+An opt-in branch captures a primary source table and optional additional tables.
+Each table needs a unique, non-null Int64 or Utf8 key. For example:
 
 ```toml
 [branching]
@@ -94,29 +93,32 @@ alias = "products"
 key_column = "id"
 ```
 
-Create a branch with `igloo_branch_create`, then pass its name as `branch` to
-`igloo_query` or `igloo_explain`. The primary captured table is named `sample_events` within the branch; additional tables use their configured aliases and can be joined in branch reads. Qualified access to the source is rejected in branch queries.
-Supported writes are literal INSERT, a single literal UPDATE by exact key,
-DELETE by exact key, and a CTAS copy of `sample_events`. Other writes fail
-closed. Branches never write to a configured source. Capture reads the source
-once without a shared transaction across sources; it can require substantial
-memory and rejects snapshots exceeding its configured budget.
+The primary table appears as `sample_events` in branch queries; additional
+tables use their configured aliases and can be joined. Qualified source access
+is rejected in branch queries. UPDATE and DELETE support a restricted set of
+column, literal, arithmetic, and predicate expressions on captured tables. Captured tables also support literal INSERT; the primary table supports CTAS
+copies. Other writes fail
+closed; branch operations never write to configured sources. Capture scans each
+source separately and does not establish a shared transaction across sources.
+It can require substantial memory, and one incoming batch may temporarily exceed
+the configured snapshot budget.
 
 Without `storage_uri`, branches are process-local. A local `file://` store
-recovers branch snapshots after process restart and uses an exclusive lock: only
-one Igloo process may own that store at a time. Incomplete on-disk state causes
-recovery to fail closed, and power-loss durability has not been verified. With
-a local store, `igloo branch create|list|diff|drop --json` works across separate
-CLI invocations; the server must release its lock first.
+recovers snapshots after restart and takes an exclusive process lock. Recovery
+completes interrupted marked deletions and removes incomplete branch-local table
+intents when no data was written; ambiguous source initialization still fails
+closed. Power-loss durability has not been verified. With a local store,
+`igloo branch create|list|diff|drop --json` works across separate CLI processes;
+the server must release its lock first.
 
-For a configured local SQLite `sample_events(id INTEGER PRIMARY KEY, event
-TEXT, account_id INTEGER)` source, a merge proposal may include a SQLite shell
-script. It requires the exact target file and a compatible single-table schema,
-checks the complete original or already-applied snapshot inside a transaction,
-and aborts if the source has changed. Review and apply it separately; generating
-it does not modify main. Promotion is unavailable for other targets and for
-branches recovered after restart. These constraints do not constitute general
-writable federation or tenant isolation.
+For a single captured local SQLite table with supported Int64 and Utf8 columns
+and a primary key, a merge proposal may contain a checked SQLite shell script.
+It checks the exact target file, schema, foreign-key and trigger constraints, and
+the complete original or already-applied snapshot inside a transaction; it aborts
+on source drift. Review and apply it separately: proposing does not modify main.
+Multi-table promotion, non-SQLite targets, and promotion after restart are not
+supported. These constraints do not constitute general writable federation or
+tenant isolation.
 
 ### Query the ontology
 

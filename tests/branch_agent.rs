@@ -114,6 +114,19 @@ async fn sqlite_branch_mutations_are_isolated_from_main_and_source() {
     assert_eq!(other_product["rows"], json!([{"name":"chair"}]));
     call!(
         "igloo_query",
+        json!({"branch":"trial", "sql":"INSERT INTO products VALUES (2, 'lamp')"})
+    );
+    let added = call!(
+        "igloo_query",
+        json!({"branch":"trial", "sql":"SELECT name FROM products ORDER BY id"})
+    );
+    assert_eq!(added["rows"], json!([{"name":"changed"}, {"name":"lamp"}]));
+    call!(
+        "igloo_query",
+        json!({"branch":"trial", "sql":"DELETE FROM products WHERE id > 1"})
+    );
+    call!(
+        "igloo_query",
         json!({"branch":"trial", "sql":"INSERT INTO sample_events VALUES (3, 'three', 30)"})
     );
     call!(
@@ -430,4 +443,33 @@ finally:
         .arg("import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute('SELECT event FROM sample_events').fetchone()[0])")
         .arg(&path).output().unwrap();
     assert_eq!(String::from_utf8(check.stdout).unwrap().trim(), "external");
+
+    assert!(run("CREATE TABLE inventory (sku TEXT PRIMARY KEY, label TEXT); INSERT INTO inventory VALUES ('key', 'before');"));
+    let config = Config::from_toml(&format!(
+        "[[adbc_sources]]\nname = 'local_db'\ndriver = {}\nuri = {}\ntables = ['inventory']\n[branching]\nenabled = true\nsource_table = 'local_db.public.inventory'\nkey_column = 'sku'\n",
+        json!(driver_name), json!(path.to_str().unwrap())
+    ), |_| None).unwrap();
+    let session = AgentSession::from_config(&config).await.unwrap();
+    session
+        .branch_create("typed".into(), None, None, None)
+        .await
+        .unwrap();
+    session.query(serde_json::from_value(json!({"branch":"typed", "sql":"UPDATE sample_events SET label = 'after' WHERE sku = 'key'"})).unwrap(), false).await.unwrap();
+    let proposal = session.branch_promotion("typed").await.unwrap();
+    assert_eq!(proposal["available"], true);
+    let typed_script = proposal["script"]
+        .as_str()
+        .unwrap()
+        .strip_prefix(".bail on\n")
+        .unwrap();
+    drop(session);
+    assert!(run(typed_script));
+    assert!(run(typed_script));
+    let check = std::process::Command::new("python3").arg("-c")
+        .arg("import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); print(c.execute('SELECT label FROM inventory').fetchone()[0]); print(c.execute('SELECT event FROM sample_events').fetchone()[0])")
+        .arg(&path).output().unwrap();
+    assert_eq!(
+        String::from_utf8(check.stdout).unwrap().trim(),
+        "after\nexternal"
+    );
 }

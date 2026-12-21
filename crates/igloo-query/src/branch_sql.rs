@@ -87,6 +87,7 @@ pub(crate) fn mutation_target(sql: &str) -> Option<String> {
     };
     let table = match statement {
         Statement::Update(update) => update.table.to_string(),
+        Statement::Insert(insert) => insert.table.to_string(),
         Statement::Delete(delete) => delete.from.to_string().strip_prefix("FROM ")?.to_owned(),
         _ => return None,
     };
