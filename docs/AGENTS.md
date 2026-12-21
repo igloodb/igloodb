@@ -116,8 +116,8 @@ and a primary key, a merge proposal may contain a checked SQLite shell script.
 It checks the exact target file, schema, foreign-key and trigger constraints, and
 the complete original or already-applied snapshot inside a transaction; it aborts
 on source drift. Review and apply it separately: proposing does not modify main.
-Multi-table promotion, non-SQLite targets, and promotion after restart are not
-supported. These constraints do not constitute general writable federation or
+The original source binding is checked after restart; a changed target fails
+closed. Multi-table promotion and non-SQLite targets are not supported. These constraints do not constitute general writable federation or
 tenant isolation.
 
 ### Query the ontology

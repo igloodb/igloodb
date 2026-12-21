@@ -383,9 +383,10 @@ async fn sqlite_promotion_payload_applies_once_and_rejects_source_drift() {
     drop(db);
     let path = path.canonicalize().unwrap();
     let original = std::fs::read(&path).unwrap();
+    let promotion_store = format!("file://{}", dir.path().join("promotion-store").display());
     let config = Config::from_toml(&format!(
-        "[[adbc_sources]]\nname = 'local_db'\ndriver = {}\nuri = {}\ntables = ['sample_events']\n[branching]\nenabled = true\nsource_table = 'local_db.public.sample_events'\n",
-        json!(driver_name), json!(path.to_str().unwrap())
+        "[[adbc_sources]]\nname = 'local_db'\ndriver = {}\nuri = {}\ntables = ['sample_events']\n[branching]\nenabled = true\nsource_table = 'local_db.public.sample_events'\nstorage_uri = {}\n",
+        json!(driver_name), json!(path.to_str().unwrap()), json!(promotion_store)
     ), |_| None).unwrap();
     let session = AgentSession::from_config(&config).await.unwrap();
     session
@@ -396,6 +397,31 @@ async fn sqlite_promotion_payload_applies_once_and_rejects_source_drift() {
     let promotion = session.branch_promotion("trial").await.unwrap();
     assert_eq!(promotion["available"], true);
     assert_eq!(std::fs::read(&path).unwrap(), original);
+    drop(session);
+    let metadata = std::fs::read_to_string(
+        dir.path()
+            .join("promotion-store/branches/trial/metadata.json"),
+    )
+    .unwrap();
+    assert!(!metadata.contains(path.to_str().unwrap()));
+    let other = dir.path().join("other-promotion.sqlite");
+    std::fs::copy(&path, &other).unwrap();
+    let other = other.canonicalize().unwrap();
+    let changed = Config::from_toml(&format!(
+        "[[adbc_sources]]\nname = 'local_db'\ndriver = {}\nuri = {}\ntables = ['sample_events']\n[branching]\nenabled = true\nsource_table = 'local_db.public.sample_events'\nstorage_uri = {}\n",
+        json!(driver_name), json!(other.to_str().unwrap()), json!(promotion_store)
+    ), |_| None).unwrap();
+    let changed_session = AgentSession::from_config(&changed).await.unwrap();
+    assert_eq!(
+        changed_session.branch_promotion("trial").await.unwrap()["available"],
+        false
+    );
+    drop(changed_session);
+    let session = AgentSession::from_config(&config).await.unwrap();
+    assert_eq!(
+        session.branch_promotion("trial").await.unwrap()["available"],
+        true
+    );
     let script = promotion["script"]
         .as_str()
         .unwrap()
