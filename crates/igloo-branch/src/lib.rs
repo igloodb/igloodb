@@ -95,7 +95,7 @@ impl BranchManager {
         let mut keys = HashMap::new();
         let mut local = HashMap::new();
         for (name, bytes) in store.load_branch_metadata().await? {
-            let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+            let mut manifest: Manifest = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
             if name != manifest.meta.name
                 || manifest.meta.parent != "main"
                 || manifest.meta.max_bytes == 0
@@ -115,8 +115,31 @@ impl BranchManager {
             touched.sort();
             let mut expected: Vec<_> = manifest.tables.keys().cloned().collect();
             expected.sort();
-            if touched != expected {
+            if touched
+                .iter()
+                .any(|table| !manifest.tables.contains_key(table))
+            {
                 return Err(invalid());
+            }
+            let missing: Vec<_> = expected
+                .iter()
+                .filter(|table| !touched.contains(table))
+                .cloned()
+                .collect();
+            // An absent branch-local table is an uncommitted create intent. No
+            // data was published, so removing that intent is safe. Missing base
+            // tables remain ambiguous and must not expose an incomplete branch.
+            if missing.iter().any(|table| !manifest.tables[table].1) {
+                return Err(invalid());
+            }
+            if !missing.is_empty() {
+                for table in missing {
+                    manifest.tables.remove(&table);
+                }
+                let data = serde_json::to_vec(&manifest).map_err(|_| invalid())?;
+                store
+                    .save_branch_metadata(&name, data, manifest.meta.max_bytes)
+                    .await?;
             }
             for (table, (key, is_local)) in &manifest.tables {
                 let changes = store.load_ordered(&name, table).await?;
@@ -1139,7 +1162,15 @@ mod tests {
             vec!["copy", "source"]
         );
         let manifest = recovered.manifests.lock().await.get("b").unwrap().clone();
-        let mut broken = manifest;
+        let mut interrupted = manifest.clone();
+        interrupted
+            .tables
+            .insert("interrupted_copy".into(), ("id".into(), true));
+        recovered.save_manifest(&interrupted).await.unwrap();
+        drop(recovered);
+        let recovered = BranchManager::open_durable(store()).await.unwrap();
+        assert_eq!(recovered.branch_tables("b").await.unwrap(), vec!["copy"]);
+        let mut broken = recovered.manifests.lock().await.get("b").unwrap().clone();
         broken
             .tables
             .insert("incomplete".into(), ("id".into(), false));
