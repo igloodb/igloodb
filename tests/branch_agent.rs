@@ -499,3 +499,80 @@ finally:
         "after\nexternal"
     );
 }
+
+#[tokio::test]
+async fn postgres_promotion_is_bound_replayable_and_rejects_drift() {
+    let Ok(uri) = std::env::var("IGLOO_TEST_POSTGRES_URI") else {
+        eprintln!("skipping PostgreSQL promotion integration: IGLOO_TEST_POSTGRES_URI is unset");
+        return;
+    };
+    let (client, connection) = tokio_postgres::connect(&uri, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let table = format!(
+        "igloo_branch_promotion_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    client.batch_execute(&format!("CREATE TABLE {table} (id BIGINT PRIMARY KEY, label TEXT); INSERT INTO {table} VALUES (1, 'before');")).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let storage_uri = format!("file://{}", dir.path().join("branch-store").display());
+    let config = Config::from_toml(&format!(
+        "[[sources]]\nname = 'pg'\nuri = {}\nschemas = ['public']\ntables = [{}]\n[branching]\nenabled = true\nsource_table = {}\nstorage_uri = {}\n",
+        json!(uri), json!(table), json!(format!("pg.public.{table}")), json!(storage_uri)
+    ), |_| None).unwrap();
+    let session = AgentSession::from_config(&config).await.unwrap();
+    session
+        .branch_create("trial".into(), None, None, None)
+        .await
+        .unwrap();
+    session.query(serde_json::from_value(json!({"branch":"trial", "sql":"UPDATE sample_events SET label = 'after' WHERE id = 1"})).unwrap(), false).await.unwrap();
+    let before: String = client
+        .query_one(&format!("SELECT label FROM {table} WHERE id=1"), &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(before, "before");
+    drop(session);
+    let other = format!("{table}_other");
+    client.batch_execute(&format!("CREATE TABLE {other} (id BIGINT PRIMARY KEY, label TEXT); INSERT INTO {other} VALUES (1, 'before');")).await.unwrap();
+    let changed = Config::from_toml(&format!(
+        "[[sources]]\nname = 'pg'\nuri = {}\nschemas = ['public']\ntables = [{}]\n[branching]\nenabled = true\nsource_table = {}\nstorage_uri = {}\n",
+        json!(uri), json!(other), json!(format!("pg.public.{other}")), json!(storage_uri)
+    ), |_| None).unwrap();
+    let wrong_session = AgentSession::from_config(&changed).await.unwrap();
+    assert_eq!(
+        wrong_session.branch_promotion("trial").await.unwrap()["available"],
+        false
+    );
+    drop(wrong_session);
+    let session = AgentSession::from_config(&config).await.unwrap();
+    let promotion = session.branch_promotion("trial").await.unwrap();
+    assert_eq!(promotion["available"], true, "{promotion}");
+    let script = promotion["script"].as_str().unwrap();
+    assert!(client.batch_execute(script).await.is_ok());
+    assert!(client.batch_execute(script).await.is_ok());
+    client
+        .batch_execute(&format!("UPDATE {table} SET label='external' WHERE id=1"))
+        .await
+        .unwrap();
+    assert!(client.batch_execute(script).await.is_err());
+    client.batch_execute("ROLLBACK").await.unwrap();
+    let after: String = client
+        .query_one(&format!("SELECT label FROM {table} WHERE id=1"), &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(after, "external");
+    drop(session);
+    client
+        .batch_execute(&format!("DROP TABLE {table}; DROP TABLE {other}"))
+        .await
+        .unwrap();
+}

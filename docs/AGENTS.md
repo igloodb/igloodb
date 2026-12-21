@@ -111,14 +111,18 @@ closed. Power-loss durability has not been verified. With a local store,
 `igloo branch create|list|diff|drop --json` works across separate CLI processes;
 the server must release its lock first.
 
-For a single captured local SQLite table with supported Int64 and Utf8 columns
-and a primary key, a merge proposal may contain a checked SQLite shell script.
-It checks the exact target file, schema, foreign-key and trigger constraints, and
-the complete original or already-applied snapshot inside a transaction; it aborts
-on source drift. Review and apply it separately: proposing does not modify main.
-The original source binding is checked after restart; a changed target fails
-closed. Multi-table promotion and non-SQLite targets are not supported. These constraints do not constitute general writable federation or
-tenant isolation.
+For a single captured SQLite or native PostgreSQL table with supported Int64 and
+Utf8 columns and a single-column primary key, a proposal may contain a checked
+transaction. It checks the target, schema and safety constraints, and compares
+the complete original or already-applied snapshot inside a transaction. It
+aborts on source drift. SQLite checks the canonical file path; PostgreSQL checks
+the database, observed server IP, port, schema and table. An IP and port are
+not an immutable PostgreSQL cluster identity. Foreign keys, triggers and other
+unsupported table features are rejected. Review and apply the script separately
+with stop-on-error enabled; proposing does not modify main. The original source
+binding is checked after restart, and a changed target fails closed. Multi-table
+promotion and other source types remain unsupported. These constraints do not
+constitute general writable federation or tenant isolation.
 
 ### Query the ontology
 

@@ -210,6 +210,32 @@ fn sqlite_source_binding(path: &std::path::Path, source: &str) -> Option<String>
     Some(encoded)
 }
 
+fn postgres_source_binding(
+    target: &igloo_branch::postgres_promotion::PostgresTarget,
+    source: &str,
+) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+    let mut hash = Sha256::new();
+    hash.update(b"igloo-postgres-source-v1\0");
+    for value in [
+        target.database.clone(),
+        target.server.to_string(),
+        target.port.to_string(),
+        target.namespace.clone(),
+        target.table.clone(),
+        source.to_owned(),
+    ] {
+        hash.update((value.len() as u64).to_be_bytes());
+        hash.update(value.as_bytes());
+    }
+    let mut encoded = String::with_capacity(64);
+    for byte in hash.finalize() {
+        let _ = write!(&mut encoded, "{byte:02x}");
+    }
+    encoded
+}
+
 /// A dedicated agent context. Requests are serialized and bypass the result cache.
 pub struct AgentSession {
     pub engine: DataFusionEngine,
@@ -223,6 +249,7 @@ pub struct AgentSession {
     promotion_sqlite_path: Option<std::path::PathBuf>,
     promotion_sqlite_table: Option<String>,
     promotion_bindings: std::sync::Mutex<std::collections::HashMap<String, std::path::PathBuf>>,
+    promotion_postgres_bindings: std::sync::Mutex<std::collections::HashMap<String, String>>,
     branch_default_ttl: u64,
     branch_max_bytes: u64,
     branch_store_lock: Option<std::fs::File>,
@@ -366,6 +393,7 @@ impl AgentSession {
             promotion_sqlite_path: None,
             promotion_sqlite_table: None,
             promotion_bindings: std::sync::Mutex::new(std::collections::HashMap::new()),
+            promotion_postgres_bindings: std::sync::Mutex::new(std::collections::HashMap::new()),
             branch_default_ttl: 86400,
             branch_max_bytes: 64 * 1024 * 1024,
             branch_store_lock: None,
@@ -448,6 +476,7 @@ impl AgentSession {
                 "Check name, TTL, quota and existing branches.",
             )
         })?;
+        let mut postgres_target = None;
         let initialize = async {
             let snapshot = if let Some(batch) = self.demo_snapshot.clone() {
                 igloo_branch::TrustedMemorySnapshot::try_new(
@@ -460,13 +489,47 @@ impl AgentSession {
                     datafusion::error::DataFusionError::Execution("source unavailable".into())
                 })?;
                 let provider = self.engine.ctx.table_provider(source.as_str()).await?;
-                igloo_branch::TrustedMemorySnapshot::capture(
-                    provider,
-                    &self.engine.ctx.state(),
-                    self.branch_key_column.clone(),
-                    usize::try_from(capture_budget).unwrap_or(usize::MAX),
-                )
-                .await?
+                if let Some(pg) = provider
+                    .as_ref()
+                    .downcast_ref::<crate::postgres_table::PostgresTable>()
+                {
+                    if let Some(source) = pg.snapshot_source() {
+                        let pinned = source.snapshot().await.map_err(|_| {
+                            datafusion::error::DataFusionError::Execution(
+                                "PostgreSQL snapshot unavailable".into(),
+                            )
+                        })?;
+                        let table = pg.with_query_snapshot(&pinned).ok_or_else(|| {
+                            datafusion::error::DataFusionError::Execution(
+                                "PostgreSQL snapshot binding failed".into(),
+                            )
+                        })?;
+                        postgres_target = table.promotion_identity().await.ok();
+                        igloo_branch::TrustedMemorySnapshot::capture(
+                            Arc::new(table),
+                            &self.engine.ctx.state(),
+                            self.branch_key_column.clone(),
+                            usize::try_from(capture_budget).unwrap_or(usize::MAX),
+                        )
+                        .await?
+                    } else {
+                        igloo_branch::TrustedMemorySnapshot::capture(
+                            provider,
+                            &self.engine.ctx.state(),
+                            self.branch_key_column.clone(),
+                            usize::try_from(capture_budget).unwrap_or(usize::MAX),
+                        )
+                        .await?
+                    }
+                } else {
+                    igloo_branch::TrustedMemorySnapshot::capture(
+                        provider,
+                        &self.engine.ctx.state(),
+                        self.branch_key_column.clone(),
+                        usize::try_from(capture_budget).unwrap_or(usize::MAX),
+                    )
+                    .await?
+                }
             };
             manager
                 .commit_first_snapshot(&name, "sample_events", &snapshot, &snapshot)
@@ -498,6 +561,22 @@ impl AgentSession {
                 "Could not initialize branch snapshot.",
                 "Try again.",
             ));
+        }
+        if let (Some(target), Some(source)) = (&postgres_target, &self.branch_source) {
+            let identity = postgres_source_binding(target, source);
+            if self.branch_state_is_durable()
+                && manager.bind_source(&name, identity.clone()).await.is_err()
+            {
+                let _ = manager.drop_branch(&name).await;
+                return Err(AgentError::new(
+                    "branch_error",
+                    "Could not bind branch to source.",
+                    "Check storage quota and retry.",
+                ));
+            }
+            if let Ok(mut bindings) = self.promotion_postgres_bindings.lock() {
+                bindings.insert(name.clone(), identity);
+            }
         }
         if self.branch_state_is_durable() {
             if let (Some(path), Some(source)) = (&self.promotion_sqlite_path, &self.branch_source) {
@@ -570,9 +649,7 @@ impl AgentSession {
 
     pub async fn branch_promotion(&self, branch: &str) -> Result<Value, AgentError> {
         let Some(path) = &self.promotion_sqlite_path else {
-            return Ok(
-                json!({"available": false, "reason": "No verified SQLite target is configured."}),
-            );
+            return self.branch_postgres_promotion(branch).await;
         };
         let bound = if self.branch_state_is_durable() {
             let current = self
@@ -651,6 +728,74 @@ impl AgentSession {
         )
     }
 
+    async fn branch_postgres_promotion(&self, branch: &str) -> Result<Value, AgentError> {
+        let unavailable = || json!({"available":false,"reason":"No verified PostgreSQL target binding is available."});
+        let Some(source) = &self.branch_source else {
+            return Ok(unavailable());
+        };
+        let provider = match self.engine.ctx.table_provider(source.as_str()).await {
+            Ok(p) => p,
+            Err(_) => return Ok(unavailable()),
+        };
+        let Some(pg) = provider
+            .as_ref()
+            .downcast_ref::<crate::postgres_table::PostgresTable>()
+        else {
+            return Ok(unavailable());
+        };
+        let target = match pg.promotion_identity().await {
+            Ok(v) => v,
+            Err(_) => return Ok(unavailable()),
+        };
+        let current = postgres_source_binding(&target, source);
+        let recorded = if self.branch_state_is_durable() {
+            self.branch_manager()?
+                .source_binding(branch)
+                .await
+                .ok()
+                .flatten()
+        } else {
+            self.promotion_postgres_bindings
+                .lock()
+                .ok()
+                .and_then(|m| m.get(branch).cloned())
+        };
+        if recorded.as_deref() != Some(current.as_str()) {
+            return Ok(unavailable());
+        }
+        let export = self.branch_review_export(branch).await?;
+        let Some(tables) = export["tables"].as_array() else {
+            return Ok(unavailable());
+        };
+        if tables.len() != 1 || tables[0]["table"] != "sample_events" {
+            return Ok(json!({"available":false,"reason":"Multi-table promotion is unavailable."}));
+        }
+        let (_, snapshot) = self
+            .branch_manager()?
+            .snapshot_view(branch, "sample_events")
+            .await
+            .map_err(|_| {
+                AgentError::new(
+                    "branch_error",
+                    "Branch snapshot unavailable.",
+                    "Check branch name and expiry.",
+                )
+            })?;
+        let script = match igloo_branch::postgres_promotion::checked_script(
+            &target,
+            snapshot.key_column(),
+            snapshot.schema().as_ref(),
+            &tables[0]["before"],
+            &tables[0]["after"],
+        ) {
+            Ok(v) => v,
+            Err(_) => return Ok(unavailable()),
+        };
+        bounded(
+            json!({"available":true,"format":"postgresql-transaction", "target":{"database":target.database,"server":target.server.to_string(),"port":target.port,"schema":target.namespace,"table":target.table}, "script":script,"instructions":"Execute in a fresh PostgreSQL session with stop-on-error enabled; close or roll back after an error."}),
+        )
+    }
+
     pub async fn branch_drop(&self, branch: &str) -> Result<Value, AgentError> {
         self.branch_manager()?
             .drop_branch(branch)
@@ -663,6 +808,9 @@ impl AgentSession {
                 )
             })?;
         if let Ok(mut bindings) = self.promotion_bindings.lock() {
+            bindings.remove(branch);
+        }
+        if let Ok(mut bindings) = self.promotion_postgres_bindings.lock() {
             bindings.remove(branch);
         }
         Ok(json!({"ok":true,"branch":branch}))

@@ -184,6 +184,7 @@ jobs:
         cargo test --test agent_http --locked -- --nocapture --test-threads=2
         cargo test --test ontology_integration --locked -- --nocapture
         cargo test --test branch_agent --locked -- --nocapture
+        cargo test -p igloo-branch --locked postgres_promotion::tests::live_transaction_replay_conflict_and_target_checks -- --exact --nocapture
         cargo test --test connectors --locked -- --nocapture --test-threads=2
         cargo test --test postgres_cdc --locked -- --nocapture --test-threads=2
         cargo test --test cache_invalidation_race --locked -- --nocapture
