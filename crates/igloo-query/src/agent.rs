@@ -708,14 +708,20 @@ impl AgentSession {
             if let Some(branch) = &request.branch {
                 let (revision, source_snapshot) = self.branch_manager()?.snapshot_view(branch, "sample_events").await.map_err(|_| AgentError::new("branch_error", "Branch snapshot unavailable.", "Check branch name and expiry."))?;
                 let schema = source_snapshot.schema();
-                let manager = self.branch_manager()?;
-                let meta = manager.get(branch).await.map_err(|_| AgentError::new("branch_error", "Branch unavailable.", "Check branch name and expiry."))?;
-                if let Some(mutation) = crate::branch_sql::execute_snapshot_mutation(&request.sql, "sample_events", &source_snapshot, explain, usize::try_from(meta.max_bytes).unwrap_or(usize::MAX)).await? {
-                    if let Some(snapshot) = mutation.snapshot {
-                        manager.commit_snapshot(branch, "sample_events", revision, &snapshot).await.map_err(|_| AgentError::new("branch_error", "Branch mutation failed.", "Check quota and retry after conflicts."))?;
-                        return bounded(json!({"ok":true,"branch":branch,"executed":true,"operation":mutation.operation}));
+                if let Some(target) = crate::branch_sql::mutation_target(&request.sql) {
+                    let manager = self.branch_manager()?;
+                    let tables = manager.branch_tables(branch).await.map_err(|_| AgentError::new("branch_error", "Branch catalog unavailable.", "Check branch name and expiry."))?;
+                    if tables.contains(&target) {
+                        let meta = manager.get(branch).await.map_err(|_| AgentError::new("branch_error", "Branch unavailable.", "Check branch name and expiry."))?;
+                        let (revision, snapshot) = if target == "sample_events" { (revision, source_snapshot.clone()) } else { manager.snapshot_view(branch, &target).await.map_err(|_| AgentError::new("branch_error", "Branch snapshot unavailable.", "Check branch name and expiry."))? };
+                        if let Some(mutation) = crate::branch_sql::execute_snapshot_mutation(&request.sql, &target, &snapshot, explain, usize::try_from(meta.max_bytes).unwrap_or(usize::MAX)).await? {
+                            if let Some(snapshot) = mutation.snapshot {
+                                manager.commit_snapshot(branch, &target, revision, &snapshot).await.map_err(|_| AgentError::new("branch_error", "Branch mutation failed.", "Check quota and retry after conflicts."))?;
+                                return bounded(json!({"ok":true,"branch":branch,"executed":true,"operation":mutation.operation, "table":target}));
+                            }
+                            return bounded(json!({"ok":true,"plan":mutation.plan,"executed":false,"demo":self.demo}));
+                        }
                     }
-                    return bounded(json!({"ok":true,"plan":mutation.plan,"executed":false,"demo":self.demo}));
                 }
                 let fields = schema.fields();
                 let demo_shape = source_snapshot.key_column() == "id" && fields.len() == 3 && fields[0].name() == "id" && fields[0].data_type() == &DataType::Int64

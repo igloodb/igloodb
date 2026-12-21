@@ -100,6 +100,20 @@ async fn sqlite_branch_mutations_are_isolated_from_main_and_source() {
     assert_eq!(joined["rows"], json!([{"name":"chair"}]));
     call!(
         "igloo_query",
+        json!({"branch":"trial", "sql":"UPDATE products SET name = 'changed' WHERE id >= 1"})
+    );
+    let changed_product = call!(
+        "igloo_query",
+        json!({"branch":"trial", "sql":"SELECT name FROM products"})
+    );
+    let other_product = call!(
+        "igloo_query",
+        json!({"branch":"other", "sql":"SELECT name FROM products"})
+    );
+    assert_eq!(changed_product["rows"], json!([{"name":"changed"}]));
+    assert_eq!(other_product["rows"], json!([{"name":"chair"}]));
+    call!(
+        "igloo_query",
         json!({"branch":"trial", "sql":"INSERT INTO sample_events VALUES (3, 'three', 30)"})
     );
     call!(
@@ -158,6 +172,15 @@ async fn sqlite_branch_mutations_are_isolated_from_main_and_source() {
     assert!(session.branch_state_is_durable());
     let recovered = session.query(serde_json::from_value(json!({"sql":"SELECT id, event, account_id FROM sample_events ORDER BY id", "branch":"trial"})).unwrap(), false).await.unwrap();
     assert_eq!(recovered["rows"], branch["rows"]);
+    let recovered_product = session
+        .query(
+            serde_json::from_value(json!({"sql":"SELECT name FROM products", "branch":"trial"}))
+                .unwrap(),
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(recovered_product["rows"], changed_product["rows"]);
     session.branch_drop("trial").await.unwrap();
     session.branch_drop("other").await.unwrap();
     let result = session

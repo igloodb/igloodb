@@ -76,6 +76,24 @@ fn safe_expr(expr: &Expr, schema: &arrow::datatypes::Schema) -> bool {
     }
 }
 
+/// Select only a plain, unqualified branch table name; all SQL is validated again below.
+pub(crate) fn mutation_target(sql: &str) -> Option<String> {
+    if sql.is_empty() || sql.len() > MAX_SQL_BYTES {
+        return None;
+    }
+    let statements = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
+    let [statement] = statements.as_slice() else {
+        return None;
+    };
+    let table = match statement {
+        Statement::Update(update) => update.table.to_string(),
+        Statement::Delete(delete) => delete.from.to_string().strip_prefix("FROM ")?.to_owned(),
+        _ => return None,
+    };
+    crate::config::validate_source_name(&table).ok()?;
+    Some(table)
+}
+
 fn mutation_kind(
     sql: &str,
     table: &str,
