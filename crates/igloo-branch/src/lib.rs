@@ -50,6 +50,8 @@ struct Manifest {
     tables: HashMap<String, (String, bool)>,
     #[serde(default)]
     deleting: bool,
+    #[serde(default)]
+    initializing: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_binding: Option<String>,
 }
@@ -62,6 +64,7 @@ pub struct BranchManager {
     durable: bool,
     manifests: Mutex<HashMap<String, Manifest>>,
     branches: Mutex<HashMap<String, BranchMeta>>,
+    initializing: Mutex<std::collections::HashSet<String>>,
     table_locks: Mutex<TableLockMap>,
     table_keys: Mutex<HashMap<(String, String), String>>,
     local_tables: Mutex<LocalTableMap>,
@@ -84,6 +87,7 @@ impl BranchManager {
             durable: false,
             manifests: Mutex::new(HashMap::new()),
             branches: Mutex::new(HashMap::new()),
+            initializing: Mutex::new(std::collections::HashSet::new()),
             table_locks: Mutex::new(HashMap::new()),
             table_keys: Mutex::new(HashMap::new()),
             local_tables: Mutex::new(HashMap::new()),
@@ -107,6 +111,11 @@ impl BranchManager {
                 || manifest.meta.max_bytes == 0
             {
                 return Err(invalid());
+            }
+            if manifest.initializing && !manifest.deleting {
+                manifest.deleting = true;
+                let data = serde_json::to_vec(&manifest).map_err(|_| invalid())?;
+                store.save_branch_metadata(&name, data, u64::MAX).await?;
             }
             if manifest.deleting {
                 store.drop_branch(&name).await?;
@@ -192,6 +201,7 @@ impl BranchManager {
             durable: true,
             manifests: Mutex::new(manifests),
             branches: Mutex::new(branches),
+            initializing: Mutex::new(std::collections::HashSet::new()),
             table_locks: Mutex::new(HashMap::new()),
             table_keys: Mutex::new(keys),
             local_tables: Mutex::new(local),
@@ -247,6 +257,7 @@ impl BranchManager {
     /// Return the recorded identity only for a live durable branch.
     pub async fn source_binding(&self, branch: &str) -> Result<Option<String>> {
         let branches = self.branches.lock().await;
+        self.ensure_published(branch).await?;
         let meta = branches.get(branch).ok_or_else(invalid)?;
         if meta.created_at_epoch_s.saturating_add(meta.ttl_seconds) <= now()? {
             return Err(invalid());
@@ -315,7 +326,13 @@ impl BranchManager {
             }
         }))
     }
-    pub async fn create(&self, mut meta: BranchMeta) -> Result<()> {
+    pub async fn create(&self, meta: BranchMeta) -> Result<()> {
+        self.create_inner(meta, false).await
+    }
+    pub async fn create_initializing(&self, meta: BranchMeta) -> Result<()> {
+        self.create_inner(meta, true).await
+    }
+    async fn create_inner(&self, mut meta: BranchMeta, initializing: bool) -> Result<()> {
         if meta.ttl_seconds == 0 {
             meta.ttl_seconds = 24 * 60 * 60;
         }
@@ -342,6 +359,7 @@ impl BranchManager {
                 meta: meta.clone(),
                 tables: HashMap::new(),
                 deleting: false,
+                initializing,
                 source_binding: None,
             };
             self.save_manifest(&manifest).await?;
@@ -350,7 +368,49 @@ impl BranchManager {
                 .await
                 .insert(meta.name.clone(), manifest);
         }
+        if initializing {
+            self.initializing.lock().await.insert(meta.name.clone());
+        }
         branches.insert(meta.name.clone(), meta);
+        Ok(())
+    }
+    /// Publish an initialized branch only after its complete manifest has been saved.
+    pub async fn finish_initialization(&self, branch: &str) -> Result<()> {
+        let branches = self.branches.lock().await;
+        let meta = branches.get(branch).ok_or_else(invalid)?;
+        if meta.created_at_epoch_s.saturating_add(meta.ttl_seconds) <= now()? {
+            return Err(invalid());
+        }
+        let mut pending = self.initializing.lock().await;
+        if !pending.contains(branch) {
+            return Err(invalid());
+        }
+        if !self
+            .table_keys
+            .lock()
+            .await
+            .keys()
+            .any(|(name, _)| name == branch)
+        {
+            return Err(invalid());
+        }
+        if self.durable {
+            let mut manifests = self.manifests.lock().await;
+            let mut manifest = manifests.get(branch).cloned().ok_or_else(invalid)?;
+            if !manifest.initializing || manifest.tables.is_empty() {
+                return Err(invalid());
+            }
+            manifest.initializing = false;
+            self.save_manifest(&manifest).await?;
+            manifests.insert(branch.to_owned(), manifest);
+        }
+        pending.remove(branch);
+        Ok(())
+    }
+    async fn ensure_published(&self, branch: &str) -> Result<()> {
+        if self.initializing.lock().await.contains(branch) {
+            return Err(invalid());
+        }
         Ok(())
     }
     /// Atomically initializes a table from two validated owned snapshots.
@@ -413,6 +473,7 @@ impl BranchManager {
         let lock = self.table_lock(branch, table).await;
         let _guard = lock.lock().await;
         let branches = self.branches.lock().await;
+        self.ensure_published(branch).await?;
         let meta = branches.get(branch).ok_or_else(invalid)?;
         if meta.created_at_epoch_s.saturating_add(meta.ttl_seconds) <= now()?
             || !matches!(meta.mode, BranchMode::FederatedOverlay)
@@ -461,6 +522,7 @@ impl BranchManager {
         let lock = self.table_lock(branch, table).await;
         let _guard = lock.lock().await;
         let branches = self.branches.lock().await;
+        self.ensure_published(branch).await?;
         let meta = branches.get(branch).ok_or_else(invalid)?;
         if meta.created_at_epoch_s.saturating_add(meta.ttl_seconds) <= now()?
             || !matches!(meta.mode, BranchMode::FederatedOverlay)
@@ -503,6 +565,7 @@ impl BranchManager {
         table: &str,
     ) -> Result<(datafusion::arrow::datatypes::SchemaRef, String)> {
         let branches = self.branches.lock().await;
+        self.ensure_published(branch).await?;
         let meta = branches.get(branch).ok_or_else(invalid)?;
         if meta.created_at_epoch_s.saturating_add(meta.ttl_seconds) <= now()? {
             return Err(invalid());
@@ -518,6 +581,7 @@ impl BranchManager {
     /// Lists captured and branch-local table names without exposing other branches.
     pub async fn branch_tables(&self, branch: &str) -> Result<Vec<String>> {
         let branches = self.branches.lock().await;
+        self.ensure_published(branch).await?;
         let meta = branches.get(branch).ok_or_else(invalid)?;
         if meta.created_at_epoch_s.saturating_add(meta.ttl_seconds) <= now()? {
             return Err(invalid());
@@ -539,6 +603,7 @@ impl BranchManager {
         table: &str,
     ) -> Result<(usize, TrustedMemorySnapshot)> {
         let branches = self.branches.lock().await;
+        self.ensure_published(branch).await?;
         let meta = branches.get(branch).ok_or_else(invalid)?;
         if meta.created_at_epoch_s.saturating_add(meta.ttl_seconds) <= now()?
             || !matches!(meta.mode, BranchMode::FederatedOverlay)
@@ -618,6 +683,7 @@ impl BranchManager {
         let lock = self.table_lock(branch, table).await;
         let _guard = lock.lock().await;
         let branches = self.branches.lock().await;
+        self.ensure_published(branch).await?;
         let meta = branches.get(branch).ok_or_else(invalid)?;
         if meta.created_at_epoch_s.saturating_add(meta.ttl_seconds) <= now()?
             || !matches!(meta.mode, BranchMode::FederatedOverlay)
@@ -694,6 +760,7 @@ impl BranchManager {
     /// Computes net key insertions and deletions from materialized snapshots.
     pub async fn compute_branch_diff(&self, branch: &str) -> Result<BranchDiff> {
         let branches = self.branches.lock().await;
+        self.ensure_published(branch).await?;
         let meta = branches.get(branch).ok_or_else(invalid)?;
         if meta.created_at_epoch_s.saturating_add(meta.ttl_seconds) <= now()? {
             return Err(invalid());
@@ -761,6 +828,7 @@ impl BranchManager {
     /// conflict check against the before image.
     pub async fn review_export(&self, branch: &str) -> Result<serde_json::Value> {
         let branches = self.branches.lock().await;
+        self.ensure_published(branch).await?;
         let meta = branches.get(branch).ok_or_else(invalid)?;
         if meta.created_at_epoch_s.saturating_add(meta.ttl_seconds) <= now()? {
             return Err(invalid());
@@ -825,6 +893,7 @@ impl BranchManager {
         for name in expired {
             self.mark_deleting(&name).await?;
             branches.remove(&name);
+            self.initializing.lock().await.remove(&name);
             self.manifests.lock().await.remove(&name);
             self.table_keys
                 .lock()
@@ -840,16 +909,19 @@ impl BranchManager {
     }
     pub async fn get(&self, name: &str) -> Result<BranchMeta> {
         self.gc().await?;
-        self.branches
-            .lock()
-            .await
-            .get(name)
-            .cloned()
-            .ok_or_else(invalid)
+        let branches = self.branches.lock().await;
+        self.ensure_published(name).await?;
+        branches.get(name).cloned().ok_or_else(invalid)
     }
     pub async fn list(&self) -> Result<Vec<BranchMeta>> {
         self.gc().await?;
-        let mut values: Vec<_> = self.branches.lock().await.values().cloned().collect();
+        let branches = self.branches.lock().await;
+        let pending = self.initializing.lock().await;
+        let mut values: Vec<_> = branches
+            .values()
+            .filter(|m| !pending.contains(&m.name))
+            .cloned()
+            .collect();
         values.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(values)
     }
@@ -860,6 +932,7 @@ impl BranchManager {
         }
         self.mark_deleting(name).await?;
         branches.remove(name);
+        self.initializing.lock().await.remove(name);
         self.manifests.lock().await.remove(name);
         self.table_keys
             .lock()
@@ -1137,6 +1210,79 @@ mod tests {
                 .is_err()
         );
     }
+    #[tokio::test]
+    async fn initializing_branches_are_hidden_and_abandoned_state_is_reclaimed() {
+        use igloo_storage::overlay::ObjectStoreOverlayStore;
+        use object_store::{memory::InMemory, path::Path};
+        let backend = Arc::new(InMemory::new());
+        let store = || {
+            Arc::new(ObjectStoreOverlayStore::new(
+                backend.clone(),
+                Path::from("initializing"),
+            ))
+        };
+        let meta = |name: &str| BranchMeta {
+            name: name.into(),
+            parent: "main".into(),
+            created_at_epoch_s: now().unwrap(),
+            ttl_seconds: 3600,
+            max_bytes: 1_000_000,
+            mode: BranchMode::FederatedOverlay,
+        };
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(StringArray::from(vec!["one"]))],
+        )
+        .unwrap();
+        let snapshot = TrustedMemorySnapshot::try_new(schema, vec![batch], "id".into()).unwrap();
+        let manager = BranchManager::open_durable(store()).await.unwrap();
+        manager.create_initializing(meta("empty")).await.unwrap();
+        let intent_meta = meta("intent");
+        manager
+            .create_initializing(intent_meta.clone())
+            .await
+            .unwrap();
+        manager
+            .record_table_intent(&intent_meta, "source", "id", false)
+            .await
+            .unwrap();
+        manager.create_initializing(meta("partial")).await.unwrap();
+        manager
+            .commit_first_snapshot("partial", "source", &snapshot, &snapshot)
+            .await
+            .unwrap();
+        let (listed, scanned) =
+            tokio::join!(manager.list(), manager.snapshot_view("partial", "source"));
+        assert!(listed.unwrap().is_empty());
+        assert!(scanned.is_err());
+        drop(manager);
+        let manager = BranchManager::open_durable(store()).await.unwrap();
+        assert!(manager.list().await.unwrap().is_empty());
+        assert_eq!(manager.store.branch_bytes("partial").await.unwrap(), 0);
+        assert_eq!(manager.store.branch_bytes("empty").await.unwrap(), 0);
+        assert_eq!(manager.store.branch_bytes("intent").await.unwrap(), 0);
+        manager.create_initializing(meta("complete")).await.unwrap();
+        manager
+            .commit_first_snapshot("complete", "source", &snapshot, &snapshot)
+            .await
+            .unwrap();
+        manager.finish_initialization("complete").await.unwrap();
+        assert_eq!(manager.list().await.unwrap().len(), 1);
+        drop(manager);
+        let manager = BranchManager::open_durable(store()).await.unwrap();
+        assert_eq!(
+            manager
+                .snapshot_view("complete", "source")
+                .await
+                .unwrap()
+                .1
+                .batches()[0]
+                .num_rows(),
+            1
+        );
+    }
+
     #[tokio::test]
     async fn durable_recovery_completes_interrupted_deletion() {
         use futures::TryStreamExt;

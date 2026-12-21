@@ -469,7 +469,7 @@ impl AgentSession {
             max_bytes: capture_budget,
             mode: igloo_branch::BranchMode::FederatedOverlay,
         };
-        manager.create(meta).await.map_err(|_| {
+        manager.create_initializing(meta).await.map_err(|_| {
             AgentError::new(
                 "branch_error",
                 "Could not create branch.",
@@ -602,6 +602,14 @@ impl AgentSession {
             {
                 bindings.insert(name.clone(), path);
             }
+        }
+        if manager.finish_initialization(&name).await.is_err() {
+            let _ = manager.drop_branch(&name).await;
+            return Err(AgentError::new(
+                "branch_error",
+                "Could not finalize branch.",
+                "Check storage and retry.",
+            ));
         }
         Ok(
             json!({"ok":true,"name":name,"scope":"configured source snapshots; restricted INSERT, CTAS, UPDATE and DELETE", "durable":self.branch_state_is_durable()}),
