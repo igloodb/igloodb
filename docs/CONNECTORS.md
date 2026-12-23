@@ -65,7 +65,7 @@ DataFusion rechecks pushed predicates and evaluates the remaining filters and jo
 | Iceberg REST | Explicit table allowlist and startup-pinned snapshots with opt-in local storage or S3, GCS, and ADLS adapters | Local REST fixtures cover deletes, schema evolution, and partition pruning. Cloud range reads have adapter tests. Live cloud coverage is unverified. |
 | OLake/CDC integration | Planned | No log replication, checkpointing or automatic source freshness |
 | Arrow Flight SQL | Read-only remote Flight SQL sources with optional bearer authentication and mTLS | In-process Flight SQL mock |
-| JDBC | Separate [Flight SQL sidecar preview](../bridge/jdbc-sidecar/README.md) | H2 smoke tests. External JDBC drivers and end-to-end catalog discovery are unverified. |
+| JDBC | Separate [Flight SQL sidecar preview](../bridge/jdbc-sidecar/README.md) | H2 metadata and row-streaming smoke tests. External JDBC drivers and Docker deployment are unverified. |
 | ODBC | Planned | Connector unavailable |
 | MongoDB and other document/key-value/graph systems | Planned native adapter or correctly read replicated table | No direct MongoDB connector currently implemented |
 
