@@ -10,7 +10,7 @@ this branch, which may not yet be in a published release.
 Requires Rust 1.95+ and a native linker. The first build compiles DataFusion.
 
 ```sh
-git clone --branch codex/agent-native-access https://github.com/igloodb/igloodb.git
+git clone https://github.com/igloodb/igloodb.git
 cd igloodb
 cargo build --locked
 ./target/debug/igloo --help

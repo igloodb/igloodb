@@ -64,6 +64,10 @@ impl StdioMcp {
         .unwrap();
         let mut line = String::new();
         assert_ne!(self.output.read_line(&mut line).unwrap(), 0, "{method}");
+        assert!(
+            line.ends_with('\n'),
+            "unterminated MCP response for {method}"
+        );
         let response: Value = serde_json::from_str(&line)
             .unwrap_or_else(|_| panic!("MCP stdout contained a non-JSON line: {line:?}"));
         assert_eq!(response["jsonrpc"], "2.0");
