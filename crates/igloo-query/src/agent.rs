@@ -119,6 +119,8 @@ impl From<datafusion::error::DataFusionError> for AgentError {
 pub struct QueryRequest {
     /// One SELECT, WITH ... SELECT, or VALUES statement. No writes or file exports.
     pub sql: String,
+    /// Access a demo branch; only restricted CTAS, literal INSERT and primary-key UPDATE/DELETE are supported.
+    pub branch: Option<String>,
     /// Maximum returned rows, from 1 to 1000. Defaults to 100.
     pub max_rows: Option<usize>,
     /// Total planning/execution timeout, from 1 to 30000 milliseconds. Defaults to 10000.
@@ -192,6 +194,8 @@ pub struct AgentSession {
     pub engine: DataFusionEngine,
     gate: Semaphore,
     pub demo: bool,
+    branches: Option<Arc<igloo_branch::BranchManager>>,
+    demo_snapshot: Option<RecordBatch>,
 }
 
 impl AgentSession {
@@ -230,7 +234,143 @@ impl AgentSession {
             engine,
             gate: Semaphore::new(1),
             demo,
+            branches: None,
+            demo_snapshot: None,
         }
+    }
+
+    fn enable_demo_branches(&mut self, snapshot: RecordBatch) {
+        let store = object_store::memory::InMemory::new();
+        let overlay = igloo_storage::overlay::ObjectStoreOverlayStore::new(
+            Arc::new(store),
+            object_store::path::Path::from("branches"),
+        );
+        let manager = igloo_branch::BranchManager::new(Arc::new(overlay));
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let _ = manager.start_gc(std::time::Duration::from_secs(60));
+        }
+        self.branches = Some(manager);
+        self.demo_snapshot = Some(snapshot);
+    }
+
+    fn branch_manager(&self) -> Result<&Arc<igloo_branch::BranchManager>, AgentError> {
+        self.branches.as_ref().ok_or_else(|| {
+            AgentError::new(
+                "branch_unavailable",
+                "Branching is available only for the in-memory demo.",
+                "Use --demo or query main read-only.",
+            )
+        })
+    }
+
+    pub async fn branch_create(
+        &self,
+        name: String,
+        from: Option<String>,
+        ttl_seconds: Option<u64>,
+        max_bytes: Option<u64>,
+    ) -> Result<Value, AgentError> {
+        let manager = self.branch_manager()?;
+        let parent = from.unwrap_or_else(|| "main".into());
+        if parent != "main" {
+            return Err(AgentError::new(
+                "invalid_request",
+                "Only main can be used as a branch parent.",
+                "Omit from or choose main.",
+            ));
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| {
+                AgentError::new(
+                    "unavailable",
+                    "System clock unavailable.",
+                    "Check system time.",
+                )
+            })?
+            .as_secs();
+        let meta = igloo_branch::BranchMeta {
+            name: name.clone(),
+            parent,
+            created_at_epoch_s: now,
+            ttl_seconds: ttl_seconds.unwrap_or(86400),
+            max_bytes: max_bytes.unwrap_or(64 * 1024 * 1024),
+            mode: igloo_branch::BranchMode::FederatedOverlay,
+        };
+        manager.create(meta).await.map_err(|_| {
+            AgentError::new(
+                "branch_error",
+                "Could not create branch.",
+                "Check name, TTL, quota and existing branches.",
+            )
+        })?;
+        let initialize = async {
+            let batch = self.demo_snapshot.clone().ok_or_else(|| {
+                datafusion::error::DataFusionError::Execution(
+                    "trusted demo snapshot unavailable".into(),
+                )
+            })?;
+            let snapshot = igloo_branch::TrustedMemorySnapshot::try_new(
+                batch.schema(),
+                vec![batch],
+                "id".into(),
+            )?;
+            manager
+                .commit_first_snapshot(&name, "sample_events", &snapshot, &snapshot)
+                .await
+        }
+        .await;
+        if initialize.is_err() {
+            let _ = manager.drop_branch(&name).await;
+            return Err(AgentError::new(
+                "branch_error",
+                "Could not initialize demo branch.",
+                "Try again.",
+            ));
+        }
+        Ok(
+            json!({"ok":true,"name":name,"scope":"demo snapshot; restricted CTAS, literal INSERT and primary-key UPDATE/DELETE are available"}),
+        )
+    }
+
+    pub async fn branch_list(&self) -> Result<Value, AgentError> {
+        let branches = self.branch_manager()?.list().await.map_err(|_| {
+            AgentError::new("branch_error", "Could not list branches.", "Try again.")
+        })?;
+        Ok(
+            json!({"ok":true,"branches":branches.iter().map(|b| json!({"name":b.name,"parent":b.parent,"created_at_epoch_s":b.created_at_epoch_s,"ttl_seconds":b.ttl_seconds,"max_bytes":b.max_bytes})).collect::<Vec<_>>() }),
+        )
+    }
+
+    pub async fn branch_diff(&self, branch: &str) -> Result<Value, AgentError> {
+        let diff = self
+            .branch_manager()?
+            .compute_branch_diff(branch)
+            .await
+            .map_err(|_| {
+                AgentError::new(
+                    "branch_error",
+                    "Could not inspect branch.",
+                    "Check that the branch exists and has not expired.",
+                )
+            })?;
+        Ok(
+            json!({"ok":true,"branch":diff.branch,"base":diff.base,"tables":diff.tables.iter().map(|t| json!({"table":t.table,"inserted_rows":t.inserted_rows,"deleted_rows":t.deleted_rows,"schema_changes":t.schema_changes,"sample_rows":t.sample_rows})).collect::<Vec<_>>() }),
+        )
+    }
+
+    pub async fn branch_drop(&self, branch: &str) -> Result<Value, AgentError> {
+        self.branch_manager()?
+            .drop_branch(branch)
+            .await
+            .map_err(|_| {
+                AgentError::new(
+                    "branch_error",
+                    "Could not drop branch.",
+                    "Check that the branch exists and has not expired.",
+                )
+            })?;
+        Ok(json!({"ok":true,"branch":branch}))
     }
 
     /// In-memory fixture: no files, credentials, config, PostgreSQL, or model required.
@@ -256,8 +396,10 @@ impl AgentSession {
             ],
         )
         .map_err(crate::errors::IglooError::from)?;
-        ctx.register_batch("sample_events", batch)?;
-        Ok(Self::new(DataFusionEngine { ctx }, true))
+        ctx.register_batch("sample_events", batch.clone())?;
+        let mut session = Self::new(DataFusionEngine { ctx }, true);
+        session.enable_demo_branches(batch);
+        Ok(session)
     }
 
     pub async fn demo_with_ontology() -> Result<Self, AgentError> {
@@ -279,7 +421,8 @@ impl AgentSession {
 
     pub fn capabilities(&self) -> Value {
         json!({"ok": true, "contract_version": "1", "engine": "igloo", "version": env!("CARGO_PKG_VERSION"),
-            "demo": self.demo, "ontology_loaded": self.engine.ontology().is_some(), "semantic_tools": ["igloo_ontology_graph", "igloo_query_entity", "igloo_traverse"], "read_only": true, "sql_dialect": "DataFusion 55",
+            "demo": self.demo, "ontology_loaded": self.engine.ontology().is_some(), "semantic_tools": ["igloo_ontology_graph", "igloo_query_entity", "igloo_traverse"], "read_only": true, "read_only_scope": "main and configured sources", "sql_dialect": "DataFusion 54",
+            "branching": {"available": self.branches.is_some(), "scope": "demo sample_events only; process-local and non-durable", "supported_writes": ["CTAS copy of sample_events", "literal INSERT", "event UPDATE by id", "DELETE by id"], "configured_sources": false},
             "max_rows": MAX_ROWS, "default_max_rows": 100, "max_timeout_ms": MAX_TIMEOUT_MS,
             "default_timeout_ms": DEFAULT_TIMEOUT_MS, "max_response_bytes": MAX_RESPONSE_BYTES,
             "max_sql_bytes": MAX_SQL_BYTES, "cache": "bypass", "int64_encoding": "decimal_string",
@@ -290,6 +433,10 @@ impl AgentSession {
     }
 
     async fn plan(&self, sql: &str) -> Result<DataFrame, AgentError> {
+        Self::plan_in_context(&self.engine.ctx, sql).await
+    }
+
+    async fn plan_in_context(ctx: &SessionContext, sql: &str) -> Result<DataFrame, AgentError> {
         if sql.trim().is_empty() || sql.len() > MAX_SQL_BYTES {
             return Err(AgentError::new(
                 "invalid_request",
@@ -313,7 +460,7 @@ impl AgentSession {
             .with_allow_ddl(false)
             .with_allow_dml(false)
             .with_allow_statements(false);
-        let plan = self.engine.ctx.state().create_logical_plan(sql).await?;
+        let plan = ctx.state().create_logical_plan(sql).await?;
         options.verify_plan(&plan).map_err(|_| {
             AgentError::new(
                 "read_only_violation",
@@ -321,11 +468,7 @@ impl AgentSession {
                 "Use only read-only SELECT/VALUES and CTEs.",
             )
         })?;
-        self.engine
-            .ctx
-            .execute_logical_plan(plan)
-            .await
-            .map_err(Into::into)
+        ctx.execute_logical_plan(plan).await.map_err(Into::into)
     }
 
     pub async fn query(&self, request: QueryRequest, explain: bool) -> Result<Value, AgentError> {
@@ -341,9 +484,61 @@ impl AgentSession {
         let started = Instant::now();
         tokio::time::timeout(Duration::from_millis(timeout_ms), async {
             let _permit = self.gate.acquire().await.map_err(|_| AgentError::new("unavailable", "Query service is unavailable.", "Try again later."))?;
-            let df = self.plan(&request.sql).await?;
+            if let Some(branch) = &request.branch {
+                if let Some(table) = demo_ctas_table(&request.sql) {
+                    if explain { return bounded(json!({"ok":true,"plan":"isolated demo branch materialized table","executed":false,"demo":true})); }
+                    let manager = self.branch_manager()?;
+                    let (_, snapshot) = manager.snapshot_view(branch, "sample_events").await.map_err(|_| AgentError::new("branch_error", "Branch snapshot unavailable.", "Check branch name and expiry."))?;
+                    manager.create_table_from_snapshot(branch, &table, &snapshot).await.map_err(|_| AgentError::new("branch_error", "Could not create branch table.", "Check table name and quota."))?;
+                    return bounded(json!({"ok":true,"branch":branch,"executed":true,"operation":"create_table","table":table}));
+                }
+                if let Some((id, event)) = demo_update_event(&request.sql) {
+                    if explain { return bounded(json!({"ok":true,"plan":"isolated demo branch key update","executed":false,"demo":true})); }
+                    let manager = self.branch_manager()?;
+                    let (revision, snapshot) = manager.snapshot_view(branch, "sample_events").await.map_err(|_| AgentError::new("branch_error", "Branch snapshot unavailable.", "Check branch name and expiry."))?;
+                    let mut account = None;
+                    for batch in snapshot.batches() {
+                        let ids = batch.column(0).as_any().downcast_ref::<Int64Array>().ok_or_else(|| AgentError::new("branch_error", "Invalid demo snapshot.", "Try again."))?;
+                        let accounts = batch.column(2).as_any().downcast_ref::<Int64Array>().ok_or_else(|| AgentError::new("branch_error", "Invalid demo snapshot.", "Try again."))?;
+                        for i in 0..batch.num_rows() { if ids.value(i) == id { account = Some(accounts.value(i)); break; } }
+                    }
+                    if let Some(account) = account {
+                        let batch = RecordBatch::try_new(snapshot.schema().clone(), vec![Arc::new(Int64Array::from(vec![id])), Arc::new(StringArray::from(vec![event])), Arc::new(Int64Array::from(vec![account]))]).map_err(crate::errors::IglooError::from)?;
+                        manager.update_rows(branch, "sample_events", revision, batch).await.map_err(|_| AgentError::new("branch_error", "Branch update failed.", "Check key and retry."))?;
+                    }
+                    return bounded(json!({"ok":true,"branch":branch,"executed":true,"operation":"update","affected_rows":usize::from(account.is_some())}));
+                }
+                if let Some((ids, events, accounts)) = demo_insert_values(&request.sql) {
+                    if explain { return bounded(json!({"ok":true,"plan":"isolated demo branch literal insertion","executed":false,"demo":true})); }
+                    let manager = self.branch_manager()?;
+                    let (revision, snapshot) = manager.snapshot_view(branch, "sample_events").await.map_err(|_| AgentError::new("branch_error", "Branch snapshot unavailable.", "Check branch name and expiry."))?;
+                    let batch = RecordBatch::try_new(snapshot.schema().clone(), vec![Arc::new(Int64Array::from(ids)), Arc::new(StringArray::from(events)), Arc::new(Int64Array::from(accounts))]).map_err(crate::errors::IglooError::from)?;
+                    manager.insert_batches(branch, "sample_events", revision, batch).await.map_err(|_| AgentError::new("branch_error", "Branch insert failed.", "Check unique keys and quota."))?;
+                    return bounded(json!({"ok":true,"branch":branch,"executed":true,"operation":"insert"}));
+                }
+                if let Some(id) = demo_delete_key(&request.sql)? {
+                    if explain { return bounded(json!({"ok":true,"plan":"isolated demo branch key deletion","executed":false,"demo":true})); }
+                    let manager = self.branch_manager()?;
+                    let (revision, _) = manager.snapshot_view(branch, "sample_events").await.map_err(|_| AgentError::new("branch_error", "Branch snapshot unavailable.", "Check branch name and expiry."))?;
+                    manager.delete_keys(branch, "sample_events", revision, vec![format!("i:{id}")]).await.map_err(|_| AgentError::new("branch_error", "Branch delete failed.", "Check key and retry."))?;
+                    return bounded(json!({"ok":true,"branch":branch,"executed":true,"operation":"delete"}));
+                }
+            }
+            let df = if let Some(branch) = &request.branch {
+                let (_, snapshot) = self.branch_manager()?.snapshot_view(branch, "sample_events").await.map_err(|_| AgentError::new("branch_error", "Branch snapshot unavailable.", "Check branch name and expiry."))?;
+                let ctx = SessionContext::new();
+                let table = datafusion::datasource::MemTable::try_new(snapshot.schema().clone(), vec![snapshot.batches().to_vec()])?;
+                ctx.register_table("sample_events", Arc::new(table))?;
+                for name in self.branch_manager()?.branch_tables(branch).await.map_err(|_| AgentError::new("branch_error", "Branch catalog unavailable.", "Check branch name and expiry."))? {
+                    if name == "sample_events" { continue; }
+                    let (_, table_snapshot) = self.branch_manager()?.snapshot_view(branch, &name).await.map_err(|_| AgentError::new("branch_error", "Branch table unavailable.", "Check branch name and expiry."))?;
+                    let table = datafusion::datasource::MemTable::try_new(table_snapshot.schema().clone(), vec![table_snapshot.batches().to_vec()])?;
+                    ctx.register_table(name, Arc::new(table))?;
+                }
+                Self::plan_in_context(&ctx, &request.sql).await?
+            } else { self.plan(&request.sql).await? };
             if explain {
-                return bounded(json!({"ok": true, "plan": df.logical_plan().display_indent_schema().to_string(), "executed": false, "demo": self.demo}));
+                return bounded(json!({"ok": true, "plan": df.logical_plan().display_indent_schema().to_string(), "executed": false, "demo": self.demo, "result_row_bound": max_rows, "cost_estimate": null, "cost_note": "Upstream cost and scan rows are not estimated."}));
             }
             self.execute_bounded(df, max_rows, started).await
         }).await.map_err(|_| AgentError::new("timeout", "Query exceeded its time budget.", "Use filters, fewer columns, or an aggregate; upstream PostgreSQL work may continue."))?
@@ -739,6 +934,154 @@ impl AgentSession {
     }
 }
 
+/// Accept a plain demo snapshot copy under a new, unqualified table name.
+fn demo_ctas_table(sql: &str) -> Option<String> {
+    if sql.is_empty() || sql.len() > MAX_SQL_BYTES {
+        return None;
+    }
+    let statements = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
+    let [Statement::CreateTable(create)] = statements.as_slice() else {
+        return None;
+    };
+    let query = create.query.as_ref()?;
+    let name = create.name.to_string();
+    if name == "sample_events"
+        || crate::config::validate_source_name(&name).is_err()
+        || query.to_string() != "SELECT * FROM sample_events"
+        || statements[0].to_string() != format!("CREATE TABLE {name} AS {query}")
+    {
+        return None;
+    }
+    Some(name)
+}
+
+/// Update only the event literal of a demo row selected by its integer key.
+fn demo_update_event(sql: &str) -> Option<(i64, Option<String>)> {
+    use datafusion::sql::sqlparser::ast::{Expr, Value as SqlValue};
+    if sql.is_empty() || sql.len() > MAX_SQL_BYTES {
+        return None;
+    }
+    let statements = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
+    let [Statement::Update(update)] = statements.as_slice() else {
+        return None;
+    };
+    let [assignment] = update.assignments.as_slice() else {
+        return None;
+    };
+    let selection = update.selection.as_ref()?;
+    if assignment.target.to_string() != "event"
+        || statements[0].to_string()
+            != format!("UPDATE sample_events SET {assignment} WHERE {selection}")
+    {
+        return None;
+    }
+    let Expr::Value(value) = &assignment.value else {
+        return None;
+    };
+    let event = match &value.value {
+        SqlValue::SingleQuotedString(s) => Some(s.clone()),
+        SqlValue::Null => None,
+        _ => return None,
+    };
+    let id = demo_delete_key(&format!("DELETE FROM sample_events WHERE {selection}")).ok()??;
+    Some((id, event))
+}
+
+type DemoInsertRows = (Vec<i64>, Vec<Option<String>>, Vec<i64>);
+
+/// Accept only literal VALUES for the fixed demo schema; no SQL expression is evaluated.
+fn demo_insert_values(sql: &str) -> Option<DemoInsertRows> {
+    use datafusion::sql::sqlparser::ast::{Expr, SetExpr, Value as SqlValue};
+    if sql.is_empty() || sql.len() > MAX_SQL_BYTES {
+        return None;
+    }
+    let statements = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
+    let [Statement::Insert(insert)] = statements.as_slice() else {
+        return None;
+    };
+    let source = insert.source.as_ref()?;
+    let SetExpr::Values(values) = source.body.as_ref() else {
+        return None;
+    };
+    if source.to_string() != values.to_string()
+        || statements[0].to_string() != format!("INSERT INTO sample_events {values}")
+        || values.rows.is_empty()
+    {
+        return None;
+    }
+    let parse_int = |expr: &Expr| -> Option<i64> {
+        let Expr::Value(v) = expr else {
+            return None;
+        };
+        let SqlValue::Number(n, _) = &v.value else {
+            return None;
+        };
+        n.to_string().parse().ok()
+    };
+    let mut ids = Vec::new();
+    let mut events = Vec::new();
+    let mut accounts = Vec::new();
+    for row in &values.rows {
+        if row.len() != 3 {
+            return None;
+        }
+        ids.push(parse_int(&row[0])?);
+        accounts.push(parse_int(&row[2])?);
+        let Expr::Value(event) = &row[1] else {
+            return None;
+        };
+        events.push(match &event.value {
+            SqlValue::SingleQuotedString(s) => Some(s.clone()),
+            SqlValue::Null => None,
+            _ => return None,
+        });
+    }
+    Some((ids, events, accounts))
+}
+
+/// Only an exact demo-table primary-key deletion is accepted; all other SQL
+/// continues through the read-only planner.
+fn demo_delete_key(sql: &str) -> Result<Option<i64>, AgentError> {
+    use datafusion::sql::sqlparser::ast::{BinaryOperator, Expr, Value as SqlValue};
+    if sql.trim().is_empty() || sql.len() > MAX_SQL_BYTES {
+        return Ok(None);
+    }
+    let Ok(statements) = Parser::parse_sql(&GenericDialect {}, sql) else {
+        return Ok(None);
+    };
+    let [Statement::Delete(delete)] = statements.as_slice() else {
+        return Ok(None);
+    };
+    if delete.from.to_string() != "FROM sample_events"
+        || !delete.tables.is_empty()
+        || delete.using.is_some()
+        || delete.returning.is_some()
+        || delete.output.is_some()
+        || !delete.order_by.is_empty()
+        || delete.limit.is_some()
+    {
+        return Ok(None);
+    }
+    let Some(Expr::BinaryOp {
+        left,
+        op: BinaryOperator::Eq,
+        right,
+    }) = &delete.selection
+    else {
+        return Ok(None);
+    };
+    let (Expr::Identifier(column), Expr::Value(value)) = (left.as_ref(), right.as_ref()) else {
+        return Ok(None);
+    };
+    if column.value != "id" || column.quote_style.is_some() {
+        return Ok(None);
+    }
+    let SqlValue::Number(number, _) = &value.value else {
+        return Ok(None);
+    };
+    Ok(number.to_string().parse::<i64>().ok())
+}
+
 fn validate_limits(rows: usize, timeout: u64) -> Result<(), AgentError> {
     if !(1..=MAX_ROWS).contains(&rows) || !(1..=MAX_TIMEOUT_MS).contains(&timeout) {
         return Err(invalid_semantic(
@@ -946,6 +1289,345 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn demo_branch_metadata_is_explicitly_not_sql_routing() {
+        let session = AgentSession::demo().unwrap();
+        let created = session
+            .branch_create("trial".into(), None, None, None)
+            .await
+            .unwrap();
+        assert!(created["scope"]
+            .as_str()
+            .unwrap()
+            .contains("primary-key UPDATE/DELETE"));
+        assert_eq!(
+            session.branch_list().await.unwrap()["branches"][0]["name"],
+            "trial"
+        );
+        assert_eq!(
+            session.branch_diff("trial").await.unwrap()["tables"][0]["inserted_rows"],
+            0
+        );
+        let request: QueryRequest = serde_json::from_value(
+            json!({"sql":"SELECT count(*) AS n FROM sample_events", "branch":"trial"}),
+        )
+        .unwrap();
+        assert_eq!(
+            session.query(request, false).await.unwrap()["rows"][0]["n"],
+            "4"
+        );
+        let request: QueryRequest =
+            serde_json::from_value(json!({"sql":"DELETE FROM sample_events", "branch":"trial"}))
+                .unwrap();
+        assert_eq!(
+            session.query(request, false).await.unwrap_err().code,
+            "read_only_violation"
+        );
+        session.branch_drop("trial").await.unwrap();
+        assert_eq!(session.branch_list().await.unwrap()["branches"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn demo_branch_delete_is_isolated() {
+        let session = AgentSession::demo().unwrap();
+        session
+            .branch_create("one".into(), None, None, None)
+            .await
+            .unwrap();
+        session
+            .branch_create("two".into(), None, None, None)
+            .await
+            .unwrap();
+        let req = |sql: &str, branch: Option<&str>| QueryRequest {
+            sql: sql.into(),
+            branch: branch.map(str::to_owned),
+            max_rows: None,
+            timeout_ms: None,
+        };
+        session
+            .query(
+                req("DELETE FROM sample_events WHERE id = 1", Some("one")),
+                false,
+            )
+            .await
+            .unwrap();
+        for (branch, expected) in [(Some("one"), "3"), (Some("two"), "4"), (None, "4")] {
+            assert_eq!(
+                session
+                    .query(
+                        req("SELECT count(*) AS n FROM sample_events", branch),
+                        false
+                    )
+                    .await
+                    .unwrap()["rows"][0]["n"],
+                expected
+            );
+        }
+        assert_eq!(
+            session
+                .query(req("DELETE FROM sample_events WHERE id = 1", None), false)
+                .await
+                .unwrap_err()
+                .code,
+            "read_only_violation"
+        );
+        assert_eq!(
+            session
+                .query(
+                    req(
+                        "DELETE FROM sample_events WHERE id = 2; SELECT 1",
+                        Some("one")
+                    ),
+                    false
+                )
+                .await
+                .unwrap_err()
+                .code,
+            "read_only_violation"
+        );
+    }
+
+    #[tokio::test]
+    async fn demo_branch_insert_is_isolated() {
+        let session = AgentSession::demo().unwrap();
+        session
+            .branch_create("one".into(), None, None, None)
+            .await
+            .unwrap();
+        session
+            .branch_create("two".into(), None, None, None)
+            .await
+            .unwrap();
+        let req = |sql: &str, branch: Option<&str>| QueryRequest {
+            sql: sql.into(),
+            branch: branch.map(str::to_owned),
+            max_rows: None,
+            timeout_ms: None,
+        };
+        session
+            .query(
+                req(
+                    "INSERT INTO sample_events VALUES (5, 'safe', 7)",
+                    Some("one"),
+                ),
+                false,
+            )
+            .await
+            .unwrap();
+        for (branch, expected) in [(Some("one"), "5"), (Some("two"), "4"), (None, "4")] {
+            assert_eq!(
+                session
+                    .query(
+                        req("SELECT count(*) AS n FROM sample_events", branch),
+                        false
+                    )
+                    .await
+                    .unwrap()["rows"][0]["n"],
+                expected
+            );
+        }
+        assert_eq!(session.query(req("INSERT INTO sample_events VALUES (6, 'bad', 7); DELETE FROM sample_events WHERE id=1", Some("one")), false).await.unwrap_err().code, "read_only_violation");
+        assert_eq!(
+            session
+                .query(
+                    req("INSERT INTO sample_events VALUES (6, 'bad', 7)", None),
+                    false
+                )
+                .await
+                .unwrap_err()
+                .code,
+            "read_only_violation"
+        );
+    }
+
+    #[tokio::test]
+    async fn demo_branch_update_is_isolated() {
+        let session = AgentSession::demo().unwrap();
+        session
+            .branch_create("one".into(), None, None, None)
+            .await
+            .unwrap();
+        session
+            .branch_create("two".into(), None, None, None)
+            .await
+            .unwrap();
+        let req = |sql: &str, branch: Option<&str>| QueryRequest {
+            sql: sql.into(),
+            branch: branch.map(str::to_owned),
+            max_rows: None,
+            timeout_ms: None,
+        };
+        session
+            .query(
+                req(
+                    "UPDATE sample_events SET event = 'changed' WHERE id = 1",
+                    Some("one"),
+                ),
+                false,
+            )
+            .await
+            .unwrap();
+        for (branch, expected) in [
+            (Some("one"), "changed"),
+            (Some("two"), "signup"),
+            (None, "signup"),
+        ] {
+            assert_eq!(
+                session
+                    .query(
+                        req("SELECT event FROM sample_events WHERE id = 1", branch),
+                        false
+                    )
+                    .await
+                    .unwrap()["rows"][0]["event"],
+                expected
+            );
+        }
+        assert_eq!(
+            session
+                .query(
+                    req("UPDATE sample_events SET event = 'x' WHERE id = 1", None),
+                    false
+                )
+                .await
+                .unwrap_err()
+                .code,
+            "read_only_violation"
+        );
+        assert_eq!(
+            session
+                .query(
+                    req("UPDATE sample_events SET id = 7 WHERE id = 1", Some("one")),
+                    false
+                )
+                .await
+                .unwrap_err()
+                .code,
+            "read_only_violation"
+        );
+    }
+
+    #[tokio::test]
+    async fn demo_branch_ctas_is_isolated() {
+        let session = AgentSession::demo().unwrap();
+        session
+            .branch_create("one".into(), None, None, None)
+            .await
+            .unwrap();
+        session
+            .branch_create("two".into(), None, None, None)
+            .await
+            .unwrap();
+        let req = |sql: &str, branch: Option<&str>| QueryRequest {
+            sql: sql.into(),
+            branch: branch.map(str::to_owned),
+            max_rows: None,
+            timeout_ms: None,
+        };
+        session
+            .query(
+                req(
+                    "CREATE TABLE copied AS SELECT * FROM sample_events",
+                    Some("one"),
+                ),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            session
+                .query(req("SELECT count(*) AS n FROM copied", Some("one")), false)
+                .await
+                .unwrap()["rows"][0]["n"],
+            "4"
+        );
+        assert!(session
+            .query(req("SELECT * FROM copied", Some("two")), false)
+            .await
+            .is_err());
+        assert!(session
+            .query(req("SELECT * FROM copied", None), false)
+            .await
+            .is_err());
+        assert_eq!(
+            session
+                .query(
+                    req(
+                        "CREATE TABLE sample_events AS SELECT * FROM sample_events",
+                        Some("one")
+                    ),
+                    false
+                )
+                .await
+                .unwrap_err()
+                .code,
+            "read_only_violation"
+        );
+        assert_eq!(
+            session
+                .query(
+                    req(
+                        "CREATE EXTERNAL TABLE copied AS SELECT * FROM sample_events",
+                        Some("one")
+                    ),
+                    false
+                )
+                .await
+                .unwrap_err()
+                .code,
+            "invalid_sql"
+        );
+        assert_eq!(
+            session
+                .query(
+                    req("CREATE TABLE copied AS SELECT * FROM sample_events", None),
+                    false
+                )
+                .await
+                .unwrap_err()
+                .code,
+            "read_only_violation"
+        );
+    }
+
+    #[tokio::test]
+    async fn branch_initialization_requires_private_demo_snapshot() {
+        let forged = AgentSession::new(
+            DataFusionEngine {
+                ctx: SessionContext::new(),
+            },
+            true,
+        );
+        assert_eq!(
+            forged
+                .branch_create("bad".into(), None, None, None)
+                .await
+                .unwrap_err()
+                .code,
+            "branch_unavailable"
+        );
+        let session = AgentSession::demo().unwrap();
+        session
+            .engine
+            .ctx
+            .deregister_table("sample_events")
+            .unwrap();
+        session
+            .branch_create("safe".into(), None, None, None)
+            .await
+            .unwrap();
+        let request = QueryRequest {
+            sql: "SELECT count(*) AS n FROM sample_events".into(),
+            branch: Some("safe".into()),
+            max_rows: None,
+            timeout_ms: None,
+        };
+        assert_eq!(
+            session.query(request, false).await.unwrap()["rows"][0]["n"],
+            "4"
+        );
+    }
+
+    #[tokio::test]
     async fn demo_semantic_query() {
         let session = AgentSession::demo_with_ontology().await.unwrap();
         let request: EntityQueryRequest = serde_json::from_value(json!({"object":"OhlcvCandle", "select":["symbol"], "metrics":["avg_close"], "group_by":["symbol"], "filters":[{"property":"symbol","op":"is_a","value":"SmartContractPlatform"}]})).unwrap();
@@ -1036,6 +1718,7 @@ sensitivity = "pii"
         let result = session
             .query(
                 QueryRequest {
+                    branch: None,
                     sql: "SELECT id, secret AS alias FROM ontology.event ORDER BY id".into(),
                     max_rows: Some(10),
                     timeout_ms: None,
@@ -1046,9 +1729,9 @@ sensitivity = "pii"
             .unwrap();
         assert_eq!(result["rows"][0]["id"], "1");
         assert_eq!(result["rows"][0]["alias"], "[REDACTED]");
-        let scalar = session.query(QueryRequest { sql: "SELECT (SELECT concat(secret, '') FROM ontology.event ORDER BY id LIMIT 1) AS derived".into(), max_rows: None, timeout_ms: None }, false).await.unwrap();
+        let scalar = session.query(QueryRequest { branch: None, sql: "SELECT (SELECT concat(secret, '') FROM ontology.event ORDER BY id LIMIT 1) AS derived".into(), max_rows: None, timeout_ms: None }, false).await.unwrap();
         assert_eq!(scalar["rows"][0]["derived"], "[REDACTED]");
-        let window = session.query(QueryRequest { sql: "SELECT id, first_value(concat(secret, '')) OVER (ORDER BY id) AS derived FROM ontology.event ORDER BY id".into(), max_rows: None, timeout_ms: None }, false).await.unwrap();
+        let window = session.query(QueryRequest { branch: None, sql: "SELECT id, first_value(concat(secret, '')) OVER (ORDER BY id) AS derived FROM ontology.event ORDER BY id".into(), max_rows: None, timeout_ms: None }, false).await.unwrap();
         assert_eq!(window["rows"][0]["id"], "1");
         assert_eq!(window["rows"][0]["derived"], "[REDACTED]");
     }
@@ -1058,6 +1741,7 @@ sensitivity = "pii"
         let session = AgentSession::demo().unwrap();
         let permit = session.gate.acquire().await.unwrap();
         let request = QueryRequest {
+            branch: None,
             sql: "SELECT 1 AS n".into(),
             max_rows: None,
             timeout_ms: Some(5),
