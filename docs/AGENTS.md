@@ -138,8 +138,9 @@ unsupported table features are rejected. Review and apply the script separately
 with stop-on-error enabled; proposing does not modify main. The original source
 binding is checked after restart, and a changed target fails closed. Branch
 query outputs, diff samples, and review snapshots mask classified PII while
-preserving explicit nulls. A review containing classified PII cannot produce
-a promotion script. Multi-table promotion and other source types remain
+preserving explicit nulls. Classifications are recorded when branch tables are
+captured, so recreate a branch to apply updated ontology classifications. A
+review containing classified PII cannot produce a promotion script. Multi-table promotion and other source types remain
 unsupported. These constraints do not constitute general writable federation
 or tenant isolation.
 
