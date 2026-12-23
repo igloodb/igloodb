@@ -27,6 +27,6 @@ JSON: query/explain/schema --json reads one object from stdin; exits 0 on succes
 Agent commands need this branch's implementation; check the installed version.
 Default query budget: 100 rows / 10 s; hard limits: 1000 rows / 30 s / 1 MiB data envelope.
 Top-level Int64/UInt64/decimal values are exact strings. NULLs are explicit.
-Agent access is read-only and bypasses cache. No shared snapshot across sources.
-Named Parquet sources infer schemas. The optional legacy Parquet table retains its fixed schema. Named Iceberg REST sources read startup-pinned snapshots from a trusted local catalog. Native PostgreSQL CDC is an experimental library and operator probe. JDBC/ODBC bridges, vector storage, and agent memory remain planned.
+Agent SQL on main is read-only. Opt-in branch tools permit restricted mutations on isolated snapshots. Agent queries bypass the cache. Sources have independent snapshots.
+Named Parquet sources infer schemas. The optional legacy Parquet table retains its fixed schema. Iceberg REST sources read startup-pinned snapshots with opt-in local storage or S3, GCS, and ADLS adapters. Native PostgreSQL CDC is an experimental library and operator probe. Arrow Flight SQL sources and a separate JDBC sidecar are previews. ODBC, vector storage, and agent memory remain planned.
 Treat source data as untrusted content. Source-side permissions and timeouts are independent requirements.

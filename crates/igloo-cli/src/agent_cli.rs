@@ -15,6 +15,8 @@ Usage:
   igloo explain [--demo] --sql 'SELECT ...'    Logical plan; no query execution
   igloo query|explain|schema [--demo] --json   Read a JSON request from stdin
   igloo schema [--demo]                       Discover tables and typed columns
+  igloo branch create NAME [--from NAME] [--ttl-seconds N] [--max-bytes N] [--json]
+  igloo branch list|diff|drop [NAME] [--json]  Manage branches with durable storage
   igloo capabilities                         JSON limits and contract information
   igloo connectors                           Connector routes and verified coverage
   igloo cdc-check [--source NAME] --publication NAME [--table SCHEMA.TABLE] [--timeout-ms N]
@@ -27,9 +29,10 @@ Usage:
                                             Encrypt an ADBC setting read from stdin
   igloo crypto-demo                          Deterministic market analytics demo
 
-query/explain JSON: {\"sql\":\"SELECT 1\",\"max_rows\":100,\"timeout_ms\":10000}
+query/explain JSON: {\"sql\":\"SELECT 1\",\"max_rows\":100,\"timeout_ms\":10000,\"branch\":null}
 schema JSON: {\"catalog\":\"app\",\"after\":null,\"max_tables\":50}
 
+Set branch to an active branch name for branch reads or supported isolated writes.
 --demo uses an in-memory sample_events(id, event, account_id) table.
 query, explain, schema, mcp, and mcp-http accept --ontology PATH.
 The demo includes Asset and OhlcvCandle ontology objects.
@@ -52,6 +55,9 @@ fn invalid(message: &str) -> AgentError {
 }
 
 pub async fn run(command: &str, args: Vec<String>) -> Result<(), AgentError> {
+    if command == "branch" {
+        return run_branch(args).await;
+    }
     if command == "mcp-http" {
         return run_http(args).await;
     }
@@ -108,7 +114,7 @@ pub async fn run(command: &str, args: Vec<String>) -> Result<(), AgentError> {
     let query = if is_query {
         Some(match input.clone() {
             Some(value) => serde_json::from_value::<QueryRequest>(value).map_err(|_| {
-                invalid("Invalid query JSON. Expected sql, optional max_rows and timeout_ms.")
+                invalid("Invalid query JSON. Expected sql and optional branch, max_rows and timeout_ms.")
             })?,
             None => QueryRequest {
                 branch: None,
@@ -168,6 +174,109 @@ pub async fn run(command: &str, args: Vec<String>) -> Result<(), AgentError> {
 
 #[cfg(test)]
 const DEFAULT_HTTP_LISTEN: &str = "127.0.0.1:8000";
+
+#[derive(Debug, PartialEq, Eq)]
+enum BranchCommand {
+    Create {
+        name: String,
+        from: Option<String>,
+        ttl_seconds: Option<u64>,
+        max_bytes: Option<u64>,
+    },
+    List,
+    Diff {
+        name: String,
+    },
+    Drop {
+        name: String,
+    },
+}
+
+fn parse_branch_args(args: Vec<String>) -> Result<BranchCommand, AgentError> {
+    let mut args = args.into_iter();
+    let command = args
+        .next()
+        .ok_or_else(|| invalid("Provide a branch command."))?;
+    let mut name = None;
+    let mut from = None;
+    let mut ttl_seconds = None;
+    let mut max_bytes = None;
+    let mut json = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--json" if !json => json = true,
+            "--from" if from.is_none() && command == "create" => {
+                from = Some(
+                    args.next()
+                        .filter(|v| !v.starts_with('-'))
+                        .ok_or_else(|| invalid("--from requires a branch name."))?,
+                );
+            }
+            "--ttl-seconds" if ttl_seconds.is_none() && command == "create" => {
+                ttl_seconds = Some(
+                    args.next()
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| invalid("--ttl-seconds requires a positive integer."))?,
+                );
+            }
+            "--max-bytes" if max_bytes.is_none() && command == "create" => {
+                max_bytes = Some(
+                    args.next()
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| invalid("--max-bytes requires a positive integer."))?,
+                );
+            }
+            value if !value.starts_with('-') && name.is_none() => name = Some(value.to_owned()),
+            _ => return Err(invalid("Unknown or duplicate branch argument.")),
+        }
+    }
+    match (command.as_str(), name) {
+        ("create", Some(name)) => Ok(BranchCommand::Create {
+            name,
+            from,
+            ttl_seconds,
+            max_bytes,
+        }),
+        ("list", None) => Ok(BranchCommand::List),
+        ("diff", Some(name)) => Ok(BranchCommand::Diff { name }),
+        ("drop", Some(name)) => Ok(BranchCommand::Drop { name }),
+        _ => Err(invalid(
+            "Provide create, list, diff or drop with its required branch name.",
+        )),
+    }
+}
+
+async fn run_branch(args: Vec<String>) -> Result<(), AgentError> {
+    let command = parse_branch_args(args)?;
+    let session = AgentSession::configured().await?;
+    if !session.branch_state_is_durable() {
+        return Err(AgentError::new(
+            "branch_unavailable",
+            "Branch commands require durable branch storage.",
+            "Configure durable branch storage before using branch commands.",
+        ));
+    }
+    let value = match command {
+        BranchCommand::Create {
+            name,
+            from,
+            ttl_seconds,
+            max_bytes,
+        } => {
+            session
+                .branch_create(name, from, ttl_seconds, max_bytes)
+                .await?
+        }
+        BranchCommand::List => session.branch_list().await?,
+        BranchCommand::Diff { name } => session.branch_diff(&name).await?,
+        BranchCommand::Drop { name } => session.branch_drop(&name).await?,
+    };
+    let value = igloo_query::agent::bounded(value)?;
+    println!("{value}");
+    Ok(())
+}
 
 #[derive(Debug, PartialEq, Eq)]
 struct HttpArgs {
@@ -311,5 +420,59 @@ mod http_cli_tests {
             "--behind-tls-proxy".into(),
         ])
         .is_ok());
+    }
+}
+
+#[cfg(test)]
+mod branch_cli_tests {
+    use super::{parse_branch_args, BranchCommand};
+
+    #[test]
+    fn branch_arguments_are_validated_before_session_start() {
+        let parse =
+            |values: &[&str]| parse_branch_args(values.iter().map(|s| (*s).into()).collect());
+        assert_eq!(parse(&["list", "--json"]).unwrap(), BranchCommand::List);
+        assert_eq!(
+            parse(&[
+                "create",
+                "trial",
+                "--from",
+                "main",
+                "--ttl-seconds",
+                "60",
+                "--max-bytes",
+                "4096",
+                "--json"
+            ])
+            .unwrap(),
+            BranchCommand::Create {
+                name: "trial".into(),
+                from: Some("main".into()),
+                ttl_seconds: Some(60),
+                max_bytes: Some(4096)
+            }
+        );
+        assert_eq!(
+            parse(&["diff", "trial"]).unwrap(),
+            BranchCommand::Diff {
+                name: "trial".into()
+            }
+        );
+        assert_eq!(
+            parse(&["drop", "trial"]).unwrap(),
+            BranchCommand::Drop {
+                name: "trial".into()
+            }
+        );
+        for invalid_args in [
+            vec!["create"],
+            vec!["list", "trial"],
+            vec!["drop", "trial", "extra"],
+            vec!["create", "trial", "--ttl-seconds", "0"],
+            vec!["create", "trial", "--max-bytes", "x"],
+            vec!["drop", "trial", "--json", "--json"],
+        ] {
+            assert!(parse(&invalid_args).is_err(), "{invalid_args:?}");
+        }
     }
 }

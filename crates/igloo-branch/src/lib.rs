@@ -1,6 +1,8 @@
 //! Branch metadata contracts.
 
-#[derive(Debug, Clone)]
+pub mod postgres_promotion;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct BranchMeta {
     pub name: String,
     pub parent: String,
@@ -10,7 +12,7 @@ pub struct BranchMeta {
     pub mode: BranchMode,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum BranchMode {
     IcebergRef { snapshot_id: i64 },
     FederatedOverlay,
@@ -41,13 +43,38 @@ use std::{
 };
 use tokio::sync::Mutex;
 
+const PII_FIELD_METADATA: &str = "igloo.ontology.sensitivity";
+pub const PII_REDACTION: &str = "[REDACTED]";
+
+pub fn is_pii_field(field: &datafusion::arrow::datatypes::Field) -> bool {
+    field
+        .metadata()
+        .get(PII_FIELD_METADATA)
+        .is_some_and(|value| value == "pii")
+}
+
 type TableLockMap = HashMap<(String, String), Arc<Mutex<()>>>;
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct Manifest {
+    meta: BranchMeta,
+    tables: HashMap<String, (String, bool)>,
+    #[serde(default)]
+    deleting: bool,
+    #[serde(default)]
+    initializing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_binding: Option<String>,
+}
+
 type LocalTableMap = HashMap<(String, String), (datafusion::arrow::datatypes::SchemaRef, String)>;
 
 /// A process-local registry. One manager must exclusively own a given store prefix.
 pub struct BranchManager {
     store: Arc<dyn OverlayStore>,
+    durable: bool,
+    manifests: Mutex<HashMap<String, Manifest>>,
     branches: Mutex<HashMap<String, BranchMeta>>,
+    initializing: Mutex<std::collections::HashSet<String>>,
     table_locks: Mutex<TableLockMap>,
     table_keys: Mutex<HashMap<(String, String), String>>,
     local_tables: Mutex<LocalTableMap>,
@@ -67,7 +94,10 @@ impl BranchManager {
     pub fn new(store: Arc<dyn OverlayStore>) -> Arc<Self> {
         let manager = Arc::new(Self {
             store,
+            durable: false,
+            manifests: Mutex::new(HashMap::new()),
             branches: Mutex::new(HashMap::new()),
+            initializing: Mutex::new(std::collections::HashSet::new()),
             table_locks: Mutex::new(HashMap::new()),
             table_keys: Mutex::new(HashMap::new()),
             local_tables: Mutex::new(HashMap::new()),
@@ -76,6 +106,212 @@ impl BranchManager {
             let _ = manager.start_gc(Duration::from_secs(60));
         }
         manager
+    }
+    /// Recover a store prefix owned exclusively by this manager. Incomplete or
+    /// inconsistent records fail closed; no source writes are performed.
+    pub async fn open_durable(store: Arc<dyn OverlayStore>) -> Result<Arc<Self>> {
+        let mut branches = HashMap::new();
+        let mut manifests = HashMap::new();
+        let mut keys = HashMap::new();
+        let mut local = HashMap::new();
+        for (name, bytes) in store.load_branch_metadata().await? {
+            let mut manifest: Manifest = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+            if name != manifest.meta.name
+                || manifest.meta.parent != "main"
+                || manifest.meta.max_bytes == 0
+            {
+                return Err(invalid());
+            }
+            if manifest.initializing && !manifest.deleting {
+                manifest.deleting = true;
+                let data = serde_json::to_vec(&manifest).map_err(|_| invalid())?;
+                store.save_branch_metadata(&name, data, u64::MAX).await?;
+            }
+            if manifest.deleting {
+                store.drop_branch(&name).await?;
+                continue;
+            }
+            if manifest
+                .meta
+                .created_at_epoch_s
+                .saturating_add(manifest.meta.ttl_seconds)
+                <= now()?
+            {
+                // Persist intent before GC removes any objects, so a restart can finish it.
+                manifest.deleting = true;
+                let data = serde_json::to_vec(&manifest).map_err(|_| invalid())?;
+                store.save_branch_metadata(&name, data, u64::MAX).await?;
+                store.drop_branch(&name).await?;
+                continue;
+            }
+            let mut touched = store.touched_tables(&name).await?;
+            touched.sort();
+            let mut expected: Vec<_> = manifest.tables.keys().cloned().collect();
+            expected.sort();
+            if touched
+                .iter()
+                .any(|table| !manifest.tables.contains_key(table))
+            {
+                return Err(invalid());
+            }
+            let missing: Vec<_> = expected
+                .iter()
+                .filter(|table| !touched.contains(table))
+                .cloned()
+                .collect();
+            // An absent branch-local table is an uncommitted create intent. No
+            // data was published, so removing that intent is safe. Missing base
+            // tables remain ambiguous and must not expose an incomplete branch.
+            if missing.iter().any(|table| !manifest.tables[table].1) {
+                return Err(invalid());
+            }
+            if !missing.is_empty() {
+                for table in missing {
+                    manifest.tables.remove(&table);
+                }
+                let data = serde_json::to_vec(&manifest).map_err(|_| invalid())?;
+                store
+                    .save_branch_metadata(&name, data, manifest.meta.max_bytes)
+                    .await?;
+            }
+            for (table, (key, is_local)) in &manifest.tables {
+                let changes = store.load_ordered(&name, table).await?;
+                let Some(igloo_storage::overlay::OrderedMutation::Initialize { before, .. }) =
+                    changes.first()
+                else {
+                    return Err(invalid());
+                };
+                if changes
+                    .iter()
+                    .skip(1)
+                    .any(|v| !matches!(v, igloo_storage::overlay::OrderedMutation::Replace { .. }))
+                {
+                    return Err(invalid());
+                }
+                let after = match changes.last() {
+                    Some(igloo_storage::overlay::OrderedMutation::Initialize { after, .. })
+                    | Some(igloo_storage::overlay::OrderedMutation::Replace { after }) => after,
+                    _ => return Err(invalid()),
+                };
+                if before.schema() != after.schema() {
+                    return Err(invalid());
+                }
+                TrustedMemorySnapshot::try_new(after.schema(), vec![after.clone()], key.clone())?;
+                let id = (name.clone(), table.clone());
+                keys.insert(id.clone(), key.clone());
+                if *is_local {
+                    local.insert(id, (after.schema(), key.clone()));
+                }
+            }
+            branches.insert(name.clone(), manifest.meta.clone());
+            manifests.insert(name, manifest);
+        }
+        let manager = Arc::new(Self {
+            store,
+            durable: true,
+            manifests: Mutex::new(manifests),
+            branches: Mutex::new(branches),
+            initializing: Mutex::new(std::collections::HashSet::new()),
+            table_locks: Mutex::new(HashMap::new()),
+            table_keys: Mutex::new(keys),
+            local_tables: Mutex::new(local),
+        });
+        let _ = manager.start_gc(Duration::from_secs(60));
+        Ok(manager)
+    }
+    async fn save_manifest(&self, manifest: &Manifest) -> Result<()> {
+        let data = serde_json::to_vec(manifest).map_err(|_| invalid())?;
+        self.store
+            .save_branch_metadata(&manifest.meta.name, data, manifest.meta.max_bytes)
+            .await
+    }
+    async fn mark_deleting(&self, name: &str) -> Result<()> {
+        if !self.durable {
+            return Ok(());
+        }
+        let mut manifests = self.manifests.lock().await;
+        let mut manifest = manifests.get(name).cloned().ok_or_else(invalid)?;
+        manifest.deleting = true;
+        // A deletion marker must remain writable even when the branch is full.
+        let bytes = serde_json::to_vec(&manifest).map_err(|_| invalid())?;
+        self.store
+            .save_branch_metadata(name, bytes, u64::MAX)
+            .await?;
+        manifests.insert(name.to_owned(), manifest);
+        Ok(())
+    }
+    /// Persist an opaque, credential-free source identity for a durable branch.
+    pub async fn bind_source(&self, branch: &str, identity: String) -> Result<()> {
+        if !self.durable
+            || identity.len() != 64
+            || !identity
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
+            return Err(invalid());
+        }
+        let branches = self.branches.lock().await;
+        if !branches.contains_key(branch) {
+            return Err(invalid());
+        }
+        let mut manifests = self.manifests.lock().await;
+        let mut manifest = manifests.get(branch).cloned().ok_or_else(invalid)?;
+        if manifest.source_binding.is_some() {
+            return Err(invalid());
+        }
+        manifest.source_binding = Some(identity);
+        self.save_manifest(&manifest).await?;
+        manifests.insert(branch.to_owned(), manifest);
+        Ok(())
+    }
+    /// Return the recorded identity only for a live durable branch.
+    pub async fn source_binding(&self, branch: &str) -> Result<Option<String>> {
+        let branches = self.branches.lock().await;
+        self.ensure_published(branch).await?;
+        let meta = branches.get(branch).ok_or_else(invalid)?;
+        if meta.created_at_epoch_s.saturating_add(meta.ttl_seconds) <= now()? {
+            return Err(invalid());
+        }
+        Ok(self
+            .manifests
+            .lock()
+            .await
+            .get(branch)
+            .and_then(|m| m.source_binding.clone()))
+    }
+    async fn record_table_intent(
+        &self,
+        meta: &BranchMeta,
+        table: &str,
+        key: &str,
+        local: bool,
+    ) -> Result<()> {
+        if !self.durable {
+            return Ok(());
+        }
+        let mut manifests = self.manifests.lock().await;
+        let mut manifest = manifests.get(&meta.name).cloned().ok_or_else(invalid)?;
+        if manifest
+            .tables
+            .insert(table.into(), (key.into(), local))
+            .is_some()
+        {
+            return Err(invalid());
+        }
+        self.save_manifest(&manifest).await?;
+        manifests.insert(meta.name.clone(), manifest);
+        Ok(())
+    }
+    async fn rollback_table_intent(&self, meta: &BranchMeta, table: &str) -> Result<()> {
+        if !self.durable {
+            return Ok(());
+        }
+        let mut manifests = self.manifests.lock().await;
+        let mut manifest = manifests.get(&meta.name).cloned().ok_or_else(invalid)?;
+        manifest.tables.remove(table);
+        self.save_manifest(&manifest).await?;
+        manifests.insert(meta.name.clone(), manifest);
+        Ok(())
     }
     /// Serializes all table mutations made through this manager.
     pub async fn table_lock(&self, branch: &str, table: &str) -> Arc<Mutex<()>> {
@@ -100,7 +336,13 @@ impl BranchManager {
             }
         }))
     }
-    pub async fn create(&self, mut meta: BranchMeta) -> Result<()> {
+    pub async fn create(&self, meta: BranchMeta) -> Result<()> {
+        self.create_inner(meta, false).await
+    }
+    pub async fn create_initializing(&self, meta: BranchMeta) -> Result<()> {
+        self.create_inner(meta, true).await
+    }
+    async fn create_inner(&self, mut meta: BranchMeta, initializing: bool) -> Result<()> {
         if meta.ttl_seconds == 0 {
             meta.ttl_seconds = 24 * 60 * 60;
         }
@@ -122,7 +364,63 @@ impl BranchManager {
         if branches.contains_key(&meta.name) || self.store.branch_bytes(&meta.name).await? != 0 {
             return Err(invalid());
         }
+        if self.durable {
+            let manifest = Manifest {
+                meta: meta.clone(),
+                tables: HashMap::new(),
+                deleting: false,
+                initializing,
+                source_binding: None,
+            };
+            self.save_manifest(&manifest).await?;
+            self.manifests
+                .lock()
+                .await
+                .insert(meta.name.clone(), manifest);
+        }
+        if initializing {
+            self.initializing.lock().await.insert(meta.name.clone());
+        }
         branches.insert(meta.name.clone(), meta);
+        Ok(())
+    }
+    /// Publish an initialized branch only after its complete manifest has been saved.
+    pub async fn finish_initialization(&self, branch: &str) -> Result<()> {
+        let branches = self.branches.lock().await;
+        let meta = branches.get(branch).ok_or_else(invalid)?;
+        if meta.created_at_epoch_s.saturating_add(meta.ttl_seconds) <= now()? {
+            return Err(invalid());
+        }
+        let mut pending = self.initializing.lock().await;
+        if !pending.contains(branch) {
+            return Err(invalid());
+        }
+        if !self
+            .table_keys
+            .lock()
+            .await
+            .keys()
+            .any(|(name, _)| name == branch)
+        {
+            return Err(invalid());
+        }
+        if self.durable {
+            let mut manifests = self.manifests.lock().await;
+            let mut manifest = manifests.get(branch).cloned().ok_or_else(invalid)?;
+            if !manifest.initializing || manifest.tables.is_empty() {
+                return Err(invalid());
+            }
+            manifest.initializing = false;
+            self.save_manifest(&manifest).await?;
+            manifests.insert(branch.to_owned(), manifest);
+        }
+        pending.remove(branch);
+        Ok(())
+    }
+    async fn ensure_published(&self, branch: &str) -> Result<()> {
+        if self.initializing.lock().await.contains(branch) {
+            return Err(invalid());
+        }
         Ok(())
     }
     /// Atomically initializes a table from two validated owned snapshots.
@@ -150,7 +448,10 @@ impl BranchManager {
             datafusion::arrow::compute::concat_batches(&before.schema, &before.batches)?;
         let after_batch =
             datafusion::arrow::compute::concat_batches(&after.schema, &after.batches)?;
-        self.store
+        self.record_table_intent(meta, table, &before.key_column, false)
+            .await?;
+        let result = self
+            .store
             .append_ordered(
                 branch,
                 table,
@@ -160,7 +461,11 @@ impl BranchManager {
                 },
                 meta.max_bytes,
             )
-            .await?;
+            .await;
+        if let Err(error) = result {
+            self.rollback_table_intent(meta, table).await?;
+            return Err(error);
+        }
         self.table_keys.lock().await.insert(
             (branch.to_owned(), table.to_owned()),
             before.key_column.clone(),
@@ -178,6 +483,7 @@ impl BranchManager {
         let lock = self.table_lock(branch, table).await;
         let _guard = lock.lock().await;
         let branches = self.branches.lock().await;
+        self.ensure_published(branch).await?;
         let meta = branches.get(branch).ok_or_else(invalid)?;
         if meta.created_at_epoch_s.saturating_add(meta.ttl_seconds) <= now()?
             || !matches!(meta.mode, BranchMode::FederatedOverlay)
@@ -226,6 +532,7 @@ impl BranchManager {
         let lock = self.table_lock(branch, table).await;
         let _guard = lock.lock().await;
         let branches = self.branches.lock().await;
+        self.ensure_published(branch).await?;
         let meta = branches.get(branch).ok_or_else(invalid)?;
         if meta.created_at_epoch_s.saturating_add(meta.ttl_seconds) <= now()?
             || !matches!(meta.mode, BranchMode::FederatedOverlay)
@@ -242,14 +549,21 @@ impl BranchManager {
             datafusion::arrow::record_batch::RecordBatch::new_empty(snapshot.schema.clone());
         let after =
             datafusion::arrow::compute::concat_batches(&snapshot.schema, &snapshot.batches)?;
-        self.store
+        self.record_table_intent(meta, table, &snapshot.key_column, true)
+            .await?;
+        let result = self
+            .store
             .append_ordered(
                 branch,
                 table,
                 igloo_storage::overlay::OrderedMutation::Initialize { before, after },
                 meta.max_bytes,
             )
-            .await?;
+            .await;
+        if let Err(error) = result {
+            self.rollback_table_intent(meta, table).await?;
+            return Err(error);
+        }
         keys.insert(id.clone(), snapshot.key_column.clone());
         local.insert(id, (snapshot.schema.clone(), snapshot.key_column.clone()));
         Ok(())
@@ -261,6 +575,7 @@ impl BranchManager {
         table: &str,
     ) -> Result<(datafusion::arrow::datatypes::SchemaRef, String)> {
         let branches = self.branches.lock().await;
+        self.ensure_published(branch).await?;
         let meta = branches.get(branch).ok_or_else(invalid)?;
         if meta.created_at_epoch_s.saturating_add(meta.ttl_seconds) <= now()? {
             return Err(invalid());
@@ -273,15 +588,16 @@ impl BranchManager {
             .ok_or_else(invalid)
     }
 
-    /// Lists branch-local table names without exposing other branches.
+    /// Lists captured and branch-local table names without exposing other branches.
     pub async fn branch_tables(&self, branch: &str) -> Result<Vec<String>> {
         let branches = self.branches.lock().await;
+        self.ensure_published(branch).await?;
         let meta = branches.get(branch).ok_or_else(invalid)?;
         if meta.created_at_epoch_s.saturating_add(meta.ttl_seconds) <= now()? {
             return Err(invalid());
         }
-        let local = self.local_tables.lock().await;
-        let mut tables: Vec<_> = local
+        let keys = self.table_keys.lock().await;
+        let mut tables: Vec<_> = keys
             .keys()
             .filter(|(name, _)| name == branch)
             .map(|(_, table)| table.clone())
@@ -297,6 +613,7 @@ impl BranchManager {
         table: &str,
     ) -> Result<(usize, TrustedMemorySnapshot)> {
         let branches = self.branches.lock().await;
+        self.ensure_published(branch).await?;
         let meta = branches.get(branch).ok_or_else(invalid)?;
         if meta.created_at_epoch_s.saturating_add(meta.ttl_seconds) <= now()?
             || !matches!(meta.mode, BranchMode::FederatedOverlay)
@@ -376,6 +693,7 @@ impl BranchManager {
         let lock = self.table_lock(branch, table).await;
         let _guard = lock.lock().await;
         let branches = self.branches.lock().await;
+        self.ensure_published(branch).await?;
         let meta = branches.get(branch).ok_or_else(invalid)?;
         if meta.created_at_epoch_s.saturating_add(meta.ttl_seconds) <= now()?
             || !matches!(meta.mode, BranchMode::FederatedOverlay)
@@ -452,6 +770,7 @@ impl BranchManager {
     /// Computes net key insertions and deletions from materialized snapshots.
     pub async fn compute_branch_diff(&self, branch: &str) -> Result<BranchDiff> {
         let branches = self.branches.lock().await;
+        self.ensure_published(branch).await?;
         let meta = branches.get(branch).ok_or_else(invalid)?;
         if meta.created_at_epoch_s.saturating_add(meta.ttl_seconds) <= now()? {
             return Err(invalid());
@@ -514,6 +833,81 @@ impl BranchManager {
         })
     }
 
+    /// Export complete before/after snapshots for human review. This is not a
+    /// promotion command: applying it requires an atomic source-specific
+    /// conflict check against the before image.
+    pub async fn review_export(&self, branch: &str) -> Result<serde_json::Value> {
+        let branches = self.branches.lock().await;
+        self.ensure_published(branch).await?;
+        let meta = branches.get(branch).ok_or_else(invalid)?;
+        if meta.created_at_epoch_s.saturating_add(meta.ttl_seconds) <= now()? {
+            return Err(invalid());
+        }
+        let keys = self.table_keys.lock().await;
+        let mut exports = Vec::new();
+        let mut export_bytes = 0usize;
+        let mut redacted = false;
+        for table in self.store.touched_tables(branch).await? {
+            let key = keys
+                .get(&(branch.to_owned(), table.clone()))
+                .ok_or_else(invalid)?;
+            let changes = self.store.load_ordered(branch, &table).await?;
+            let Some(igloo_storage::overlay::OrderedMutation::Initialize { before, .. }) =
+                changes.first()
+            else {
+                return Err(invalid());
+            };
+            if changes
+                .iter()
+                .skip(1)
+                .any(|c| !matches!(c, igloo_storage::overlay::OrderedMutation::Replace { .. }))
+            {
+                return Err(invalid());
+            }
+            let after = match changes.last() {
+                Some(igloo_storage::overlay::OrderedMutation::Initialize { after, .. })
+                | Some(igloo_storage::overlay::OrderedMutation::Replace { after }) => after,
+                _ => return Err(invalid()),
+            };
+            if before.schema() != after.schema() {
+                return Err(invalid());
+            }
+            // Reject oversized exports rather than returning an apparently complete partial plan.
+            export_bytes = export_bytes
+                .saturating_add(before.get_array_memory_size())
+                .saturating_add(after.get_array_memory_size());
+            if export_bytes > 262_144 || exports.len() >= 32 {
+                return Err(DataFusionError::Execution(
+                    "branch review export exceeds size limit".into(),
+                ));
+            }
+            redacted |= before
+                .schema()
+                .fields()
+                .iter()
+                .any(|field| is_pii_field(field));
+            exports.push(serde_json::json!({"table":table,"key_column":key,"schema":format!("{:?}",before.schema()),"before":batch_json(before)?,"after":batch_json(after)?}));
+            if serde_json::to_vec(&exports).map_err(|_| invalid())?.len() > 524_288 {
+                return Err(DataFusionError::Execution(
+                    "branch review export exceeds size limit".into(),
+                ));
+            }
+        }
+        let apply_precondition = if redacted {
+            "PII is redacted. A promotion requires an independently authorized review of the original values."
+        } else {
+            "Atomically verify the complete target matches each before snapshot, then apply the after snapshot; source-specific transaction and authorization are required."
+        };
+        Ok(serde_json::json!({
+            "format": "igloo-review-snapshot-v1",
+            "base": meta.parent,
+            "tables": exports,
+            "apply_precondition": apply_precondition,
+            "redacted": redacted,
+            "executable": false,
+        }))
+    }
+
     pub async fn gc(&self) -> Result<()> {
         let current = now()?;
         let mut branches = self.branches.lock().await;
@@ -523,8 +917,10 @@ impl BranchManager {
             .map(|b| b.name.clone())
             .collect();
         for name in expired {
-            self.store.drop_branch(&name).await?;
+            self.mark_deleting(&name).await?;
             branches.remove(&name);
+            self.initializing.lock().await.remove(&name);
+            self.manifests.lock().await.remove(&name);
             self.table_keys
                 .lock()
                 .await
@@ -533,21 +929,25 @@ impl BranchManager {
                 .lock()
                 .await
                 .retain(|(branch, _), _| branch != &name);
+            self.store.drop_branch(&name).await?;
         }
         Ok(())
     }
     pub async fn get(&self, name: &str) -> Result<BranchMeta> {
         self.gc().await?;
-        self.branches
-            .lock()
-            .await
-            .get(name)
-            .cloned()
-            .ok_or_else(invalid)
+        let branches = self.branches.lock().await;
+        self.ensure_published(name).await?;
+        branches.get(name).cloned().ok_or_else(invalid)
     }
     pub async fn list(&self) -> Result<Vec<BranchMeta>> {
         self.gc().await?;
-        let mut values: Vec<_> = self.branches.lock().await.values().cloned().collect();
+        let branches = self.branches.lock().await;
+        let pending = self.initializing.lock().await;
+        let mut values: Vec<_> = branches
+            .values()
+            .filter(|m| !pending.contains(&m.name))
+            .cloned()
+            .collect();
         values.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(values)
     }
@@ -556,8 +956,10 @@ impl BranchManager {
         if !branches.contains_key(name) {
             return Err(invalid());
         }
-        self.store.drop_branch(name).await?;
+        self.mark_deleting(name).await?;
         branches.remove(name);
+        self.initializing.lock().await.remove(name);
+        self.manifests.lock().await.remove(name);
         self.table_keys
             .lock()
             .await
@@ -566,6 +968,7 @@ impl BranchManager {
             .lock()
             .await
             .retain(|(branch, _), _| branch != name);
+        self.store.drop_branch(name).await?;
         Ok(())
     }
 }
@@ -615,9 +1018,8 @@ fn changed_row_samples(
     key_index: usize,
 ) -> Result<Vec<serde_json::Value>> {
     use datafusion::arrow::{
-        array::{Array, UInt32Array},
+        array::UInt32Array,
         compute::take,
-        datatypes::DataType,
         row::{RowConverter, SortField},
     };
     let schema = before.schema();
@@ -662,10 +1064,18 @@ fn changed_row_samples(
         .map(|a| take(a.as_ref(), &indices, None))
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let sample = datafusion::arrow::record_batch::RecordBatch::try_new(schema.clone(), columns)?;
+    batch_json(&sample)
+}
+
+fn batch_json(
+    batch: &datafusion::arrow::record_batch::RecordBatch,
+) -> Result<Vec<serde_json::Value>> {
+    use datafusion::arrow::{array::Array, datatypes::DataType};
+    let schema = batch.schema();
     let mut writer = datafusion::arrow::json::WriterBuilder::new()
         .with_explicit_nulls(true)
         .build::<_, datafusion::arrow::json::writer::LineDelimited>(Vec::new());
-    writer.write(&sample)?;
+    writer.write(batch)?;
     writer.finish()?;
     let bytes = writer.into_inner();
     let mut result: Vec<serde_json::Value> = bytes
@@ -673,26 +1083,31 @@ fn changed_row_samples(
         .filter(|line| !line.is_empty())
         .map(|line| serde_json::from_slice(line).map_err(|_| invalid()))
         .collect::<Result<_>>()?;
-    for (column, field) in sample.columns().iter().zip(schema.fields()) {
-        if matches!(
+    for (column, field) in batch.columns().iter().zip(schema.fields()) {
+        let pii = is_pii_field(field);
+        let stringify = matches!(
             field.data_type(),
             DataType::Int64
                 | DataType::UInt64
                 | DataType::Decimal128(_, _)
                 | DataType::Decimal256(_, _)
-        ) {
-            for (row, object) in result.iter_mut().enumerate() {
-                if !column.is_null(row) {
-                    let value = datafusion::arrow::util::display::array_value_to_string(
-                        column.as_ref(),
-                        row,
-                    )?;
-                    object
-                        .as_object_mut()
-                        .ok_or_else(invalid)?
-                        .insert(field.name().clone(), serde_json::Value::String(value));
-                }
+        );
+        if !pii && !stringify {
+            continue;
+        }
+        for (row, object) in result.iter_mut().enumerate() {
+            if column.is_null(row) {
+                continue;
             }
+            let value = if pii {
+                PII_REDACTION.to_owned()
+            } else {
+                datafusion::arrow::util::display::array_value_to_string(column.as_ref(), row)?
+            };
+            object
+                .as_object_mut()
+                .ok_or_else(invalid)?
+                .insert(field.name().clone(), serde_json::Value::String(value));
         }
     }
     Ok(result)
@@ -771,6 +1186,38 @@ impl TrustedMemorySnapshot {
             key_column,
         })
     }
+    /// Keep source-provided tags and classify any additional ontology columns.
+    pub fn with_pii_columns(mut self, columns: &std::collections::HashSet<String>) -> Result<Self> {
+        use datafusion::arrow::{datatypes::Schema, record_batch::RecordBatch};
+        if columns.is_empty() {
+            return Ok(self);
+        }
+        let fields: Vec<_> = self
+            .schema
+            .fields()
+            .iter()
+            .map(|field| {
+                if columns.contains(field.name()) && !is_pii_field(field) {
+                    let mut metadata = field.metadata().clone();
+                    metadata.insert(PII_FIELD_METADATA.to_owned(), "pii".to_owned());
+                    Arc::new(field.as_ref().clone().with_metadata(metadata))
+                } else {
+                    field.clone()
+                }
+            })
+            .collect();
+        self.schema = Arc::new(Schema::new_with_metadata(
+            fields,
+            self.schema.metadata().clone(),
+        ));
+        self.batches = self
+            .batches
+            .into_iter()
+            .map(|batch| RecordBatch::try_new(self.schema.clone(), batch.columns().to_vec()))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(self)
+    }
+
     pub fn schema(&self) -> &datafusion::arrow::datatypes::SchemaRef {
         &self.schema
     }
@@ -830,6 +1277,247 @@ mod tests {
         );
     }
     #[tokio::test]
+    async fn initializing_branches_are_hidden_and_abandoned_state_is_reclaimed() {
+        use igloo_storage::overlay::ObjectStoreOverlayStore;
+        use object_store::{memory::InMemory, path::Path};
+        let backend = Arc::new(InMemory::new());
+        let store = || {
+            Arc::new(ObjectStoreOverlayStore::new(
+                backend.clone(),
+                Path::from("initializing"),
+            ))
+        };
+        let meta = |name: &str| BranchMeta {
+            name: name.into(),
+            parent: "main".into(),
+            created_at_epoch_s: now().unwrap(),
+            ttl_seconds: 3600,
+            max_bytes: 1_000_000,
+            mode: BranchMode::FederatedOverlay,
+        };
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(StringArray::from(vec!["one"]))],
+        )
+        .unwrap();
+        let snapshot = TrustedMemorySnapshot::try_new(schema, vec![batch], "id".into()).unwrap();
+        let manager = BranchManager::open_durable(store()).await.unwrap();
+        manager.create_initializing(meta("empty")).await.unwrap();
+        let intent_meta = meta("intent");
+        manager
+            .create_initializing(intent_meta.clone())
+            .await
+            .unwrap();
+        manager
+            .record_table_intent(&intent_meta, "source", "id", false)
+            .await
+            .unwrap();
+        manager.create_initializing(meta("partial")).await.unwrap();
+        manager
+            .commit_first_snapshot("partial", "source", &snapshot, &snapshot)
+            .await
+            .unwrap();
+        let (listed, scanned) =
+            tokio::join!(manager.list(), manager.snapshot_view("partial", "source"));
+        assert!(listed.unwrap().is_empty());
+        assert!(scanned.is_err());
+        drop(manager);
+        let manager = BranchManager::open_durable(store()).await.unwrap();
+        assert!(manager.list().await.unwrap().is_empty());
+        assert_eq!(manager.store.branch_bytes("partial").await.unwrap(), 0);
+        assert_eq!(manager.store.branch_bytes("empty").await.unwrap(), 0);
+        assert_eq!(manager.store.branch_bytes("intent").await.unwrap(), 0);
+        manager.create_initializing(meta("complete")).await.unwrap();
+        manager
+            .commit_first_snapshot("complete", "source", &snapshot, &snapshot)
+            .await
+            .unwrap();
+        manager.finish_initialization("complete").await.unwrap();
+        assert_eq!(manager.list().await.unwrap().len(), 1);
+        drop(manager);
+        let manager = BranchManager::open_durable(store()).await.unwrap();
+        assert_eq!(
+            manager
+                .snapshot_view("complete", "source")
+                .await
+                .unwrap()
+                .1
+                .batches()[0]
+                .num_rows(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn durable_recovery_completes_interrupted_deletion() {
+        use futures::TryStreamExt;
+        use igloo_storage::overlay::ObjectStoreOverlayStore;
+        use object_store::{memory::InMemory, path::Path, ObjectStore, ObjectStoreExt};
+        let backend = Arc::new(InMemory::new());
+        let store = || {
+            Arc::new(ObjectStoreOverlayStore::new(
+                backend.clone(),
+                Path::from("deletion"),
+            ))
+        };
+        let manager = BranchManager::open_durable(store()).await.unwrap();
+        manager
+            .create(BranchMeta {
+                name: "b".into(),
+                parent: "main".into(),
+                created_at_epoch_s: now().unwrap(),
+                ttl_seconds: 3600,
+                max_bytes: 1_000_000,
+                mode: BranchMode::FederatedOverlay,
+            })
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(StringArray::from(vec!["one"]))],
+        )
+        .unwrap();
+        let snapshot = TrustedMemorySnapshot::try_new(schema, vec![batch], "id".into()).unwrap();
+        manager
+            .commit_first_snapshot("b", "source", &snapshot, &snapshot)
+            .await
+            .unwrap();
+        manager.mark_deleting("b").await.unwrap();
+        let files: Vec<_> = backend
+            .list(Some(&Path::from("deletion/branches/b")))
+            .try_collect()
+            .await
+            .unwrap();
+        let data = files
+            .into_iter()
+            .find(|f| f.location.filename() != Some("metadata.json"))
+            .unwrap();
+        backend.delete(&data.location).await.unwrap();
+        drop(manager);
+        let recovered = BranchManager::open_durable(store()).await.unwrap();
+        assert!(recovered.list().await.unwrap().is_empty());
+        assert_eq!(recovered.store.branch_bytes("b").await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn durable_failed_snapshot_quota_rolls_back_intent() {
+        use igloo_storage::overlay::ObjectStoreOverlayStore;
+        use object_store::{memory::InMemory, path::Path};
+        let backend = Arc::new(InMemory::new());
+        let store = || {
+            Arc::new(ObjectStoreOverlayStore::new(
+                backend.clone(),
+                Path::from("quota"),
+            ))
+        };
+        let manager = BranchManager::open_durable(store()).await.unwrap();
+        manager
+            .create(BranchMeta {
+                name: "b".into(),
+                parent: "main".into(),
+                created_at_epoch_s: now().unwrap(),
+                ttl_seconds: 3600,
+                max_bytes: 512,
+                mode: BranchMode::FederatedOverlay,
+            })
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(StringArray::from(vec!["one"]))],
+        )
+        .unwrap();
+        let snapshot = TrustedMemorySnapshot::try_new(schema, vec![batch], "id".into()).unwrap();
+        assert!(manager
+            .commit_first_snapshot("b", "source", &snapshot, &snapshot)
+            .await
+            .is_err());
+        drop(manager);
+        let recovered = BranchManager::open_durable(store()).await.unwrap();
+        assert_eq!(recovered.list().await.unwrap().len(), 1);
+        assert!(recovered.snapshot_view("b", "source").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn durable_registry_recovers_snapshots_and_rejects_incomplete_intent() {
+        use igloo_storage::overlay::ObjectStoreOverlayStore;
+        use object_store::{memory::InMemory, path::Path};
+        let backend = Arc::new(InMemory::new());
+        let store = || {
+            Arc::new(ObjectStoreOverlayStore::new(
+                backend.clone(),
+                Path::from("durable"),
+            ))
+        };
+        let manager = BranchManager::open_durable(store()).await.unwrap();
+        manager
+            .create(BranchMeta {
+                name: "b".into(),
+                parent: "main".into(),
+                created_at_epoch_s: now().unwrap(),
+                ttl_seconds: 3600,
+                max_bytes: 1_000_000,
+                mode: BranchMode::FederatedOverlay,
+            })
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(StringArray::from(vec!["one"]))],
+        )
+        .unwrap();
+        let snapshot = TrustedMemorySnapshot::try_new(schema, vec![batch], "id".into()).unwrap();
+        manager
+            .commit_first_snapshot("b", "source", &snapshot, &snapshot)
+            .await
+            .unwrap();
+        manager
+            .create_table_from_snapshot("b", "copy", &snapshot)
+            .await
+            .unwrap();
+        drop(manager);
+        let recovered = BranchManager::open_durable(store()).await.unwrap();
+        assert_eq!(recovered.list().await.unwrap().len(), 1);
+        assert_eq!(
+            recovered
+                .snapshot_view("b", "source")
+                .await
+                .unwrap()
+                .1
+                .batches()[0]
+                .num_rows(),
+            1
+        );
+        assert_eq!(
+            recovered.branch_tables("b").await.unwrap(),
+            vec!["copy", "source"]
+        );
+        let manifest = recovered.manifests.lock().await.get("b").unwrap().clone();
+        let mut interrupted = manifest.clone();
+        interrupted
+            .tables
+            .insert("interrupted_copy".into(), ("id".into(), true));
+        recovered.save_manifest(&interrupted).await.unwrap();
+        drop(recovered);
+        let recovered = BranchManager::open_durable(store()).await.unwrap();
+        assert_eq!(
+            recovered.branch_tables("b").await.unwrap(),
+            vec!["copy", "source"]
+        );
+        let mut broken = recovered.manifests.lock().await.get("b").unwrap().clone();
+        broken
+            .tables
+            .insert("incomplete".into(), ("id".into(), false));
+        recovered.save_manifest(&broken).await.unwrap();
+        drop(recovered);
+        assert!(BranchManager::open_durable(store()).await.is_err());
+    }
+
+    #[tokio::test]
     async fn mutations_change_only_materialized_branch_rows() {
         use igloo_storage::overlay::ObjectStoreOverlayStore;
         use object_store::{memory::InMemory, path::Path};
@@ -886,6 +1574,10 @@ mod tests {
             .delete_keys("b", "t", r - 1, vec!["s:a".into()])
             .await
             .is_err());
+        let review = manager.review_export("b").await.unwrap();
+        assert_eq!(review["executable"], false);
+        assert_eq!(review["tables"][0]["before"][0]["value"], "old");
+        assert_eq!(review["tables"][0]["after"][0]["value"], "updated");
         let (current_revision, snapshot) = manager.snapshot_view("b", "t").await.unwrap();
         assert_eq!(current_revision, r);
         assert_eq!(snapshot.batches()[0].num_rows(), 1);
@@ -1570,3 +2262,5 @@ mod iceberg_ref_tests {
             .is_err());
     }
 }
+
+pub mod sqlite_promotion;

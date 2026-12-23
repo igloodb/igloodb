@@ -4,4 +4,4 @@ This draft sidecar executes Flight SQL statement queries using a separately supp
 
 Use database credentials that have **only read privileges**, including on callable functions. JDBC read-only mode and SQL parsing are defense in depth; drivers may ignore read-only mode and SELECT expressions can invoke side-effecting functions. The default loopback listener is plaintext and unauthenticated. Set `FLIGHT_BEARER_TOKEN` to require a shared bearer token. Set `FLIGHT_TLS_CERT` and `FLIGHT_TLS_KEY` to PEM files for TLS; `FLIGHT_TLS_CA` additionally enables client-certificate verification. Non-loopback listeners require both TLS and a bearer token. Source errors are redacted.
 
-This is not yet an operational connector: catalog and table metadata discovery, driver-specific behavior, timeout/cancellation and this Docker image have not been verified. Do not deploy it.
+The H2 smoke fixture verifies Flight SQL table metadata and row streaming. External JDBC drivers, Docker deployment, and timeout and cancellation behavior remain unverified.

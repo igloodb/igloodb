@@ -56,6 +56,7 @@ pub async fn run() -> Result<()> {
                 | "mcp"
                 | "mcp-http"
                 | "cdc-check"
+                | "branch"
                 | "capabilities"
                 | "connectors"
         ) {

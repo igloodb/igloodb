@@ -3084,6 +3084,7 @@ dependencies = [
  "futures",
  "igloo-storage",
  "object_store 0.13.2",
+ "serde",
  "serde_json",
  "tokio",
 ]
@@ -3195,6 +3196,7 @@ dependencies = [
  "ring",
  "rmcp",
  "rustls",
+ "serde",
  "serde_json",
  "tokio",
  "tokio-stream",
