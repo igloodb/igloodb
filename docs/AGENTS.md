@@ -64,8 +64,8 @@ events per account, then run it. Report whether results are truncated.”
 | `igloo_capabilities` | None | Dialect, encodings, limits and limitations |
 | `igloo_connectors` | None | Working routes, verified drivers, candidates and planned coverage |
 | `igloo_schema` | Optional `catalog`, `after`, `max_tables` | Tables, quoted qualified names, columns and `next_cursor` |
-| `igloo_explain` | `sql`, optional `max_rows`, `timeout_ms` | Logical plan without executing the query |
-| `igloo_query` | Same as explain | Typed column metadata, JSON row objects and truncation metadata |
+| `igloo_explain` | `sql`, optional `branch`, `max_rows`, `timeout_ms` | Query or branch mutation plan without execution |
+| `igloo_query` | Same as explain | Typed rows and truncation metadata, or an isolated mutation result |
 | `igloo_ontology_graph` | None | Object names, directed links, governed metrics and taxonomy parents |
 | `igloo_query_entity` | `object`, optional `select`, `metrics`, `filters`, `group_by`, `order_by`, `limit`, `timeout_ms` | Bounded entity or metric rows |
 | `igloo_traverse` | `start_object`, optional `start_filters`, `hops`, `limit`, `timeout_ms` | Rows from the destination object after up to four directed links |
@@ -76,6 +76,14 @@ source catalogs and use `qualified_name` verbatim. Schema discovery exposes
 registered tables, not every database object or relationship.
 
 ### Experimental branch snapshots
+
+| Tool | Arguments | Result |
+| --- | --- | --- |
+| `igloo_branch_create` | `name`, optional `from`, `ttl_seconds`, `max_bytes` | Capture an isolated snapshot from main |
+| `igloo_branch_list` | None | Active branches, expiry settings, and quotas |
+| `igloo_branch_diff` | `branch`, optional `table`, `sample_limit` | Row and schema changes with bounded samples |
+| `igloo_branch_propose_merge` | `branch` | Review export, diff, and a checked transaction where supported |
+| `igloo_branch_drop` | `branch` | Remove the isolated snapshot |
 
 An opt-in branch captures a primary source table and optional additional tables.
 Each table needs a unique, non-null Int64 or Utf8 key. For example:

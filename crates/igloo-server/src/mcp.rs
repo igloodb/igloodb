@@ -21,7 +21,8 @@ use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 
 use igloo_query::agent::{
-    AgentError, AgentSession, EntityQueryRequest, QueryRequest, SchemaRequest, TraverseRequest,
+    bounded, AgentError, AgentSession, EntityQueryRequest, QueryRequest, SchemaRequest,
+    TraverseRequest,
 };
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -88,7 +89,7 @@ impl IglooMcp {
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn igloo_branch_list(&self) -> CallToolResult {
-        result(self.session.branch_list().await)
+        result(self.session.branch_list().await.and_then(bounded))
     }
 
     #[tool(
@@ -103,7 +104,7 @@ impl IglooMcp {
             self.session
                 .branch_diff(&request.branch)
                 .await
-                .map(|mut value| {
+                .and_then(|mut value| {
                     if let Some(tables) = value.get_mut("tables").and_then(Value::as_array_mut) {
                         if let Some(table) = request.table {
                             tables.retain(|item| {
@@ -120,7 +121,7 @@ impl IglooMcp {
                             }
                         }
                     }
-                    value
+                    bounded(value)
                 }),
         )
     }
@@ -138,7 +139,7 @@ impl IglooMcp {
                 let diff = self.session.branch_diff(&request.branch).await?;
                 let review_export = self.session.branch_review_export(&request.branch).await?;
                 let promotion = self.session.branch_promotion(&request.branch).await?;
-                igloo_query::agent::bounded(serde_json::json!({
+                bounded(serde_json::json!({
                     "ok": true,
                     "branch": request.branch,
                     "diff": diff,
@@ -217,7 +218,7 @@ impl IglooMcp {
     }
 
     #[tool(
-        description = "Inspect the logical plan and output types of a read-only query without executing it. Uses the same SQL policy as igloo_query. Does not provide runtime measurements or cost estimates.",
+        description = "Inspect a read-only query or supported branch mutation without executing it. Applies the same SQL policy as igloo_query. Upstream scan cost and runtime are not estimated.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn igloo_explain(&self, Parameters(request): Parameters<QueryRequest>) -> CallToolResult {

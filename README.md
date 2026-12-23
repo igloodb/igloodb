@@ -40,10 +40,13 @@ driver. Configure the built binary as a stdio subprocess in an MCP client:
 }
 ```
 
-The tools are `igloo_capabilities`, `igloo_connectors`, `igloo_schema`,
-`igloo_explain`, `igloo_query`, `igloo_ontology_graph`,
-`igloo_query_entity`, and `igloo_traverse`. Agent queries are read-only, bypass the result cache, return typed
-JSON with exact integer/decimal strings, and have row, time and response limits.
+Start with `igloo_capabilities`, `igloo_connectors`, and `igloo_schema`, then
+use `igloo_explain` and `igloo_query`. Ontology tools cover graph discovery,
+entity queries, and traversal. Agent SQL on main is read-only. Experimental
+branch tools support restricted mutations on isolated snapshots.
+[See the branch tools and configuration](docs/AGENTS.md#experimental-branch-snapshots).
+Agent queries bypass the result cache, return typed JSON with exact integer and
+decimal strings, and apply row, time, and response limits.
 For shell agents, `query --json` reads a request from stdin and emits one JSON
 document; failures exit 2 with an error code and hint.
 

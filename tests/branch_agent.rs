@@ -1,11 +1,97 @@
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
 use adbc_core::options::{AdbcVersion, OptionDatabase};
 use adbc_core::{Connection, Database, Driver, Statement};
 use adbc_driver_manager::ManagedDriver;
 use igloo::agent::AgentSession;
 use igloo::config::Config;
-use igloo::mcp::IglooMcp;
-use rmcp::{model::CallToolRequestParams, ServiceExt};
-use serde_json::json;
+use rmcp::model::{CallToolResult, ProtocolVersion};
+use serde_json::{json, Value};
+
+struct StdioMcp {
+    child: Child,
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+    next_id: usize,
+}
+
+impl StdioMcp {
+    fn start(config_path: &Path) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_igloo"))
+            .arg("mcp")
+            .env("IGLOO_CONFIG", config_path)
+            .env("RUST_LOG", "info")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = child.stdin.take().unwrap();
+        let output = BufReader::new(child.stdout.take().unwrap());
+        let mut client = Self {
+            child,
+            input,
+            output,
+            next_id: 1,
+        };
+        let handshake = client.request(
+            "initialize",
+            json!({
+                "protocolVersion": ProtocolVersion::LATEST_WITH_INITIALIZE,
+                "capabilities": {},
+                "clientInfo": {"name": "branch-test", "version": "1"}
+            }),
+        );
+        assert_eq!(handshake["serverInfo"]["name"], "igloo");
+        writeln!(
+            client.input,
+            "{}",
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        )
+        .unwrap();
+        client
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        writeln!(
+            self.input,
+            "{}",
+            json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+        )
+        .unwrap();
+        let mut line = String::new();
+        assert_ne!(self.output.read_line(&mut line).unwrap(), 0, "{method}");
+        let response: Value = serde_json::from_str(&line)
+            .unwrap_or_else(|_| panic!("MCP stdout contained a non-JSON line: {line:?}"));
+        assert_eq!(response["jsonrpc"], "2.0");
+        assert_eq!(response["id"], id);
+        assert!(response.get("error").is_none(), "{response}");
+        response["result"].clone()
+    }
+
+    fn call(&mut self, name: &str, arguments: Value) -> CallToolResult {
+        serde_json::from_value(
+            self.request("tools/call", json!({"name": name, "arguments": arguments})),
+        )
+        .unwrap()
+    }
+
+    fn finish(self) {
+        let Self {
+            mut child,
+            input,
+            mut output,
+            ..
+        } = self;
+        drop(input);
+        let mut trailing = String::new();
+        assert_eq!(output.read_line(&mut trailing).unwrap(), 0, "{trailing:?}");
+        assert!(child.wait().unwrap().success());
+    }
+}
 
 #[tokio::test]
 async fn sqlite_branch_mutations_are_isolated_from_main_and_source() {
@@ -42,52 +128,28 @@ async fn sqlite_branch_mutations_are_isolated_from_main_and_source() {
     let path = path.canonicalize().unwrap();
     let original_file = std::fs::read(&path).unwrap();
     let storage_uri = format!("file://{}", dir.path().join("branch-store").display());
-    let config = Config::from_toml(
-        &format!(
+    let config_text = format!(
         "[[adbc_sources]]\nname = 'local_db'\ndriver = {}\nuri = {}\ntables = ['sample_events', 'products']\n[branching]\nenabled = true\nsource_table = 'local_db.public.sample_events'\nstorage_uri = {}\n[[branching.additional_tables]]\nsource_table = 'local_db.public.products'\nalias = 'products'\nkey_column = 'id'\n",
-        json!(driver_name), json!(path.to_str().unwrap()), json!(storage_uri)
-    ),
-        |_| None,
-    )
-    .unwrap();
-    let session = AgentSession::from_config(&config).await.unwrap();
-    assert!(session.branch_state_is_durable());
+        json!(driver_name),
+        json!(path.to_str().unwrap()),
+        json!(storage_uri)
+    );
+    let config = Config::from_toml(&config_text, |_| None).unwrap();
+    let config_path = dir.path().join("mcp.toml");
+    std::fs::write(&config_path, config_text).unwrap();
+    let mut client = StdioMcp::start(&config_path);
     assert!(AgentSession::from_config(&config).await.is_err());
-    let (server_io, client_io) = tokio::io::duplex(65536);
-    let server = tokio::spawn(async move {
-        IglooMcp::new(session)
-            .serve(server_io)
-            .await
-            .unwrap()
-            .waiting()
-            .await
-            .unwrap();
-    });
-    let client = ().serve(client_io).await.unwrap();
     macro_rules! call {
         ($tool:expr, $arguments:expr) => {{
-            let response = client
-                .call_tool(
-                    CallToolRequestParams::new($tool)
-                        .with_arguments($arguments.as_object().unwrap().clone()),
-                )
-                .await
-                .unwrap();
+            let response = client.call($tool, $arguments);
             assert_ne!(response.is_error, Some(true), "{response:?}");
             response.structured_content.unwrap()
         }};
     }
-    let rejected = client
-        .call_tool(
-            CallToolRequestParams::new("igloo_branch_create").with_arguments(
-                json!({"name":"too_small", "max_bytes":1})
-                    .as_object()
-                    .unwrap()
-                    .clone(),
-            ),
-        )
-        .await
-        .unwrap();
+    let rejected = client.call(
+        "igloo_branch_create",
+        json!({"name":"too_small", "max_bytes":1}),
+    );
     assert_eq!(rejected.is_error, Some(true));
     let empty = call!("igloo_branch_list", json!({}));
     assert_eq!(empty["branches"], json!([]));
@@ -142,15 +204,30 @@ async fn sqlite_branch_mutations_are_isolated_from_main_and_source() {
         "igloo_query",
         json!({"branch":"trial", "sql":"DELETE FROM products WHERE id > 1"})
     );
-    call!(
+    let insert =
+        json!({"branch":"trial", "sql":"INSERT INTO sample_events VALUES (3, 'three', 30)"});
+    let explained = call!("igloo_explain", insert.clone());
+    assert_eq!(explained["executed"], false);
+    let before_insert = call!(
         "igloo_query",
-        json!({"branch":"trial", "sql":"INSERT INTO sample_events VALUES (3, 'three', 30)"})
+        json!({"branch":"trial", "sql":"SELECT id FROM sample_events ORDER BY id"})
     );
+    assert_eq!(before_insert["rows"], json!([{"id":"1"},{"id":"2"}]));
+    call!("igloo_query", insert);
     call!(
         "igloo_query",
         json!({"branch":"trial", "sql":"DELETE FROM sample_events WHERE id = 1"})
     );
     let sql = "SELECT id, event, account_id FROM local_db.public.sample_events ORDER BY id";
+    let rejected_main_write = client.call(
+        "igloo_query",
+        json!({"sql":"UPDATE local_db.public.sample_events SET event = 'wrong' WHERE id = 1"}),
+    );
+    assert_eq!(rejected_main_write.is_error, Some(true));
+    assert_eq!(
+        rejected_main_write.structured_content.unwrap()["error"]["code"],
+        "read_only_violation"
+    );
     let branch = call!(
         "igloo_query",
         json!({"branch":"trial", "sql":"SELECT id, event, account_id FROM sample_events ORDER BY id"})
@@ -162,17 +239,7 @@ async fn sqlite_branch_mutations_are_isolated_from_main_and_source() {
     );
     assert_eq!(other["rows"], main["rows"]);
     // Qualified source access must fail rather than silently bypass the branch snapshot.
-    let qualified = client
-        .call_tool(
-            CallToolRequestParams::new("igloo_query").with_arguments(
-                json!({"branch":"trial", "sql":sql})
-                    .as_object()
-                    .unwrap()
-                    .clone(),
-            ),
-        )
-        .await
-        .unwrap();
+    let qualified = client.call("igloo_query", json!({"branch":"trial", "sql":sql}));
     assert_eq!(qualified.is_error, Some(true));
     assert_eq!(
         branch["rows"],
@@ -191,12 +258,24 @@ async fn sqlite_branch_mutations_are_isolated_from_main_and_source() {
         .unwrap();
     assert_eq!(changes["inserted_rows"], 1);
     assert_eq!(changes["deleted_rows"], 1);
+    let filtered_diff = call!(
+        "igloo_branch_diff",
+        json!({"branch":"trial", "table":"sample_events", "sample_limit":0})
+    );
+    assert_eq!(filtered_diff["tables"].as_array().unwrap().len(), 1);
+    assert_eq!(filtered_diff["tables"][0]["sample_rows"], json!([]));
     let proposal = call!("igloo_branch_propose_merge", json!({"branch":"trial"}));
     assert_eq!(proposal["main_mutated"], false);
     // Multi-table promotion is not yet supported and must fail closed.
     assert_eq!(proposal["promotion"]["available"], false);
-    client.cancel().await.unwrap();
-    server.await.unwrap();
+    assert_eq!(
+        call!("igloo_branch_drop", json!({"branch":"other"}))["ok"],
+        true
+    );
+    let listed = call!("igloo_branch_list", json!({}));
+    assert_eq!(listed["branches"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["branches"][0]["name"], "trial");
+    client.finish();
     // A fresh source connection verifies that no write reached the SQLite file.
     let session = AgentSession::from_config(&config).await.unwrap();
     assert!(session.branch_state_is_durable());
@@ -212,7 +291,6 @@ async fn sqlite_branch_mutations_are_isolated_from_main_and_source() {
         .unwrap();
     assert_eq!(recovered_product["rows"], changed_product["rows"]);
     session.branch_drop("trial").await.unwrap();
-    session.branch_drop("other").await.unwrap();
     let result = session
         .query(serde_json::from_value(json!({"sql":sql})).unwrap(), false)
         .await
@@ -446,8 +524,6 @@ async fn sqlite_promotion_payload_applies_once_and_rejects_source_drift() {
         .unwrap();
     drop(session);
     let run = |sql: &str| {
-        use std::io::Write;
-        use std::process::{Command, Stdio};
         let python = r#"import sqlite3,sys
 con=sqlite3.connect(sys.argv[1], isolation_level=None)
 buf=''

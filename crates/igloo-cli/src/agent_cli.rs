@@ -29,9 +29,10 @@ Usage:
                                             Encrypt an ADBC setting read from stdin
   igloo crypto-demo                          Deterministic market analytics demo
 
-query/explain JSON: {\"sql\":\"SELECT 1\",\"max_rows\":100,\"timeout_ms\":10000}
+query/explain JSON: {\"sql\":\"SELECT 1\",\"max_rows\":100,\"timeout_ms\":10000,\"branch\":null}
 schema JSON: {\"catalog\":\"app\",\"after\":null,\"max_tables\":50}
 
+Set branch to an active branch name for branch reads or supported isolated writes.
 --demo uses an in-memory sample_events(id, event, account_id) table.
 query, explain, schema, mcp, and mcp-http accept --ontology PATH.
 The demo includes Asset and OhlcvCandle ontology objects.
@@ -113,7 +114,7 @@ pub async fn run(command: &str, args: Vec<String>) -> Result<(), AgentError> {
     let query = if is_query {
         Some(match input.clone() {
             Some(value) => serde_json::from_value::<QueryRequest>(value).map_err(|_| {
-                invalid("Invalid query JSON. Expected sql, optional max_rows and timeout_ms.")
+                invalid("Invalid query JSON. Expected sql and optional branch, max_rows and timeout_ms.")
             })?,
             None => QueryRequest {
                 branch: None,
@@ -272,6 +273,7 @@ async fn run_branch(args: Vec<String>) -> Result<(), AgentError> {
         BranchCommand::Diff { name } => session.branch_diff(&name).await?,
         BranchCommand::Drop { name } => session.branch_drop(&name).await?,
     };
+    let value = igloo_query::agent::bounded(value)?;
     println!("{value}");
     Ok(())
 }
