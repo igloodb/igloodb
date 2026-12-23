@@ -696,7 +696,7 @@ impl AgentSession {
                     "Check that the branch exists and has not expired.",
                 )
             })?;
-        bounded(
+        Ok(
             json!({"ok":true,"branch":diff.branch,"base":diff.base,"tables":diff.tables.iter().map(|t| json!({"table":t.table,"inserted_rows":t.inserted_rows,"deleted_rows":t.deleted_rows,"schema_changes":t.schema_changes,"sample_rows":t.sample_rows})).collect::<Vec<_>>() }),
         )
     }

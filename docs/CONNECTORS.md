@@ -48,7 +48,8 @@ flowchart LR
 All working routes register DataFusion table providers, so joins, agent query
 policy, schema discovery and result encoding share one execution path. Native
 PostgreSQL keeps its tested pushdown implementation. The ADBC provider translates
-projections and column `IS NULL` / `IS NOT NULL` predicates into quoted SQL.
+projections and supported comparisons, ranges, set membership, boolean
+combinations, and null predicates into quoted SQL when source semantics permit.
 DataFusion rechecks pushed predicates and evaluates the remaining filters and joins.
 
 ## Coverage and acceptance levels
@@ -61,9 +62,11 @@ DataFusion rechecks pushed predicates and evaluates the remaining filters and jo
 | ADBC DuckDB | Same generic adapter, with a read-only database connection | DuckDB ADBC 2.0.1 on Linux x86_64, local table discovery, a NULL-filtered scan and a join with Parquet |
 | Named local Parquet | Inferred schemas, multiple named tables and joins | Custom customer/order schema joined to SQLite |
 | Other compatible ADBC drivers | Adapter route exists; installation/configuration required | Database-specific compatibility unverified |
-| Iceberg REST | Explicit table allowlist and startup-pinned snapshots on local storage | Local REST fixtures cover position and equality deletes, a nullable column added between snapshots, and identity-partition pruning |
+| Iceberg REST | Explicit table allowlist and startup-pinned snapshots with opt-in local storage or S3, GCS, and ADLS adapters | Local REST fixtures cover deletes, schema evolution, and partition pruning. Cloud range reads have adapter tests. Live cloud coverage is unverified. |
 | OLake/CDC integration | Planned | No log replication, checkpointing or automatic source freshness |
-| JDBC/ODBC-only systems | Planned bridge route | No JDBC/ODBC bridge currently implemented |
+| Arrow Flight SQL | Read-only remote Flight SQL sources with optional bearer authentication and mTLS | In-process Flight SQL mock |
+| JDBC | Separate [Flight SQL sidecar preview](../bridge/jdbc-sidecar/README.md) | H2 smoke tests. External JDBC drivers and end-to-end catalog discovery are unverified. |
+| ODBC | Planned | Connector unavailable |
 | MongoDB and other document/key-value/graph systems | Planned native adapter or correctly read replicated table | No direct MongoDB connector currently implemented |
 
 Candidate ADBC validation targets include MySQL, SQL Server, Oracle, Snowflake,
@@ -155,15 +158,17 @@ startup. Views are excluded; base tables are registered canonically as
 remote schema. No unqualified ADBC aliases are added.
 
 The `dialect` setting controls identifier quoting. User queries use DataFusion
-SQL. Each scan opens a read-only connection and streams Arrow batches through
-a queue bounded to two batches. Each source has four blocking scan slots. Set
+SQL. Scans can reuse read-only connections from a per-source pool and stream
+Arrow batches through a queue bounded to two batches. `max_pool_size` controls
+the number of scan slots and pooled connections per source and defaults to four. Set
 `IGLOO_SOURCE_<NAME>_TIMEOUT_SECONDS` to override the source timeout for discovery
 and scans, including time spent waiting for a slot. The driver remains loaded
 for the lifetime of the process so Arrow buffer-release callbacks remain valid.
 
 The queue bounds buffered batches. Each driver's batch size and remote work
-depend on the driver and source settings. A native call that is already blocked
-can continue after Igloo ends the scan and holds its slot until it returns.
+depend on the driver and source settings. Igloo attempts statement cancellation
+at a deadline or when the result stream is dropped. A native call that is already
+blocked can continue after Igloo ends the scan and holds its slot until it returns.
 Igloo reports a changed result schema as an error.
 
 ## Reproducible SQLite example
@@ -235,10 +240,9 @@ file connector.
 
 ## Iceberg REST preview
 
-Configure a trusted loopback REST catalog whose table metadata, manifests, and
-Parquet files are accessible on the machine running Igloo. List every table Igloo
-should expose. Each entry selects the catalog's current snapshot at startup or
-pins a historical snapshot by ID.
+Configure a trusted REST catalog and list every table Igloo should expose. Each
+entry selects the catalog's current snapshot at startup or pins a historical
+snapshot by ID. This example uses a loopback catalog and local storage.
 
 ```toml
 [[iceberg_sources]]
@@ -254,19 +258,23 @@ name = "orders"
 
 Set `IGLOO_ICEBERG_LAKE_TOKEN` in the process environment if the catalog requires
 a bearer token. Its REST configuration can override the endpoint and its table
-metadata controls which local paths Igloo reads.
+metadata controls which paths Igloo reads. For cloud storage, `storage_type`
+selects `s3`, `gcs`, or `adls`. These adapters read through the configured
+backend. Live service compatibility remains unverified.
 
 ```sql
 SELECT * FROM lake.analytics.orders;
 ```
 
 Use separate source names to query different snapshots of the same table side by
-side. Restart Igloo to pick up a new current snapshot or schema. For a nested
+side. Restart Igloo to refresh tables registered at startup. The Rust
+`refresh_table_snapshot` helper can load a new provider for the current snapshot
+or a named Iceberg reference. For a nested
 Iceberg namespace such as `sales.analytics`, quote the SQL schema as a single
 identifier, for example `lake."sales.analytics".orders`. The preview reads
 Iceberg tables through their manifests and exposes them through the same SQL and
-agent discovery interfaces as other sources. Remote object stores and automated
-catalog refresh are future work.
+agent discovery interfaces as other sources. Automatic catalog refresh remains
+future work.
 
 To compare the local delete, schema evolution, and partition pruning fixtures
 with DuckDB, install the Iceberg extension in a Python environment and pass its

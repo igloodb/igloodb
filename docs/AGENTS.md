@@ -125,7 +125,9 @@ With branching enabled, `igloo_query` also accepts `CREATE BRANCH name [FROM mai
 `igloo_explain` previews supported branch mutations without executing them.
 For data mutations, `affected_rows_upper_bound` estimates the maximum rows
 affected in the current branch snapshot. Runtime and upstream scan costs remain
-unknown.
+unknown. A timed-out create can keep its name reserved until drop or expiry.
+Reopen durable storage to recover a reservation that reached storage before
+the in-process registry.
 
 For a single captured SQLite or native PostgreSQL table with supported Int64 and
 Utf8 columns and a single-column primary key, a proposal may contain a checked
