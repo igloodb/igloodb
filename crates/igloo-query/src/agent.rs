@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::Semaphore;
 
+use crate::branch_sql::{snapshot_row_count, BranchCommand};
 use crate::config::Config;
 use crate::datafusion_engine::DataFusionEngine;
 
@@ -117,7 +118,7 @@ impl From<datafusion::error::DataFusionError> for AgentError {
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct QueryRequest {
-    /// A single read-only query on main, or a supported isolated branch operation. File exports are blocked.
+    /// A single read-only query, branch lifecycle command, or supported isolated branch mutation.
     pub sql: String,
     /// Access an isolated branch; supported mutations are described by igloo_capabilities.
     pub branch: Option<String>,
@@ -873,7 +874,7 @@ impl AgentSession {
     pub fn capabilities(&self) -> Value {
         json!({"ok": true, "contract_version": "1", "engine": "igloo", "version": env!("CARGO_PKG_VERSION"),
             "demo": self.demo, "ontology_loaded": self.engine.ontology().is_some(), "semantic_tools": ["igloo_ontology_graph", "igloo_query_entity", "igloo_traverse"], "read_only": true, "read_only_scope": "main and configured sources", "sql_dialect": "DataFusion 54",
-            "branching": {"available": self.branches.is_some(), "scope": "primary snapshot as sample_events and optional additional table aliases; unique Int64 or Utf8 keys", "durable": self.branch_state_is_durable(), "durability_scope": "local file store with exclusive process lock; no verified power-loss durability", "supported_writes": ["CTAS and INSERT SELECT * copies between branch tables", "literal INSERT on captured aliases", "restricted expression UPDATE and DELETE on captured aliases"], "configured_sources": self.branch_source.is_some()},
+            "branching": {"available": self.branches.is_some(), "scope": "primary snapshot as sample_events and optional additional table aliases; unique Int64 or Utf8 keys", "durable": self.branch_state_is_durable(), "durability_scope": "local file store with exclusive process lock; no verified power-loss durability", "supported_writes": ["CTAS and INSERT SELECT * copies between branch tables", "literal INSERT on captured aliases", "restricted expression UPDATE and DELETE on captured aliases"], "sql_commands": ["CREATE BRANCH name [FROM main]", "DIFF BRANCH name", "DROP BRANCH name"], "configured_sources": self.branch_source.is_some()},
             "max_rows": MAX_ROWS, "default_max_rows": 100, "max_timeout_ms": MAX_TIMEOUT_MS,
             "default_timeout_ms": DEFAULT_TIMEOUT_MS, "max_response_bytes": MAX_RESPONSE_BYTES,
             "max_sql_bytes": MAX_SQL_BYTES, "cache": "bypass", "int64_encoding": "decimal_string",
@@ -922,6 +923,22 @@ impl AgentSession {
         ctx.execute_logical_plan(plan).await.map_err(Into::into)
     }
 
+    fn explain_branch(
+        &self,
+        plan: &str,
+        affected_rows_upper_bound: Option<usize>,
+    ) -> Result<Value, AgentError> {
+        bounded(json!({
+            "ok": true,
+            "plan": plan,
+            "executed": false,
+            "demo": self.demo,
+            "affected_rows_upper_bound": affected_rows_upper_bound,
+            "cost_estimate": null,
+            "cost_note": "The row bound applies to the current branch snapshot. Runtime cost is unknown."
+        }))
+    }
+
     pub async fn query(&self, request: QueryRequest, explain: bool) -> Result<Value, AgentError> {
         let max_rows = request.max_rows.unwrap_or(100);
         let timeout_ms = request.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
@@ -935,6 +952,21 @@ impl AgentSession {
         let started = Instant::now();
         tokio::time::timeout(Duration::from_millis(timeout_ms), async {
             let _permit = self.gate.acquire().await.map_err(|_| AgentError::new("unavailable", "Query service is unavailable.", "Try again later."))?;
+            if let Some(command) = BranchCommand::parse(&request.sql) {
+                if request.branch.is_some() {
+                    return Err(AgentError::new("invalid_request", "Branch lifecycle commands name their own branch.", "Omit the branch argument."));
+                }
+                self.branch_manager()?;
+                if explain {
+                    return self.explain_branch(command.description(), None);
+                }
+                let response = match command {
+                    BranchCommand::Create(name) => self.branch_create(name, None, None, None).await?,
+                    BranchCommand::Drop(name) => self.branch_drop(&name).await?,
+                    BranchCommand::Diff(name) => self.branch_diff(&name).await?,
+                };
+                return bounded(response);
+            }
             if let Some(branch) = &request.branch {
                 let (revision, source_snapshot) = self.branch_manager()?.snapshot_view(branch, "sample_events").await.map_err(|_| AgentError::new("branch_error", "Branch snapshot unavailable.", "Check branch name and expiry."))?;
                 let schema = source_snapshot.schema();
@@ -954,7 +986,7 @@ impl AgentSession {
                     ctx.register_table(&source, Arc::new(table))?;
                     let df = Self::plan_in_context(&ctx, &query).await?;
                     let plan = df.logical_plan().display_indent_schema().to_string();
-                    if explain { return bounded(json!({"ok":true,"plan":plan,"executed":false,"demo":self.demo})); }
+                    if explain { return self.explain_branch(&plan, snapshot_row_count(&snapshot)); }
                     let batches = df.collect().await?;
                     let size = batches.iter().try_fold(0usize, |n, b| n.checked_add(b.get_array_memory_size())).ok_or_else(|| AgentError::new("branch_error", "Branch result exceeds budget.", "Reduce source size."))?;
                     if size > budget { return Err(AgentError::new("branch_error", "Branch result exceeds budget.", "Reduce source size.")); }
@@ -980,10 +1012,10 @@ impl AgentSession {
                                 manager.commit_snapshot(branch, &target, revision, &snapshot).await.map_err(|_| AgentError::new("branch_error", "Branch mutation failed.", "Check quota and retry after conflicts."))?;
                                 return bounded(json!({"ok":true,"branch":branch,"executed":true,"operation":mutation.operation, "table":target}));
                             }
-                            return bounded(json!({"ok":true,"plan":mutation.plan,"executed":false,"demo":self.demo}));
+                            return self.explain_branch(&mutation.plan, Some(mutation.affected_rows_upper_bound));
                         }
                         if let Some(batch) = branch_insert_literals(&request.sql, &target, snapshot.schema()).await? {
-                            if explain { return bounded(json!({"ok":true,"plan":"isolated literal insertion", "executed":false, "demo":self.demo})); }
+                            if explain { return self.explain_branch("isolated literal insertion", Some(batch.num_rows())); }
                             manager.insert_batches(branch, &target, revision, batch).await.map_err(|_| AgentError::new("branch_error", "Branch insert failed.", "Check unique keys and quota."))?;
                             return bounded(json!({"ok":true,"branch":branch,"executed":true,"operation":"insert", "table":target}));
                         }
@@ -995,7 +1027,7 @@ impl AgentSession {
                     && fields[2].name() == "account_id" && fields[2].data_type() == &DataType::Int64
                     && source_snapshot.batches().iter().all(|b| b.column(2).null_count() == 0);
                 if let Some(table) = demo_ctas_table(&request.sql) {
-                    if explain { return bounded(json!({"ok":true,"plan":"isolated branch materialized table","executed":false,"demo":self.demo})); }
+                    if explain { return self.explain_branch("isolated branch materialized table", snapshot_row_count(&source_snapshot)); }
                     let manager = self.branch_manager()?;
                     let (_, snapshot) = manager.snapshot_view(branch, "sample_events").await.map_err(|_| AgentError::new("branch_error", "Branch snapshot unavailable.", "Check branch name and expiry."))?;
                     manager.create_table_from_snapshot(branch, &table, &snapshot).await.map_err(|_| AgentError::new("branch_error", "Could not create branch table.", "Check table name and quota."))?;
@@ -1003,7 +1035,7 @@ impl AgentSession {
                 }
                 if !demo_shape {
                     if let Some(sql) = branch_update_literal(&request.sql, source_snapshot.key_column(), schema) {
-                        if explain { return bounded(json!({"ok":true,"plan":"isolated branch literal update", "executed":false})); }
+                        if explain { return self.explain_branch("isolated branch literal update", Some(1)); }
                         let manager = self.branch_manager()?;
                         let (revision, snapshot) = manager.snapshot_view(branch, "sample_events").await.map_err(|_| AgentError::new("branch_error", "Branch snapshot unavailable.", "Check branch name and expiry."))?;
                         let ctx = SessionContext::new();
@@ -1027,7 +1059,7 @@ impl AgentSession {
                 }
                 if !demo_shape {
                     if let Some(batch) = branch_insert_literals(&request.sql, "sample_events", source_snapshot.schema()).await? {
-                        if explain { return bounded(json!({"ok":true,"plan":"isolated branch literal insertion", "executed":false})); }
+                        if explain { return self.explain_branch("isolated branch literal insertion", Some(batch.num_rows())); }
                         let manager = self.branch_manager()?;
                         let (revision, _) = manager.snapshot_view(branch, "sample_events").await.map_err(|_| AgentError::new("branch_error", "Branch snapshot unavailable.", "Check branch name and expiry."))?;
                         manager.insert_batches(branch, "sample_events", revision, batch).await.map_err(|_| AgentError::new("branch_error", "Branch insert failed.", "Check unique keys and quota."))?;
@@ -1035,7 +1067,7 @@ impl AgentSession {
                     }
                 }
                 if let (true, Some((id, event))) = (demo_shape, demo_update_event(&request.sql)) {
-                    if explain { return bounded(json!({"ok":true,"plan":"isolated branch key update","executed":false,"demo":self.demo})); }
+                    if explain { return self.explain_branch("isolated branch key update", Some(1)); }
                     let manager = self.branch_manager()?;
                     let (revision, snapshot) = manager.snapshot_view(branch, "sample_events").await.map_err(|_| AgentError::new("branch_error", "Branch snapshot unavailable.", "Check branch name and expiry."))?;
                     let mut account = None;
@@ -1051,7 +1083,7 @@ impl AgentSession {
                     return bounded(json!({"ok":true,"branch":branch,"executed":true,"operation":"update","affected_rows":usize::from(account.is_some())}));
                 }
                 if let (true, Some((ids, events, accounts))) = (demo_shape, demo_insert_values(&request.sql)) {
-                    if explain { return bounded(json!({"ok":true,"plan":"isolated branch literal insertion","executed":false,"demo":self.demo})); }
+                    if explain { return self.explain_branch("isolated branch literal insertion", Some(ids.len())); }
                     let manager = self.branch_manager()?;
                     let (revision, snapshot) = manager.snapshot_view(branch, "sample_events").await.map_err(|_| AgentError::new("branch_error", "Branch snapshot unavailable.", "Check branch name and expiry."))?;
                     let batch = RecordBatch::try_new(snapshot.schema().clone(), vec![Arc::new(Int64Array::from(ids)), Arc::new(StringArray::from(events)), Arc::new(Int64Array::from(accounts))]).map_err(crate::errors::IglooError::from)?;
@@ -1059,7 +1091,7 @@ impl AgentSession {
                     return bounded(json!({"ok":true,"branch":branch,"executed":true,"operation":"insert"}));
                 }
                 if let Some(key) = schema.field_with_name(source_snapshot.key_column()).ok().and_then(|field| branch_delete_key(&request.sql, source_snapshot.key_column(), field.data_type())) {
-                    if explain { return bounded(json!({"ok":true,"plan":"isolated branch key deletion","executed":false,"demo":self.demo})); }
+                    if explain { return self.explain_branch("isolated branch key deletion", Some(1)); }
                     let manager = self.branch_manager()?;
                     let (revision, _) = manager.snapshot_view(branch, "sample_events").await.map_err(|_| AgentError::new("branch_error", "Branch snapshot unavailable.", "Check branch name and expiry."))?;
                     manager.delete_keys(branch, "sample_events", revision, vec![key]).await.map_err(|_| AgentError::new("branch_error", "Branch delete failed.", "Check key and retry."))?;
@@ -1978,6 +2010,87 @@ impl Write for LimitedWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn branch_sql_lifecycle_uses_only_the_named_branch() {
+        let session = AgentSession::demo().unwrap();
+        let request = |sql: &str| QueryRequest {
+            sql: sql.into(),
+            branch: None,
+            max_rows: None,
+            timeout_ms: None,
+        };
+        let create = request("create branch trial from MAIN;");
+        let preview = session.query(create.clone(), true).await.unwrap();
+        assert_eq!(preview["executed"], false);
+        assert!(preview["affected_rows_upper_bound"].is_null());
+        assert_eq!(session.branch_list().await.unwrap()["branches"], json!([]));
+        assert!(session
+            .query(request("CREATE BRANCH trial; SELECT 1"), false)
+            .await
+            .is_err());
+        assert_eq!(session.branch_list().await.unwrap()["branches"], json!([]));
+        assert_eq!(session.query(create, false).await.unwrap()["name"], "trial");
+        let diff = session
+            .query(request("DIFF BRANCH trial"), false)
+            .await
+            .unwrap();
+        assert_eq!(diff["tables"][0]["inserted_rows"], 0);
+        let drop = request("DROP BRANCH trial");
+        assert_eq!(
+            session.query(drop.clone(), true).await.unwrap()["executed"],
+            false
+        );
+        assert_eq!(
+            session.branch_list().await.unwrap()["branches"][0]["name"],
+            "trial"
+        );
+        assert_eq!(session.query(drop, false).await.unwrap()["branch"], "trial");
+        assert_eq!(session.branch_list().await.unwrap()["branches"], json!([]));
+        assert_eq!(
+            session
+                .query(request("DELETE FROM sample_events"), false)
+                .await
+                .unwrap_err()
+                .code,
+            "read_only_violation"
+        );
+    }
+
+    #[tokio::test]
+    async fn branch_mutation_explain_bounds_rows_without_writing() {
+        let session = AgentSession::demo().unwrap();
+        session
+            .branch_create("trial".into(), None, None, None)
+            .await
+            .unwrap();
+        for (sql, bound) in [
+            ("DELETE FROM sample_events WHERE id > 1", 4),
+            ("INSERT INTO sample_events VALUES (8, 'event', 3)", 1),
+            ("CREATE TABLE copied AS SELECT * FROM sample_events", 4),
+        ] {
+            let preview = session
+                .query(
+                    QueryRequest {
+                        sql: sql.into(),
+                        branch: Some("trial".into()),
+                        max_rows: None,
+                        timeout_ms: None,
+                    },
+                    true,
+                )
+                .await
+                .unwrap();
+            assert_eq!(preview["executed"], false);
+            assert_eq!(preview["affected_rows_upper_bound"], bound);
+            assert!(preview["cost_estimate"].is_null());
+        }
+        let diff = session.branch_diff("trial").await.unwrap();
+        let tables = diff["tables"].as_array().unwrap();
+        assert_eq!(tables.len(), 1);
+        assert_eq!(tables[0]["inserted_rows"], 0);
+        assert_eq!(tables[0]["deleted_rows"], 0);
+    }
 
     #[tokio::test]
     async fn demo_branch_metadata_reports_scope_and_durability() {

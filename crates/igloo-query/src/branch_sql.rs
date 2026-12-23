@@ -10,6 +10,7 @@ use datafusion::sql::sqlparser::{
     ast::{BinaryOperator, Expr, Statement, UnaryOperator, Value},
     dialect::GenericDialect,
     parser::Parser,
+    tokenizer::{Token, Tokenizer},
 };
 use igloo_branch::TrustedMemorySnapshot;
 
@@ -19,6 +20,75 @@ pub(crate) struct MutationResult {
     pub snapshot: Option<TrustedMemorySnapshot>,
     pub plan: String,
     pub operation: &'static str,
+    pub affected_rows_upper_bound: usize,
+}
+
+pub(crate) enum BranchCommand {
+    Create(String),
+    Drop(String),
+    Diff(String),
+}
+
+impl BranchCommand {
+    pub(crate) fn parse(sql: &str) -> Option<Self> {
+        if sql.len() > MAX_SQL_BYTES {
+            return None;
+        }
+        let tokens: Vec<_> = Tokenizer::new(&GenericDialect {}, sql)
+            .tokenize()
+            .ok()?
+            .into_iter()
+            .filter(|token| !matches!(token, Token::Whitespace(_)))
+            .collect();
+        let tokens = tokens.strip_suffix(&[Token::SemiColon]).unwrap_or(&tokens);
+        let [operation, branch, name, suffix @ ..] = tokens else {
+            return None;
+        };
+        let is_keyword = |token: &Token, keyword: &str| {
+            matches!(token, Token::Word(word)
+                if word.quote_style.is_none() && word.value.eq_ignore_ascii_case(keyword))
+        };
+        let Token::Word(name) = name else {
+            return None;
+        };
+        if !is_keyword(branch, "BRANCH")
+            || name.value.is_empty()
+            || name.value.eq_ignore_ascii_case("main")
+            || !name
+                .value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return None;
+        }
+        if is_keyword(operation, "CREATE")
+            && (suffix.is_empty()
+                || matches!(suffix, [from, parent] if is_keyword(from, "FROM") && is_keyword(parent, "MAIN")))
+        {
+            Some(Self::Create(name.value.clone()))
+        } else if is_keyword(operation, "DROP") && suffix.is_empty() {
+            Some(Self::Drop(name.value.clone()))
+        } else if is_keyword(operation, "DIFF") && suffix.is_empty() {
+            Some(Self::Diff(name.value.clone()))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn description(&self) -> &'static str {
+        match self {
+            Self::Create(_) => "create an isolated branch from main",
+            Self::Drop(_) => "drop an isolated branch",
+            Self::Diff(_) => "diff an isolated branch against its base",
+        }
+    }
+}
+
+pub(crate) fn snapshot_row_count(snapshot: &TrustedMemorySnapshot) -> Option<usize> {
+    snapshot
+        .batches()
+        .iter()
+        .try_fold(0usize, |rows, batch| rows.checked_add(batch.num_rows()))
 }
 
 // No functions, subqueries, external tables, placeholders, custom operators or
@@ -236,16 +306,10 @@ pub(crate) async fn execute_snapshot_mutation(
     if bytes > max_bytes {
         return Err(budget_error());
     }
+    let rows = snapshot_row_count(snapshot).ok_or_else(budget_error)?;
     // Literal string assignments can grow every row; reject a conservative upper bound before execution.
-    if operation == "update" {
-        let rows = snapshot
-            .batches()
-            .iter()
-            .try_fold(0usize, |n, b| n.checked_add(b.num_rows()))
-            .ok_or_else(budget_error)?;
-        if rows.checked_mul(sql.len()).is_none_or(|n| n > max_bytes) {
-            return Err(budget_error());
-        }
+    if operation == "update" && rows.checked_mul(sql.len()).is_none_or(|n| n > max_bytes) {
+        return Err(budget_error());
     }
     let ctx = SessionContext::new();
     let mem = MemTable::try_new(snapshot.schema().clone(), vec![snapshot.batches().to_vec()])?;
@@ -279,6 +343,7 @@ pub(crate) async fn execute_snapshot_mutation(
             snapshot: None,
             plan: display,
             operation,
+            affected_rows_upper_bound: rows,
         }));
     }
     // MemTable UPDATE/DELETE can mutate during physical planning, so execute only
@@ -301,6 +366,7 @@ pub(crate) async fn execute_snapshot_mutation(
         snapshot: Some(snapshot),
         plan: display,
         operation,
+        affected_rows_upper_bound: rows,
     }))
 }
 
