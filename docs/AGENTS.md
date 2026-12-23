@@ -136,9 +136,12 @@ the database, observed server IP, port, schema and table. An IP and port are
 not an immutable PostgreSQL cluster identity. Foreign keys, triggers and other
 unsupported table features are rejected. Review and apply the script separately
 with stop-on-error enabled; proposing does not modify main. The original source
-binding is checked after restart, and a changed target fails closed. Multi-table
-promotion and other source types remain unsupported. These constraints do not
-constitute general writable federation or tenant isolation.
+binding is checked after restart, and a changed target fails closed. Branch
+query outputs, diff samples, and review snapshots mask classified PII while
+preserving explicit nulls. A review containing classified PII cannot produce
+a promotion script. Multi-table promotion and other source types remain
+unsupported. These constraints do not constitute general writable federation
+or tenant isolation.
 
 ### Query the ontology
 

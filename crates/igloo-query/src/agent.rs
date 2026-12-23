@@ -433,6 +433,55 @@ impl AgentSession {
         })
     }
 
+    async fn classify_branch_snapshot(
+        &self,
+        source: &str,
+        snapshot: igloo_branch::TrustedMemorySnapshot,
+    ) -> datafusion::error::Result<igloo_branch::TrustedMemorySnapshot> {
+        use datafusion::common::TableReference;
+        use igloo_ontology::spec::Sensitivity;
+
+        let Some(ontology) = self.engine.ontology() else {
+            return Ok(snapshot);
+        };
+        let state = self.engine.ctx.state();
+        let catalog = &state.config_options().catalog;
+        let reference = TableReference::parse_str(source);
+        let resolved = reference
+            .clone()
+            .resolve(&catalog.default_catalog, &catalog.default_schema);
+        let mut columns = HashSet::new();
+        let mut expressions = Vec::new();
+        for object in ontology.spec().objects.values() {
+            let table = TableReference::parse_str(&object.table)
+                .resolve(&catalog.default_catalog, &catalog.default_schema);
+            if table != resolved {
+                continue;
+            }
+            for property in object
+                .properties
+                .values()
+                .filter(|p| p.sensitivity == Sensitivity::Pii)
+            {
+                columns.extend(property.column.iter().cloned());
+                expressions.extend(property.expr.iter());
+            }
+        }
+        if !expressions.is_empty() {
+            let frame = self.engine.ctx.table(reference).await?;
+            for expression in expressions {
+                columns.extend(
+                    frame
+                        .parse_sql_expr(expression)?
+                        .column_refs()
+                        .iter()
+                        .map(|column| column.name.clone()),
+                );
+            }
+        }
+        snapshot.with_pii_columns(&columns)
+    }
+
     pub async fn branch_create(
         &self,
         name: String,
@@ -532,6 +581,12 @@ impl AgentSession {
                     .await?
                 }
             };
+            let snapshot = self
+                .classify_branch_snapshot(
+                    self.branch_source.as_deref().unwrap_or("sample_events"),
+                    snapshot,
+                )
+                .await?;
             manager
                 .commit_first_snapshot(&name, "sample_events", &snapshot, &snapshot)
                 .await?;
@@ -548,6 +603,9 @@ impl AgentSession {
                     usize::try_from(capture_budget).unwrap_or(usize::MAX),
                 )
                 .await?;
+                let snapshot = self
+                    .classify_branch_snapshot(&table.source_table, snapshot)
+                    .await?;
                 manager
                     .commit_first_snapshot(&name, &table.alias, &snapshot, &snapshot)
                     .await?;
@@ -638,7 +696,7 @@ impl AgentSession {
                     "Check that the branch exists and has not expired.",
                 )
             })?;
-        Ok(
+        bounded(
             json!({"ok":true,"branch":diff.branch,"base":diff.base,"tables":diff.tables.iter().map(|t| json!({"table":t.table,"inserted_rows":t.inserted_rows,"deleted_rows":t.deleted_rows,"schema_changes":t.schema_changes,"sample_rows":t.sample_rows})).collect::<Vec<_>>() }),
         )
     }
@@ -686,6 +744,11 @@ impl AgentSession {
             );
         }
         let export = self.branch_review_export(branch).await?;
+        if export["redacted"].as_bool() != Some(false) {
+            return Ok(
+                json!({"available": false, "reason": "Branch snapshots contain redacted PII."}),
+            );
+        }
         let tables = export["tables"].as_array().ok_or_else(|| {
             AgentError::new("branch_error", "Invalid branch export.", "Inspect branch.")
         })?;
@@ -773,6 +836,11 @@ impl AgentSession {
             return Ok(unavailable());
         }
         let export = self.branch_review_export(branch).await?;
+        if export["redacted"].as_bool() != Some(false) {
+            return Ok(
+                json!({"available": false, "reason": "Branch snapshots contain redacted PII."}),
+            );
+        }
         let Some(tables) = export["tables"].as_array() else {
             return Ok(unavailable());
         };
@@ -1190,7 +1258,7 @@ impl AgentSession {
                                     if col.is_null(i) {
                                         None
                                     } else {
-                                        Some("[REDACTED]")
+                                        Some(igloo_branch::PII_REDACTION)
                                     }
                                 })
                                 .collect::<Vec<_>>(),
@@ -1917,10 +1985,7 @@ fn pii_outputs(plan: &datafusion::logical_expr::LogicalPlan) -> Vec<bool> {
         .iter()
         .enumerate()
         .map(|(i, field)| {
-            field
-                .metadata()
-                .get("igloo.ontology.sensitivity")
-                .is_some_and(|v| v == "pii")
+            igloo_branch::is_pii_field(field)
                 || matches!(plan, LogicalPlan::Window(window) if i >= window.input.schema().fields().len() && window.window_expr.get(i - window.input.schema().fields().len()).is_some_and(&sensitive_expr))
                 || expressions
                     .as_ref()
@@ -2090,6 +2155,90 @@ mod tests {
         assert_eq!(tables.len(), 1);
         assert_eq!(tables[0]["inserted_rows"], 0);
         assert_eq!(tables[0]["deleted_rows"], 0);
+    }
+
+    #[tokio::test]
+    async fn branch_ontology_pii_is_redacted_in_queries_and_review() {
+        let mut session = AgentSession::demo().unwrap();
+        session
+            .engine
+            .install_ontology(
+                r#"
+[objects.Event]
+table = "datafusion.public.sample_events"
+primary_key = "id"
+[objects.Event.properties.id]
+column = "id"
+[objects.Event.properties.contact]
+column = "event"
+sensitivity = "pii"
+[objects.Event.properties.contact_account]
+expr = "account_id + 1"
+sensitivity = "pii"
+"#,
+            )
+            .await
+            .unwrap();
+        let target = tempfile::NamedTempFile::new().unwrap();
+        session.promotion_sqlite_path = Some(target.path().canonicalize().unwrap());
+        session.promotion_sqlite_table = Some("sample_events".into());
+        session
+            .branch_create("trial".into(), None, None, None)
+            .await
+            .unwrap();
+
+        let request = |sql: &str| QueryRequest {
+            sql: sql.to_owned(),
+            branch: Some("trial".to_owned()),
+            max_rows: None,
+            timeout_ms: None,
+        };
+        session.query(request("INSERT INTO sample_events VALUES (9007199254740993, 'fixture-contact', 42), (9007199254740994, NULL, 42)"), false).await.unwrap();
+        let expected = json!([
+            {"id": "9007199254740993", "event": "[REDACTED]", "account_id": "[REDACTED]"},
+            {"id": "9007199254740994", "event": null, "account_id": "[REDACTED]"}
+        ]);
+        let result = session
+            .query(
+                request("SELECT * FROM sample_events WHERE id >= 9007199254740993 ORDER BY id"),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["rows"], expected);
+        let diff = session.branch_diff("trial").await.unwrap();
+        assert_eq!(diff["tables"][0]["sample_rows"], expected);
+        let export = session.branch_review_export("trial").await.unwrap();
+        assert_eq!(export["redacted"], true);
+        let after = export["tables"][0]["after"].as_array().unwrap();
+        assert_eq!(
+            &after[after.len() - 2..],
+            expected.as_array().unwrap().as_slice()
+        );
+        assert!(!export.to_string().contains("fixture-contact"));
+        let promotion = session.branch_promotion("trial").await.unwrap();
+        assert_eq!(promotion["available"], false);
+        assert_eq!(
+            promotion["reason"],
+            "Branch snapshots contain redacted PII."
+        );
+        assert!(promotion.get("script").is_none());
+
+        session
+            .query(
+                request("CREATE TABLE events_copy AS SELECT * FROM sample_events"),
+                false,
+            )
+            .await
+            .unwrap();
+        let copied = session
+            .query(
+                request("SELECT * FROM events_copy WHERE id >= 9007199254740993 ORDER BY id"),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(copied["rows"], expected);
     }
 
     #[tokio::test]

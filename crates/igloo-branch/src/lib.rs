@@ -43,6 +43,16 @@ use std::{
 };
 use tokio::sync::Mutex;
 
+const PII_FIELD_METADATA: &str = "igloo.ontology.sensitivity";
+pub const PII_REDACTION: &str = "[REDACTED]";
+
+pub fn is_pii_field(field: &datafusion::arrow::datatypes::Field) -> bool {
+    field
+        .metadata()
+        .get(PII_FIELD_METADATA)
+        .is_some_and(|value| value == "pii")
+}
+
 type TableLockMap = HashMap<(String, String), Arc<Mutex<()>>>;
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Manifest {
@@ -836,6 +846,7 @@ impl BranchManager {
         let keys = self.table_keys.lock().await;
         let mut exports = Vec::new();
         let mut export_bytes = 0usize;
+        let mut redacted = false;
         for table in self.store.touched_tables(branch).await? {
             let key = keys
                 .get(&(branch.to_owned(), table.clone()))
@@ -870,6 +881,11 @@ impl BranchManager {
                     "branch review export exceeds size limit".into(),
                 ));
             }
+            redacted |= before
+                .schema()
+                .fields()
+                .iter()
+                .any(|field| is_pii_field(field));
             exports.push(serde_json::json!({"table":table,"key_column":key,"schema":format!("{:?}",before.schema()),"before":batch_json(before)?,"after":batch_json(after)?}));
             if serde_json::to_vec(&exports).map_err(|_| invalid())?.len() > 524_288 {
                 return Err(DataFusionError::Execution(
@@ -877,9 +893,19 @@ impl BranchManager {
                 ));
             }
         }
-        Ok(
-            serde_json::json!({"format":"igloo-review-snapshot-v1","base":meta.parent,"tables":exports,"apply_precondition":"Atomically verify the complete target matches each before snapshot, then apply the after snapshot; source-specific transaction and authorization are required.","executable":false}),
-        )
+        let apply_precondition = if redacted {
+            "PII is redacted. A promotion requires an independently authorized review of the original values."
+        } else {
+            "Atomically verify the complete target matches each before snapshot, then apply the after snapshot; source-specific transaction and authorization are required."
+        };
+        Ok(serde_json::json!({
+            "format": "igloo-review-snapshot-v1",
+            "base": meta.parent,
+            "tables": exports,
+            "apply_precondition": apply_precondition,
+            "redacted": redacted,
+            "executable": false,
+        }))
     }
 
     pub async fn gc(&self) -> Result<()> {
@@ -1058,25 +1084,30 @@ fn batch_json(
         .map(|line| serde_json::from_slice(line).map_err(|_| invalid()))
         .collect::<Result<_>>()?;
     for (column, field) in batch.columns().iter().zip(schema.fields()) {
-        if matches!(
+        let pii = is_pii_field(field);
+        let stringify = matches!(
             field.data_type(),
             DataType::Int64
                 | DataType::UInt64
                 | DataType::Decimal128(_, _)
                 | DataType::Decimal256(_, _)
-        ) {
-            for (row, object) in result.iter_mut().enumerate() {
-                if !column.is_null(row) {
-                    let value = datafusion::arrow::util::display::array_value_to_string(
-                        column.as_ref(),
-                        row,
-                    )?;
-                    object
-                        .as_object_mut()
-                        .ok_or_else(invalid)?
-                        .insert(field.name().clone(), serde_json::Value::String(value));
-                }
+        );
+        if !pii && !stringify {
+            continue;
+        }
+        for (row, object) in result.iter_mut().enumerate() {
+            if column.is_null(row) {
+                continue;
             }
+            let value = if pii {
+                PII_REDACTION.to_owned()
+            } else {
+                datafusion::arrow::util::display::array_value_to_string(column.as_ref(), row)?
+            };
+            object
+                .as_object_mut()
+                .ok_or_else(invalid)?
+                .insert(field.name().clone(), serde_json::Value::String(value));
         }
     }
     Ok(result)
@@ -1155,6 +1186,38 @@ impl TrustedMemorySnapshot {
             key_column,
         })
     }
+    /// Keep source-provided tags and classify any additional ontology columns.
+    pub fn with_pii_columns(mut self, columns: &std::collections::HashSet<String>) -> Result<Self> {
+        use datafusion::arrow::{datatypes::Schema, record_batch::RecordBatch};
+        if columns.is_empty() {
+            return Ok(self);
+        }
+        let fields: Vec<_> = self
+            .schema
+            .fields()
+            .iter()
+            .map(|field| {
+                if columns.contains(field.name()) && !is_pii_field(field) {
+                    let mut metadata = field.metadata().clone();
+                    metadata.insert(PII_FIELD_METADATA.to_owned(), "pii".to_owned());
+                    Arc::new(field.as_ref().clone().with_metadata(metadata))
+                } else {
+                    field.clone()
+                }
+            })
+            .collect();
+        self.schema = Arc::new(Schema::new_with_metadata(
+            fields,
+            self.schema.metadata().clone(),
+        ));
+        self.batches = self
+            .batches
+            .into_iter()
+            .map(|batch| RecordBatch::try_new(self.schema.clone(), batch.columns().to_vec()))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(self)
+    }
+
     pub fn schema(&self) -> &datafusion::arrow::datatypes::SchemaRef {
         &self.schema
     }

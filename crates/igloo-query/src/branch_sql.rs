@@ -93,10 +93,13 @@ pub(crate) fn snapshot_row_count(snapshot: &TrustedMemorySnapshot) -> Option<usi
 
 // No functions, subqueries, external tables, placeholders, custom operators or
 // string concatenation: evaluation must remain within the private snapshot.
-fn safe_expr(expr: &Expr, schema: &arrow::datatypes::Schema) -> bool {
+fn safe_expr(expr: &Expr, schema: &arrow::datatypes::Schema, allow_pii: bool) -> bool {
     match expr {
         Expr::Identifier(id) => {
-            id.quote_style.is_none() && schema.field_with_name(&id.value).is_ok()
+            id.quote_style.is_none()
+                && schema
+                    .field_with_name(&id.value)
+                    .is_ok_and(|field| allow_pii || !igloo_branch::is_pii_field(field))
         }
         Expr::Value(v) => matches!(
             v.value,
@@ -108,12 +111,12 @@ fn safe_expr(expr: &Expr, schema: &arrow::datatypes::Schema) -> bool {
         | Expr::IsTrue(e)
         | Expr::IsNotTrue(e)
         | Expr::IsFalse(e)
-        | Expr::IsNotFalse(e) => safe_expr(e, schema),
+        | Expr::IsNotFalse(e) => safe_expr(e, schema, allow_pii),
         Expr::UnaryOp { op, expr } => {
             matches!(
                 op,
                 UnaryOperator::Plus | UnaryOperator::Minus | UnaryOperator::Not
-            ) && safe_expr(expr, schema)
+            ) && safe_expr(expr, schema, allow_pii)
         }
         Expr::BinaryOp { left, op, right } => {
             matches!(
@@ -131,16 +134,20 @@ fn safe_expr(expr: &Expr, schema: &arrow::datatypes::Schema) -> bool {
                     | BinaryOperator::GtEq
                     | BinaryOperator::And
                     | BinaryOperator::Or
-            ) && safe_expr(left, schema)
-                && safe_expr(right, schema)
+            ) && safe_expr(left, schema, allow_pii)
+                && safe_expr(right, schema, allow_pii)
         }
         Expr::Between {
             expr, low, high, ..
-        } => safe_expr(expr, schema) && safe_expr(low, schema) && safe_expr(high, schema),
+        } => {
+            safe_expr(expr, schema, allow_pii)
+                && safe_expr(low, schema, allow_pii)
+                && safe_expr(high, schema, allow_pii)
+        }
         Expr::InList { expr, list, .. } => {
             list.len() <= 1000
-                && safe_expr(expr, schema)
-                && list.iter().all(|e| safe_expr(e, schema))
+                && safe_expr(expr, schema, allow_pii)
+                && list.iter().all(|e| safe_expr(e, schema, allow_pii))
         }
         _ => false,
     }
@@ -189,10 +196,10 @@ fn mutation_kind(
             let mut names = HashSet::new();
             for assignment in &update.assignments {
                 let name = assignment.target.to_string();
+                let field = schema.field_with_name(&name).ok()?;
                 if name == snapshot.key_column()
-                    || schema.field_with_name(&name).is_err()
+                    || !safe_expr(&assignment.value, schema, igloo_branch::is_pii_field(field))
                     || !names.insert(name)
-                    || !safe_expr(&assignment.value, schema)
                 {
                     return None;
                 }
@@ -200,7 +207,7 @@ fn mutation_kind(
             if update
                 .selection
                 .as_ref()
-                .is_some_and(|e| !safe_expr(e, schema))
+                .is_some_and(|e| !safe_expr(e, schema, true))
             {
                 return None;
             }
@@ -224,7 +231,7 @@ fn mutation_kind(
             if delete
                 .selection
                 .as_ref()
-                .is_some_and(|e| !safe_expr(e, schema))
+                .is_some_and(|e| !safe_expr(e, schema, true))
             {
                 return None;
             }
