@@ -208,6 +208,8 @@ async fn sqlite_branch_mutations_are_isolated_from_main_and_source() {
         json!({"branch":"trial", "sql":"INSERT INTO sample_events VALUES (3, 'three', 30)"});
     let explained = call!("igloo_explain", insert.clone());
     assert_eq!(explained["executed"], false);
+    assert_eq!(explained["affected_rows_upper_bound"], 1);
+    assert!(explained["cost_estimate"].is_null());
     let before_insert = call!(
         "igloo_query",
         json!({"branch":"trial", "sql":"SELECT id FROM sample_events ORDER BY id"})

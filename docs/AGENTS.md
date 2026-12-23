@@ -120,6 +120,13 @@ been verified. With a local store,
 `igloo branch create|list|diff|drop --json` works across separate CLI processes;
 the server must release its lock first.
 
+With branching enabled, `igloo_query` also accepts `CREATE BRANCH name [FROM main]`,
+`DIFF BRANCH name`, and `DROP BRANCH name` when the request omits `branch`.
+`igloo_explain` previews supported branch mutations without executing them.
+For data mutations, `affected_rows_upper_bound` estimates the maximum rows
+affected in the current branch snapshot. Runtime and upstream scan costs remain
+unknown.
+
 For a single captured SQLite or native PostgreSQL table with supported Int64 and
 Utf8 columns and a single-column primary key, a proposal may contain a checked
 transaction. It checks the target, schema and safety constraints, and compares
