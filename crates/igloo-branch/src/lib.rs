@@ -956,6 +956,9 @@ pub fn canonical_keys(
         array::{Array, Int64Array, StringArray},
         datatypes::DataType,
     };
+    if index >= batch.num_columns() {
+        return Err(invalid());
+    }
     let column = batch.column(index);
     if column.null_count() != 0 {
         return Err(invalid());
@@ -1830,6 +1833,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(canonical_keys(&strings, 0).unwrap(), vec!["s:1"]);
+        assert!(canonical_keys(&strings, 1).is_err());
     }
 
     #[test]
